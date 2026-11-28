@@ -1,27 +1,65 @@
-# robot_manipulation
+# robot-manipulation
 
-Arm motion and grasp planning around a forecast of moving agents, with
-learned and classical stages behind the same certifiers. See
-[docs/FORESIGHT.md](../../docs/FORESIGHT.md) and
-[example 166](../../examples/166_foresight_arm_shared_workspace/main.rs).
+Arm motion and grasp planning around a world that keeps moving, with learned
+and classical stages behind the same certifiers. Built on
+[robot-foresight](https://github.com/rsasaki0109/robot-foresight).
 
-- `SerialChain` (DH, FK, collision spheres, IK), `ManipScene`, `MotionProblem`,
-  `JointTrajectory`
-- `time_scale_path`: path-velocity decomposition around the forecast
-- Motion proposers: `DirectJointProposer`, `RrtConnectProposer`,
-  `LearnedViaPointProposer`; `MotionCertifier`; duration, path and risk critics
-- Grasps: `PointCloud`, `AntipodalGraspSampler`, `AntipodalQualityCritic`,
-  `LearnedGraspScorer`, `ReachabilityCertifier`
-- `default_motion_pipeline`, `default_grasp_pipeline`
+A motion planner that treats the workspace as static has two options when a
+person reaches into it: stop, or replan from scratch. `robot_manipulation`
+plans against the person's forecast instead:
 
-Dependencies: `robot_foresight`, `glam`, `serde`. No RNE crate.
+- `SerialChain`: a DH revolute arm with forward kinematics, link collision
+  spheres and damped-least-squares position IK.
+- `MotionProblem`: a static `ManipScene` plus a `robot_foresight::ForecastSet`
+  of predicted agents (hands, people, other arms).
+- `time_scale_path`: path-velocity decomposition. Any geometric joint path is
+  retimed by a search over (path position, time), so the arm slows, waits and
+  resumes around the predicted motion. Every motion proposer reuses it.
+- Motion proposers `DirectJointProposer`, `RrtConnectProposer` and
+  `LearnedViaPointProposer`, gated by `MotionCertifier`.
+- Grasps: `AntipodalGraspSampler`, `AntipodalQualityCritic`,
+  `LearnedGraspScorer` and `ReachabilityCertifier`.
+- `default_motion_pipeline` and `default_grasp_pipeline` assemble the
+  classical stages of a `robot_foresight::HybridPipeline`.
+
+## Example
 
 ```bash
-cargo test -p robot_manipulation
-cargo run -p foresight_arm_shared_workspace --example 166_foresight_arm_shared_workspace
+cargo run --example arm_shared_workspace
 ```
 
-To move this crate to its own repository (`robot-manipulation`):
-`git subtree split --prefix modules/robot-manipulation -b robot-manipulation`,
-replace the `*.workspace = true` entries with literal values, and depend on
-`robot_foresight` by git or registry.
+An antipodal grasp is chosen by friction and a learned scorer and certified by
+IK. The swing across the table must pass where a hand rests until t = 2 s: the
+classical direct sweep waits 1.8 s and arrives at 3.00 s, while a learned
+via-point route lifts the elbow over the hand, certifies, and arrives at
+1.40 s. The models are labelled stand-ins with the shapes a trained network
+would have.
+
+## Use
+
+```toml
+[dependencies]
+robot_manipulation = { git = "https://github.com/rsasaki0109/robot-manipulation" }
+```
+
+```bash
+cargo test
+```
+
+Dependencies: `robot_foresight`, `glam`, `serde`.
+
+## Limits
+
+- Position-only IK; no self-collision checking.
+- The collision-probability model assumes isotropic Gaussian error and
+  independent agents.
+
+## History
+
+Split out of [RobotNativeEngine](https://github.com/rsasaki0109/RobotNativeEngine)
+(`modules/robot-manipulation`, ADR 037) with its history.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.

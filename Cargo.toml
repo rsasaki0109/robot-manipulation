@@ -1,17 +1,31 @@
 [package]
 name = "robot_manipulation"
 description = "Forecast-aware arm motion and grasp planning with interchangeable learned and classical stages"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
-publish = false
-
-[lints]
-workspace = true
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rsasaki0109/robot-manipulation"
+readme = "README.md"
+keywords = ["robotics", "manipulation", "motion-planning", "grasping"]
+categories = ["science::robotics", "algorithms"]
 
 [dependencies]
-glam = { workspace = true }
-robot_foresight = { workspace = true }
-serde = { workspace = true }
+glam = { version = "0.29", features = ["serde"] }
+robot_foresight = { git = "https://github.com/rsasaki0109/robot-foresight", rev = "58b11cb82ad9c944b44f4fe8155e4e42d316c7b5" }
+serde = { version = "1", features = ["derive"] }
+
+[[example]]
+name = "arm_shared_workspace"
+test = true
+
+[lints.rust]
+unreachable_pub = "warn"
+missing_debug_implementations = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+too_many_lines = "warn"
