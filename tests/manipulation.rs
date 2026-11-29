@@ -34,6 +34,7 @@ fn hand(at: DVec3) -> ForecastSet {
         agents: vec![AgentForecast {
             agent_id: 1,
             radius_m: 0.06,
+            half_height_m: 0.0,
             sigma0_m: 0.01,
             sigma_growth_mps: 0.0,
             modes: vec![TrajectoryMode {
