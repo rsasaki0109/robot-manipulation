@@ -12,7 +12,7 @@ categories = ["science::robotics", "algorithms"]
 
 [dependencies]
 glam = { version = "0.29", features = ["serde"] }
-robot_foresight = { git = "https://github.com/rsasaki0109/robot-foresight", rev = "7f7dce8d6b80e638930010bbb2d5c42ec28ba5b3" }
+robot_foresight = { git = "https://github.com/rsasaki0109/robot-foresight", rev = "9ad12498867bff5a081072a5155c21f8510a9274" }
 serde = { version = "1", features = ["derive"] }
 
 [[example]]
