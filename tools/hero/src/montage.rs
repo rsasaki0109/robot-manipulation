@@ -22,7 +22,7 @@ use robot_foresight::{
 use robot_manipulation::{
     default_grasp_pipeline, default_motion_pipeline, Aabb, GraspCandidate, GraspProblem,
     JointTrajectory, LearnedGraspScorer, LearnedViaPointProposer, ManipScene, MotionProblem,
-    PointCloud, SerialChain,
+    PointCloud, ReachabilityCertifier, SerialChain,
 };
 
 use crate::hero::{self, SplitFrame, FPS};
@@ -460,11 +460,7 @@ fn grasp(ctx: &mut Ctx) {
     let pipeline: HybridPipeline<_, _> = default_grasp_pipeline(166)
         .with_critic(1.0, LearnedGraspScorer::new(scorer).expect("scorer shape"));
     let gd = pipeline.decide(&gp);
-    let best: GraspCandidate = gd
-        .selected()
-        .expect("certified grasp")
-        .candidate
-        .solution;
+    let best: GraspCandidate = gd.selected().expect("certified grasp").candidate.solution;
     let mut cands: Vec<(GraspCandidate, bool)> = gd
         .evaluated
         .iter()
@@ -475,11 +471,15 @@ fn grasp(ctx: &mut Ctx) {
 
     // the reach: home -> pre-grasp -> grasp, each planned against the table
     let pre = best.center_m - best.approach_axis * gp.pregrasp_offset_m;
-    let (q_pre, r1) = arm.solve_position_ik(pre, &HOME, 200).expect("ik");
-    let (q_grasp, r2) = arm
-        .solve_position_ik(best.center_m, &q_pre, 200)
-        .expect("ik");
-    eprintln!("shot 4: {n_ok} certified grasps, IK residuals {r1:.1e} {r2:.1e} m");
+    // The certifier's own pose-IK solutions: approach and jaw direction match.
+    let configs = ReachabilityCertifier::default()
+        .grasp_configurations(&gp, &best)
+        .expect("certified grasp");
+    let (q_pre, q_grasp) = (configs.pregrasp_q.clone(), configs.grasp_q.clone());
+    eprintln!(
+        "shot 4: {n_ok} certified grasps, pose IK errors {:.1e} m {:.1e} rad",
+        configs.position_error_m, configs.orientation_error_rad
+    );
     let mut boxes = mount();
     boxes.extend(table);
     // The reach to the pre-grasp avoids the object too; the final approach
@@ -579,7 +579,7 @@ fn grasp(ctx: &mut Ctx) {
             &pose(&arm, &q),
             LEARNED,
             opening,
-            Some(v(best.closing_axis)),
+            Some(v(arm.end_effector(&q).matrix3.x_axis)),
         );
         let status = if t < 0.95 {
             format!(
@@ -601,9 +601,12 @@ fn grasp(ctx: &mut Ctx) {
                 best.width_m * 1000.0
             )
         };
+        // close-up on the jaws once the grasp is reached
+        let close = orbit(0.30, 1.05, 0.62, v(best.center_m + DVec3::Z * 0.04));
+        let cam_now = if t >= show_s + t2 { &close } else { &cam };
         ctx.single(
             &s,
-            &cam,
+            cam_now,
             4,
             (
                 "Antipodal grasp",

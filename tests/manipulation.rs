@@ -222,3 +222,28 @@ fn rrt_respects_its_seed() {
     let b = rrt.geometric_path(&p, &mut SplitMix64::new(9)).unwrap();
     assert_eq!(a, b);
 }
+
+#[test]
+fn certified_grasps_put_the_jaws_on_the_closing_axis() {
+    let p = grasp_problem(DVec3::new(0.5, 0.1, 0.1));
+    let d = default_grasp_pipeline(4).decide(&p);
+    let cert = robot_manipulation::ReachabilityCertifier::default();
+    let mut checked = 0;
+    for e in d.evaluated.iter().filter(|e| e.is_selectable()) {
+        let g = e.candidate.solution;
+        let c = cert
+            .grasp_configurations(&p, &g)
+            .expect("certified, so reachable");
+        let tool = p.chain.end_effector(&c.grasp_q);
+        let pre = p.chain.end_effector(&c.pregrasp_q);
+        assert!(tool.translation.distance(g.center_m) < 0.005);
+        assert!(pre.translation.distance(g.center_m - g.approach_axis * 0.1) < 0.005);
+        for t in [tool, pre] {
+            // tool z along the approach axis; jaws (tool x) along the closing axis, either way
+            assert!(t.matrix3.z_axis.dot(g.approach_axis) > 0.9998, "{g:?}");
+            assert!(t.matrix3.x_axis.dot(g.closing_axis).abs() > 0.9998, "{g:?}");
+        }
+        checked += 1;
+    }
+    assert!(checked >= 4, "{}", d.summary());
+}

@@ -17,7 +17,7 @@ person reaches into it: stop, or replan from scratch. `robot_manipulation`
 plans against the person's forecast instead:
 
 - `SerialChain`: a DH revolute arm with forward kinematics, link collision
-  spheres and damped-least-squares position IK.
+  spheres and damped-least-squares position and full-pose IK.
 - `MotionProblem`: a static `ManipScene` plus a `robot_foresight::ForecastSet`
   of predicted agents (hands, people, other arms).
 - `time_scale_path`: path-velocity decomposition. Any geometric joint path is
@@ -26,7 +26,9 @@ plans against the person's forecast instead:
 - Motion proposers `DirectJointProposer`, `RrtConnectProposer` and
   `LearnedViaPointProposer`, gated by `MotionCertifier`.
 - Grasps: `AntipodalGraspSampler`, `AntipodalQualityCritic`,
-  `LearnedGraspScorer` and `ReachabilityCertifier`.
+  `LearnedGraspScorer` and `ReachabilityCertifier`, which certifies the
+  pre-grasp and grasp tool poses (approach and jaw direction, not only
+  position) by IK and returns the joint configurations.
 - `default_motion_pipeline` and `default_grasp_pipeline` assemble the
   classical stages of a `robot_foresight::HybridPipeline`.
 
@@ -91,7 +93,8 @@ Dependencies: `robot_foresight`, `glam`, `serde`.
 
 ## Limits
 
-- Position-only IK; no self-collision checking.
+- IK is local (damped least squares from a seed, with seeded restarts in
+  `ReachabilityCertifier`); no self-collision checking.
 - The collision-probability model assumes isotropic Gaussian error and
   independent agents.
 

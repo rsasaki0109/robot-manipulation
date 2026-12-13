@@ -184,17 +184,15 @@ pub(crate) fn arm(
     for (i, (p, z)) in frames.iter().take(6).enumerate() {
         let (p, z) = (c(*p), c(*z));
         let half = if i == 0 { 0.04 } else { 0.06 };
-        rod(
-            scene,
-            p - z * half,
-            p + z * half,
-            LINK_R * 1.15,
-            dark.clone(),
-        );
-        for (a, b) in [
-            (-(half + 0.004), -(half - 0.012)),
-            (half - 0.012, half + 0.004),
-        ] {
+        // The last joint turns about the last link itself (+z towards the
+        // tool): keep its housing behind the palm so the fingers show.
+        let (lo, hi) = if i == 5 {
+            (-2.0 * half, 0.0)
+        } else {
+            (-half, half)
+        };
+        rod(scene, p + z * lo, p + z * hi, LINK_R * 1.15, dark.clone());
+        for (a, b) in [(lo - 0.004, lo + 0.012), (hi - 0.012, hi + 0.004)] {
             rod(scene, p + z * a, p + z * b, LINK_R * 1.18, accent_m.clone());
         }
     }

@@ -3,14 +3,14 @@
 
 use std::sync::Arc;
 
-use glam::DVec3;
+use glam::{DAffine3, DMat3, DVec3};
 use robot_foresight::{
     Certificate, Certifier, Critic, ForesightError, InferenceModel, ProposalContext, Proposer,
-    Provenance,
+    Provenance, SplitMix64,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::SerialChain;
+use crate::{SerialChain, ORIENTATION_LENGTH_M};
 
 /// A point cloud with outward surface normals.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -81,6 +81,29 @@ pub struct GraspCandidate {
     pub friction_angle_a_rad: f64,
     /// Angle (rad) between the closing line and the second contact's inward normal.
     pub friction_angle_b_rad: f64,
+}
+
+impl GraspCandidate {
+    /// The tool pose that executes this grasp: origin at the centre, tool z
+    /// (the last DH frame's z, out of the flange) along the approach axis,
+    /// tool x (the jaws' opening direction) along the closing axis.
+    #[must_use]
+    pub fn tool_pose(&self) -> DAffine3 {
+        let z = self.approach_axis.normalize();
+        let x = (self.closing_axis - z * self.closing_axis.dot(z)).normalize();
+        DAffine3 {
+            matrix3: DMat3::from_cols(x, z.cross(x), z),
+            translation: self.center_m,
+        }
+    }
+
+    /// [`Self::tool_pose`] backed off along the approach axis by `offset_m`.
+    #[must_use]
+    pub fn pregrasp_pose(&self, offset_m: f64) -> DAffine3 {
+        let mut pose = self.tool_pose();
+        pose.translation -= self.approach_axis.normalize() * offset_m;
+        pose
+    }
 }
 
 /// Plan a grasp on a point cloud for an arm.
@@ -283,23 +306,137 @@ impl<M: InferenceModel> Critic<GraspProblem, GraspCandidate> for LearnedGraspSco
     }
 }
 
-/// Hard check: the grasp and pre-grasp points are reachable by position IK
-/// within `tolerance_m`, and the width fits the gripper. Margin is the
-/// tolerance minus the worse residual (m).
+/// Hard check: the width fits the gripper, and the pre-grasp and grasp
+/// tool poses ([`GraspCandidate::pregrasp_pose`], [`GraspCandidate::tool_pose`])
+/// are both reachable by pose IK, position within `tolerance_m` and
+/// orientation within `orientation_tolerance_rad`. The jaws are symmetric,
+/// so the tool may also be turned half a turn about the approach axis.
+///
+/// IK starts from the problem's seed and then from `restarts` seeded random
+/// configurations; the grasp pose is solved from the pre-grasp solution so
+/// the two are on the same branch. The margin is the smaller of the
+/// position slack (m) and the orientation slack times
+/// [`ORIENTATION_LENGTH_M`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReachabilityCertifier {
-    /// Accepted IK residual (m).
+    /// Accepted tool position error (m).
     pub tolerance_m: f64,
-    /// IK iterations.
+    /// Accepted tool orientation error (rad).
+    pub orientation_tolerance_rad: f64,
+    /// IK iterations per solve.
     pub iterations: usize,
+    /// Random IK seeds tried after the problem's seed.
+    pub restarts: usize,
 }
 
 impl Default for ReachabilityCertifier {
     fn default() -> Self {
         Self {
             tolerance_m: 0.005,
+            orientation_tolerance_rad: 0.02,
             iterations: 150,
+            restarts: 8,
         }
+    }
+}
+
+/// Configurations that execute a grasp, from [`ReachabilityCertifier::grasp_configurations`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GraspConfigurations {
+    /// Joint configuration at the pre-grasp pose (rad).
+    pub pregrasp_q: Vec<f64>,
+    /// Joint configuration at the grasp pose (rad).
+    pub grasp_q: Vec<f64>,
+    /// Whether the tool is turned half a turn about the approach axis
+    /// (closing along tool -x).
+    pub flipped: bool,
+    /// Worse tool position error of the two (m).
+    pub position_error_m: f64,
+    /// Worse tool orientation error of the two (rad).
+    pub orientation_error_rad: f64,
+}
+
+impl ReachabilityCertifier {
+    /// Joint configurations reaching the pre-grasp and grasp poses within
+    /// the tolerances, or the closest attempt's errors as the `Err` reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description of the best failed attempt.
+    pub fn grasp_configurations(
+        &self,
+        p: &GraspProblem,
+        g: &GraspCandidate,
+    ) -> Result<GraspConfigurations, String> {
+        let flip = DMat3::from_cols(-DVec3::X, -DVec3::Y, DVec3::Z);
+        let mut rng = SplitMix64::new(0x5eed);
+        let mut seeds = vec![p.seed_q.clone()];
+        for _ in 0..self.restarts {
+            seeds.push(
+                p.chain
+                    .joints
+                    .iter()
+                    .map(|j| rng.uniform(j.lower_rad, j.upper_rad))
+                    .collect(),
+            );
+        }
+        let mut best: Option<GraspConfigurations> = None;
+        let score = |c: &GraspConfigurations| {
+            c.position_error_m
+                .max(c.orientation_error_rad * ORIENTATION_LENGTH_M)
+        };
+        for seed in &seeds {
+            // Try first the jaw orientation nearer the seed's tool frame.
+            let tool = p.chain.end_effector(seed).matrix3;
+            let x = g.tool_pose().matrix3.x_axis;
+            let order = if tool.x_axis.dot(x) >= 0.0 {
+                [false, true]
+            } else {
+                [true, false]
+            };
+            for flipped in order {
+                let turn = |mut pose: DAffine3| {
+                    if flipped {
+                        pose.matrix3 *= flip;
+                    }
+                    pose
+                };
+                let pre = p
+                    .chain
+                    .solve_pose_ik(
+                        turn(g.pregrasp_pose(p.pregrasp_offset_m)),
+                        seed,
+                        self.iterations,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let grasp = p
+                    .chain
+                    .solve_pose_ik(turn(g.tool_pose()), &pre.q, self.iterations)
+                    .map_err(|e| e.to_string())?;
+                let c = GraspConfigurations {
+                    position_error_m: pre.position_error_m.max(grasp.position_error_m),
+                    orientation_error_rad: pre
+                        .orientation_error_rad
+                        .max(grasp.orientation_error_rad),
+                    pregrasp_q: pre.q,
+                    grasp_q: grasp.q,
+                    flipped,
+                };
+                if c.position_error_m <= self.tolerance_m
+                    && c.orientation_error_rad <= self.orientation_tolerance_rad
+                {
+                    return Ok(c);
+                }
+                if best.as_ref().is_none_or(|b| score(&c) < score(b)) {
+                    best = Some(c);
+                }
+            }
+        }
+        let b = best.ok_or("no IK attempt")?;
+        Err(format!(
+            "unreachable: IK residual {:.3} m, {:.3} rad",
+            b.position_error_m, b.orientation_error_rad
+        ))
     }
 }
 
@@ -315,23 +452,14 @@ impl Certifier<GraspProblem, GraspCandidate> for ReachabilityCertifier {
         if g.width_m > p.max_width_m {
             return reject("wider than the gripper".into());
         }
-        let pre = g.center_m - g.approach_axis * p.pregrasp_offset_m;
-        let mut worst: f64 = 0.0;
-        let mut seed = p.seed_q.clone();
-        for target in [pre, g.center_m] {
-            match p.chain.solve_position_ik(target, &seed, self.iterations) {
-                Ok((q, residual)) => {
-                    worst = worst.max(residual);
-                    seed = q;
-                }
-                Err(e) => return reject(e.to_string()),
-            }
-        }
-        if worst > self.tolerance_m {
-            return reject(format!("unreachable: IK residual {worst:.3} m"));
-        }
-        Certificate::Certified {
-            margin: self.tolerance_m - worst,
+        match self.grasp_configurations(p, g) {
+            Ok(c) => Certificate::Certified {
+                margin: (self.tolerance_m - c.position_error_m).min(
+                    (self.orientation_tolerance_rad - c.orientation_error_rad)
+                        * ORIENTATION_LENGTH_M,
+                ),
+            },
+            Err(reason) => reject(reason),
         }
     }
 }
