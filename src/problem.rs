@@ -54,13 +54,22 @@ impl MotionProblem {
         self.forecast.validate()
     }
 
-    /// Smallest static clearance (m) of the arm at `q`.
+    /// Smallest static clearance (m) of the arm at `q`: to the scene, and
+    /// to itself ([`SerialChain::self_clearance`]) when the chain has
+    /// self-collision pairs.
     #[must_use]
     pub fn static_clearance(&self, q: &[f64]) -> f64 {
-        if self.scene.spheres.is_empty() && self.scene.boxes.is_empty() {
+        if self.is_static_free() {
             return f64::INFINITY;
         }
-        self.static_clearance_of(&self.chain.collision_spheres(q))
+        self.static_clearance_of(q, &self.chain.collision_spheres(q))
+    }
+
+    /// Nothing static to hit: no scene and no self-collision pairs.
+    pub(crate) fn is_static_free(&self) -> bool {
+        self.scene.spheres.is_empty()
+            && self.scene.boxes.is_empty()
+            && self.chain.self_collision_pairs.is_empty()
     }
 
     /// Largest per-sphere collision probability of the arm at `q`, `t_s`.
@@ -81,12 +90,13 @@ impl MotionProblem {
         self.agent_clearance_of(&self.chain.collision_spheres(q), t_s)
     }
 
-    /// [`Self::static_clearance`] of precomputed collision spheres.
-    pub(crate) fn static_clearance_of(&self, spheres: &[DVec3]) -> f64 {
+    /// [`Self::static_clearance`] at `q` with its collision spheres
+    /// precomputed.
+    pub(crate) fn static_clearance_of(&self, q: &[f64], spheres: &[DVec3]) -> f64 {
         spheres
             .iter()
             .map(|p| self.scene.clearance(*p, self.chain.link_radius_m))
-            .fold(f64::INFINITY, f64::min)
+            .fold(self.chain.self_clearance(q), f64::min)
     }
 
     /// [`Self::risk`] of precomputed collision spheres.
@@ -118,7 +128,7 @@ impl MotionProblem {
             .joints
             .iter()
             .zip(from.iter().zip(to))
-            .map(|(j, (a, b))| (b - a).abs() / j.max_velocity_radps)
+            .map(|(j, (a, b))| (b - a).abs() / j.max_velocity)
             .fold(0.0, f64::max)
     }
 }

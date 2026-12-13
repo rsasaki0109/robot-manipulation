@@ -95,7 +95,7 @@ impl RrtConnectProposer {
     /// every sample.
     fn edge_free(&self, p: &MotionProblem, a: &[f64], b: &[f64]) -> bool {
         let margin = self.scaling.static_margin_m;
-        if p.scene.spheres.is_empty() && p.scene.boxes.is_empty() {
+        if p.is_static_free() {
             // static clearance is infinite everywhere
             return f64::INFINITY > margin;
         }
@@ -120,7 +120,7 @@ impl RrtConnectProposer {
                 *qi = x + (y - x) * u;
             }
             p.chain.collision_spheres_into(&q, &mut spheres);
-            let slack = p.static_clearance_of(&spheres) - margin;
+            let slack = p.static_clearance_of(&q, &spheres) - margin;
             if slack.is_nan() || slack <= 0.0 {
                 return false;
             }
@@ -182,7 +182,7 @@ impl RrtConnectProposer {
                 .chain
                 .joints
                 .iter()
-                .map(|j| rng.uniform(j.lower_rad, j.upper_rad))
+                .map(|j| rng.uniform(j.lower, j.upper))
                 .collect();
             if let Some(new) = self.extend(p, &mut a, &sample) {
                 let target = a[new].0.clone();
@@ -380,7 +380,7 @@ impl Certifier<MotionProblem, JointTrajectory> for MotionCertifier {
             let t = (first.t_s + k as f64 * self.sample_dt_s).min(t_end);
             let Some(q) = s.q_at(t) else { break };
             p.chain.collision_spheres_into(&q, &mut spheres);
-            let clear = p.static_clearance_of(&spheres);
+            let clear = p.static_clearance_of(&q, &spheres);
             if clear <= 0.0 {
                 return reject("static collision", t);
             }
@@ -505,7 +505,7 @@ mod tests {
         p.chain
             .joints
             .iter()
-            .map(|j| rng.uniform(j.lower_rad, j.upper_rad))
+            .map(|j| rng.uniform(j.lower, j.upper))
             .collect()
     }
 

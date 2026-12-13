@@ -103,9 +103,10 @@ pub fn time_scale_path(
         .iter()
         .map(|q| problem.chain.collision_spheres(q))
         .collect();
-    if let Some(k) = spheres
+    if let Some(k) = samples
         .iter()
-        .position(|sp| problem.static_clearance_of(sp) <= scaling.static_margin_m)
+        .zip(&spheres)
+        .position(|(q, sp)| problem.static_clearance_of(q, sp) <= scaling.static_margin_m)
     {
         return Err(ForesightError::NoSolution(format!(
             "path collides with the scene at sample {k}"

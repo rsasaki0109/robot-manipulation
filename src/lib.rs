@@ -4,8 +4,10 @@
 //! when a person reaches into it: stop, or replan from scratch.
 //! `robot_manipulation` plans against the person's *forecast* instead:
 //!
-//! - [`SerialChain`] is a DH revolute arm with forward kinematics, link
-//!   collision spheres and damped-least-squares position and full-pose IK.
+//! - [`SerialChain`] is a serial arm of revolute and prismatic joints,
+//!   given by DH parameters or read from URDF ([`SerialChain::from_urdf`]),
+//!   with forward kinematics, link collision spheres and damped-least-squares
+//!   position and full-pose IK.
 //! - [`MotionProblem`] pairs a static [`ManipScene`] with a
 //!   [`robot_foresight::ForecastSet`] of predicted agents (hands, people,
 //!   other arms).
@@ -40,12 +42,15 @@ mod reactive;
 mod scene;
 mod timing;
 mod trajectory;
+mod urdf;
 
 pub use active::{
     aligned_by_jaws, grasp_outcome, wrist_torque, BarObject, GraspOutcome, ObjectBelief,
     ObjectState, ParallelGripper, TopDownGrasp, MAX_JAW_MISALIGNMENT_RAD,
 };
-pub use chain::{DhParams, PoseIk, RevoluteJoint, SerialChain, ORIENTATION_LENGTH_M};
+pub use chain::{
+    DhParams, Joint, JointKind, JointPlacement, PoseIk, SerialChain, ORIENTATION_LENGTH_M,
+};
 pub use grasp::{
     grasp_features, AntipodalGraspSampler, AntipodalQualityCritic, GraspCandidate,
     GraspConfigurations, GraspProblem, LearnedGraspScorer, PointCloud, ReachabilityCertifier,
@@ -64,3 +69,4 @@ pub use reactive::{
 pub use scene::{Aabb, ManipScene, Sphere};
 pub use timing::{time_scale_path, TimeScaling};
 pub use trajectory::{JointTrajectory, JointWaypoint};
+pub use urdf::UrdfError;

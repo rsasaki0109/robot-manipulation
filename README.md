@@ -16,8 +16,13 @@ A motion planner that treats the workspace as static has two options when a
 person reaches into it: stop, or replan from scratch. `robot_manipulation`
 plans against the person's forecast instead:
 
-- `SerialChain`: a DH revolute arm with forward kinematics, link collision
-  spheres and damped-least-squares position and full-pose IK.
+- `SerialChain`: a serial arm of revolute and prismatic joints, from DH
+  parameters or URDF (`SerialChain::from_urdf`), with forward kinematics,
+  link collision spheres, optional self-collision checking
+  (`with_self_collision`) and damped-least-squares position and full-pose
+  IK. `assets/panda_arm.urdf` is a kinematic Franka Panda; `tests/urdf.rs`
+  checks it against Franka's published DH parameters (to 1e-12) and plans
+  a folded-elbow swing that would drive the hand through the upper arm.
 - `MotionProblem`: a static `ManipScene` plus a `robot_foresight::ForecastSet`
   of predicted agents (hands, people, other arms).
 - `time_scale_path`: path-velocity decomposition. Any geometric joint path is
@@ -152,12 +157,18 @@ that forces RRT-Connect to search (`post`). On one cloud CPU core the full
 motion pipeline takes about 2.5 ms and 0.56 ms respectively; the grasp
 pipeline, which solves full-pose IK for each candidate, about 0.8 ms.
 
-Dependencies: `robot_foresight`, `glam`, `serde`.
+Dependencies: `robot_foresight`, `glam`, `serde`, `roxmltree`.
 
 ## Limits
 
 - IK is local (damped least squares from a seed, with seeded restarts in
-  `ReachabilityCertifier`); no self-collision checking.
+  `ReachabilityCertifier`).
+- Collision geometry is a chain of spheres (scene) and capsules (self) of
+  one radius along the segments between joint origins; URDF `<collision>`
+  meshes are ignored. Self-collision pairs come from sampling, like MoveIt's
+  allowed-collision matrix, and are coarse for links that sit close together.
+- URDF: one serial base-to-tip path; mimic, floating and planar joints are
+  rejected. No comparison against MoveIt 2 / OMPL yet.
 - The collision-probability model assumes isotropic Gaussian error and
   independent agents.
 
