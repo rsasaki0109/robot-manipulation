@@ -159,6 +159,39 @@ pub(crate) fn compose(
     sim_end_s: f64,
     hand_leaves_s: f64,
 ) -> RgbImage {
+    let labels = [0, 1].map(|p| match statuses[p] {
+        Status::Arrived => (
+            format!("arrived  {:.2} s", panels[p].arrival_s),
+            panels[p].color,
+        ),
+        Status::Waiting => ("waiting for the hand…".to_owned(), HAND),
+        Status::Moving => ("moving".to_owned(), FG),
+    });
+    compose_split(
+        fonts,
+        panels,
+        images,
+        &labels,
+        26.0,
+        t_s,
+        sim_end_s,
+        Some((hand_leaves_s, "hand forecast to leave")),
+    )
+}
+
+/// Two panels with free status labels, a timeline to `sim_end_s` and an
+/// optional dashed marker on it.
+#[allow(clippy::too_many_arguments)] // one frame's overlay
+pub(crate) fn compose_split(
+    fonts: &Fonts,
+    panels: &[Panel; 2],
+    images: [&RgbaImage; 2],
+    labels: &[(String, Rgb<u8>); 2],
+    status_px: f32,
+    t_s: f64,
+    sim_end_s: f64,
+    marker: Option<(f64, &str)>,
+) -> RgbImage {
     let mut img = RgbImage::from_pixel(W, H, BG);
     for (p, panel) in images.iter().enumerate() {
         for (x, y, px) in panel.enumerate_pixels() {
@@ -182,7 +215,7 @@ pub(crate) fn compose(
     );
 
     let (bold, regular) = (&fonts.bold, &fonts.regular);
-    for (p, (panel, status)) in panels.iter().zip(statuses).enumerate() {
+    for (p, (panel, (label, color))) in panels.iter().zip(labels).enumerate() {
         let cx = (PANEL_W / 2 + PANEL_W * p as u32) as f32;
         text(
             &mut img,
@@ -204,20 +237,15 @@ pub(crate) fn compose(
             Anchor::MiddleTop,
             panel.subtitle,
         );
-        let (label, color) = match status {
-            Status::Arrived => (format!("arrived  {:.2} s", panel.arrival_s), panel.color),
-            Status::Waiting => ("waiting for the hand…".to_owned(), HAND),
-            Status::Moving => ("moving".to_owned(), FG),
-        };
         text(
             &mut img,
             bold,
-            26.0,
-            color,
+            status_px,
+            *color,
             cx,
             PANEL_H as f32 - 22.0,
             Anchor::MiddleBottom,
-            &label,
+            label,
         );
     }
 
@@ -260,20 +288,22 @@ pub(crate) fn compose(
             &end,
         );
     }
-    let hx = sx(hand_leaves_s).round() as i32;
-    for y in (top + 8..top + BAR_H as i32 - 16).step_by(6) {
-        draw_filled_rect_mut(&mut img, Rect::at(hx - 1, y).of_size(2, 3), HAND);
+    if let Some((at_s, what)) = marker {
+        let hx = sx(at_s).round() as i32;
+        for y in (top + 8..top + BAR_H as i32 - 16).step_by(6) {
+            draw_filled_rect_mut(&mut img, Rect::at(hx - 1, y).of_size(2, 3), HAND);
+        }
+        text(
+            &mut img,
+            bold,
+            11.0,
+            HAND,
+            hx as f32,
+            (top + BAR_H as i32 - 3) as f32,
+            Anchor::MiddleBottom,
+            what,
+        );
     }
-    text(
-        &mut img,
-        bold,
-        11.0,
-        HAND,
-        hx as f32,
-        (top + BAR_H as i32 - 3) as f32,
-        Anchor::MiddleBottom,
-        "hand forecast to leave",
-    );
     let tx = sx(t_s).round() as i32;
     draw_filled_rect_mut(&mut img, Rect::at(tx - 1, top + 6).of_size(2, 46), FG);
     text(

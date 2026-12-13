@@ -35,6 +35,13 @@ plans against the person's forecast instead:
   lands on the top face, the jaws close on air, the bar slips or holds), and
   each outcome is an observation (`observe_over`, `observe_clear`,
   `observe_jaws_aligned`, `observe_wrist_torque`).
+- Moving while perceiving: `run_episode` picks a box off a conveyor with a
+  wrist camera (`WristCamera`: rate, latency, range-dependent noise), a
+  Kalman filter that fuses delayed frames at their capture time and predicts
+  forward (`MotionFilter`), a task-space MPC (`TaskSpaceMpc`) and a joint
+  servo, all on one simulated clock at their own rates. `Architecture`
+  chooses between re-planning continuously (`Streaming`) and stopping to
+  look, then running one open-loop plan (`StopAndGo`).
 - `default_motion_pipeline` and `default_grasp_pipeline` assemble the
   classical stages of a `robot_foresight::HybridPipeline`.
 
@@ -62,6 +69,38 @@ The world here is the same simplified model the planner scores with, not
 a physics engine: the video shows the belief loop, not sim-to-real
 robustness.
 
+### Moving while perceiving
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/conveyor.png">
+    <img src="docs/conveyor.gif" alt="Split view of a box on a conveyor whose speed wobbles by 15 %. Left, stop-look-plan-move: the arm stops, looks for 0.5 s, runs its intercept plan blind, misses, lifts, looks again and grasps at 3.93 s. Right, perception, MPC and servo running at once: the arm tracks the box, descends once the estimate is sharp and grasps at 1.57 s. A closing card gives the 50-seed statistics" width="900">
+  </picture>
+  <br><sub>Both panels run <code>run_episode</code> on the same scene, seed and camera noise; only the architecture differs. Blue dots: camera frames as they reach the estimator (grey: frames the stop-and-go arm ignores while moving). Ring: the estimate the planner acts on. Coloured dots: the tool path it intends.</sub>
+</p>
+
+`cargo run --release --example conveyor_pick` over 50 seeds (camera 30 Hz
+with 60 ms latency, MPC 50 Hz, servo 500 Hz, tool limits 0.6 m/s and
+3 m/s², both filters told that the belt runs along y):
+
+| belt | architecture | grasped | median | p90 |
+|---|---|---|---|---|
+| steady 15 cm/s | stop-and-go, look 0.5 s | 50/50 | 1.93 s | 4.23 s |
+| steady 15 cm/s | stop-and-go, look 1.0 s | 49/50 | 2.30 s | 2.30 s |
+| steady 15 cm/s | streaming | 50/50 | 1.69 s | 1.77 s |
+| ±15 % wobble | stop-and-go, look 0.5 s | 37/50 | 1.95 s | 4.35 s |
+| ±15 % wobble | stop-and-go, look 1.0 s | 26/50 | 2.28 s | 2.33 s |
+| ±15 % wobble | streaming | 50/50 | 1.71 s | 2.15 s |
+
+On a steady belt a careful stop-and-go arm gets there, about 0.6 s later.
+When the belt's speed wanders, a plan extrapolated from one look goes stale
+before it lands, and retrying costs a full stop-look-plan cycle each time;
+the streaming arm keeps correcting and does not notice. It is not faster on
+every seed (stop-and-go wins seeds 1 and 9 with the 0.5 s look), and the
+video's seed 5 is one where stop-and-go misses once. The world is a
+kinematic simulation with the same contact model the planners use, not a
+physics engine; planning compute time is charged to neither architecture.
+
 ## Example
 
 ```bash
@@ -85,10 +124,12 @@ cargo run --example arm_shared_workspace -- --trace > target/hero-trace.jsonl
 cargo run --release --manifest-path tools/hero/Cargo.toml -- target/hero-trace.jsonl docs/hero.gif
 cargo run --release --manifest-path tools/hero/Cargo.toml -- montage docs/montage.gif
 cargo run --release --manifest-path tools/hero/Cargo.toml -- active docs/active.gif
+cargo run --release --manifest-path tools/hero/Cargo.toml -- conveyor docs/conveyor.gif
 ```
 
 The montage and the active-grasping video plan and simulate their scenes in
-the tool itself (`tools/hero/src/montage.rs`, `tools/hero/src/active.rs`).
+the tool itself (`tools/hero/src/montage.rs`, `tools/hero/src/active.rs`);
+the conveyor video renders two `run_episode` runs (`tools/hero/src/conveyor.rs`).
 
 No GPU is needed: Mesa's lavapipe Vulkan driver (`mesa-vulkan-drivers`)
 renders it on the CPU in about 30 s.
