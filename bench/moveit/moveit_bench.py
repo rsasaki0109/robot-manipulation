@@ -4,6 +4,7 @@ python3.12 moveit_bench.py filter QUERIES.json      # mark moveit_valid in place
 python3.12 moveit_bench.py plan QUERIES.json OUT.json [planner_id] [timeout_s]
 python3.12 moveit_bench.py validate QUERIES.json RESULTS.json  # mesh-check paths
 python3.12 moveit_bench.py states STATES.json QUERIES.json     # free-space agreement
+python3.12 moveit_bench.py moveit-queries STATES.json QUERIES.json OUT.json  # MoveIt-free pairs
 """
 import json
 import math
@@ -90,6 +91,19 @@ def states(path, queries_path):
         print(f"{name}: MoveIt free {len(mf)}/{len(rs)}, of which free here {both} "
               f"({100 * both / max(len(mf), 1):.0f} %); free here but not in MoveIt: {extra}")
     os._exit(0)
+
+
+def moveit_queries(states_path, queries_path, out, n=100):
+    """Queries from states MoveIt finds free (consecutive pairs per scene),
+    to measure what the conservative capsules cost."""
+    states = json.load(open(states_path))["states"]
+    doc = json.load(open(queries_path))
+    qs = []
+    for s in doc["scenes"]:
+        free = [r["q"] for r in states if r["scene"] == s["name"] and r["moveit_free"]]
+        qs += [{"scene": s["name"], "start": a, "goal": b, "moveit_valid": True}
+               for a, b in list(zip(free[::2], free[1::2]))[:n]]
+    json.dump({"scenes": doc["scenes"], "queries": qs}, open(out, "w"), indent=1)
 
 
 def filter_queries(path):
@@ -186,6 +200,8 @@ if __name__ == "__main__":
         filter_queries(*a)
     elif cmd == "plan":
         plan(a[0], a[1], *(a[2:3]), *(float(x) for x in a[3:4]))
+    elif cmd == "moveit-queries":
+        moveit_queries(*a)
     elif cmd == "states":
         states(*a)
     elif cmd == "validate":

@@ -263,7 +263,9 @@ def main():
     links["panda_hand"] = np.vstack([stl(f"{MESHES}/hand.stl"), left, right])
     for name, tris in links.items():
         tris = subdivide(tris)
-        caps = fit(tris)
+        # the wrist links get more, smaller capsules: they decide most of
+        # the self-collisions the capsules add to the meshes
+        caps = fit(tris, max_caps=6, gain=0.97) if name in ("panda_link5", "panda_link7") else fit(tris)
         # round the radius up so the printed (4-decimal) capsules still contain the mesh
         print(f"  <!-- {name}: {len(caps)} capsule(s), max protrusion {check(tris, caps) * 1e3:.3f} mm -->")
         for _, a, b, r in caps:

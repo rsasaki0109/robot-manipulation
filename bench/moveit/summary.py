@@ -11,6 +11,7 @@ queries, ours, moveit = (json.load(open(p)) for p in sys.argv[1:4])
 runs = {"robot_manipulation": ours["results"], "MoveIt 2 (OMPL RRTConnect)": moveit["results"]}
 # a query is "blocked" when this crate could not take the straight joint path
 blocked = {r["index"] for r in ours["results"] if r.get("proposer") not in (None, "direct_joint")}
+show_blocked = "--no-blocked" not in sys.argv
 
 
 def length(w):
@@ -24,6 +25,8 @@ def pct(xs, p):
 
 def row(name, rs, label):
     ok = [r for r in rs if r["success"]]
+    if not ok:
+        return f"| {label} | {name} | 0/{len(rs)} | | | | |"
     t = [r["time_s"] * 1e3 for r in ok]
     free = sum(r.get("mesh_free", False) for r in ok)
     lens = [length(r["waypoints"]) for r in ok]
@@ -34,8 +37,10 @@ def row(name, rs, label):
 print("| queries | planner | solved | median ms | p95 ms | median path (rad) | collision-free (mesh, 0.01 rad) |")
 print("|---|---|---|---|---|---|---|")
 scenes = [s["name"] for s in queries["scenes"]]
-for label, pick in [(s, lambda r, s=s: r["scene"] == s) for s in scenes] + [
-        ("all", lambda r: True), ("straight path blocked", lambda r: r["index"] in blocked)]:
+groups = [(s, lambda r, s=s: r["scene"] == s) for s in scenes] + [("all", lambda r: True)]
+if show_blocked:
+    groups.append(("straight path blocked", lambda r: r["index"] in blocked))
+for label, pick in groups:
     for name, rs in runs.items():
         print(row(name, [r for r in rs if pick(r)], label))
 mv = [r["moveit_planning_time_s"] * 1e3 for r in moveit["results"] if r["success"]]

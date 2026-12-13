@@ -28,11 +28,21 @@ python3.12 bench/moveit/moveit_bench.py validate target/bench/queries.json targe
 python3 bench/moveit/summary.py target/bench/queries.json target/bench/ours.json target/bench/moveit.json
 ```
 
-Free-space agreement of the two collision models:
+Free-space agreement of the two collision models, and a second query set
+sampled free in MoveIt's model (plan, validate and summarize it as above,
+with `--no-blocked` for `summary.py`):
 
 ```bash
 cargo run --release --example panda_bench -- states target/bench/states.json 1000
 python3.12 bench/moveit/moveit_bench.py states target/bench/states.json target/bench/queries.json
+python3.12 bench/moveit/moveit_bench.py moveit-queries target/bench/states.json \
+  target/bench/queries.json target/bench/mq.json
+```
+
+Refit the capsules (prints URDF `<collision>` elements; a few minutes):
+
+```bash
+python3.12 bench/moveit/fit_capsules.py
 ```
 
 ## What is compared
@@ -61,9 +71,9 @@ python3.12 bench/moveit/moveit_bench.py states target/bench/states.json target/b
 
 - The two planners do not solve the same collision problem: this crate's
   capsules contain the meshes, so it is conservative and rejects part of the
-  free space MoveIt accepts (see `states`). Queries are sampled free in this
-  crate's model, which favours it; MoveIt-free states that the capsules
-  reject are not in the set.
+  free space MoveIt accepts (see `states`). The first query set is sampled
+  free in this crate's model, which favours it; the second (`moveit-queries`)
+  is sampled free in MoveIt's and shows the cost.
 - The trajectories are timed differently (velocity limits only here;
   velocity and acceleration limits in MoveIt), so durations are not
   compared; path lengths are.

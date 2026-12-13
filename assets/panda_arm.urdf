@@ -28,14 +28,16 @@
   </link>
   <link name="panda_link5">
     <collision><origin xyz="0.0010 0.0237 -0.1624" rpy="0 0.3898 1.6092"/><geometry><cylinder radius="0.0721" length="0.1158"/></geometry></collision>
-    <collision><origin xyz="0.0010 0.0534 -0.0503" rpy="0 2.9486 -1.9656"/><geometry><cylinder radius="0.0704" length="0.1098"/></geometry></collision>
+    <collision><origin xyz="0.0015 0.0699 -0.0910" rpy="0 2.4262 -1.6746"/><geometry><cylinder radius="0.0565" length="0.0570"/></geometry></collision>
+    <collision><origin xyz="-0.0005 0.0482 -0.0329" rpy="0 2.6166 -1.5242"/><geometry><cylinder radius="0.0712" length="0.0768"/></geometry></collision>
   </link>
   <link name="panda_link6">
     <collision><origin xyz="0.0144 0.0015 0.0074" rpy="0 1.6607 0.6350"/><geometry><cylinder radius="0.0607" length="0.0208"/></geometry></collision>
     <collision><origin xyz="0.0723 0.0038 0.0007" rpy="0 0.0000 0.0000"/><geometry><cylinder radius="0.0814" length="0.0000"/></geometry></collision>
   </link>
   <link name="panda_link7">
-    <collision><origin xyz="0.0144 0.0154 0.0757" rpy="0 1.5054 0.8200"/><geometry><cylinder radius="0.0494" length="0.0563"/></geometry></collision>
+    <collision><origin xyz="0.0086 0.0092 0.0751" rpy="0 1.5054 0.8200"/><geometry><cylinder radius="0.0494" length="0.0394"/></geometry></collision>
+    <collision><origin xyz="0.0491 0.0411 0.0810" rpy="0 1.6281 2.2210"/><geometry><cylinder radius="0.0262" length="0.0429"/></geometry></collision>
   </link>
   <link name="panda_link8"/>
   <link name="panda_hand">

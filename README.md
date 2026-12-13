@@ -18,11 +18,13 @@ plans against the person's forecast instead:
 
 - `SerialChain`: a serial arm of revolute and prismatic joints, from DH
   parameters or URDF (`SerialChain::from_urdf`), with forward kinematics,
-  link collision spheres, optional self-collision checking
-  (`with_self_collision`) and damped-least-squares position and full-pose
-  IK. `assets/panda_arm.urdf` is a kinematic Franka Panda; `tests/urdf.rs`
-  checks it against Franka's published DH parameters (to 1e-12) and plans
-  a folded-elbow swing that would drive the hand through the upper arm.
+  capsule collision geometry (from URDF collision primitives, or a sphere
+  chain along the links), self-collision checking (pairs from an SRDF, as
+  MoveIt does, or sampled) and damped-least-squares position and full-pose
+  IK. `assets/panda_arm.urdf` is a Franka Panda whose capsules contain
+  MoveIt's collision meshes; `tests/urdf.rs` checks its kinematics against
+  Franka's published DH parameters (to 1e-12) and plans around a
+  self-collision.
 - `MotionProblem`: a static `ManipScene` plus a `robot_foresight::ForecastSet`
   of predicted agents (hands, people, other arms).
 - `time_scale_path`: path-velocity decomposition. Any geometric joint path is
@@ -159,16 +161,54 @@ pipeline, which solves full-pose IK for each candidate, about 0.8 ms.
 
 Dependencies: `robot_foresight`, `glam`, `serde`, `roxmltree`.
 
+## Against MoveIt 2
+
+`bench/moveit` plans the same Franka Panda queries with this crate and with
+MoveIt 2 (ROS 2 Jazzy, OMPL RRTConnect, `moveit_resources_panda`), in three
+scenes (no obstacles, a table with a post, a bookcase), and checks every
+returned path with MoveIt's own collision checker on the Panda's meshes
+(waypoints interpolated at 0.01 rad). One machine, single-threaded, one run.
+
+Queries sampled free in this crate's model (300; all also free for MoveIt):
+
+| | solved | median | p95 | collision-free paths |
+|---|---|---|---|---|
+| robot_manipulation | 300/300 | 1.2 ms | 13 ms | 300/300 |
+| MoveIt 2 | 292/300 | 11.3 ms (own `planning_time` 6.9 ms) | 23 ms | 286/292 |
+| ... of them, the 72 the straight joint path cannot solve: robot_manipulation | 72/72 | 6.2 ms | 25 ms | 72/72 |
+| ... MoveIt 2 | 64/72 | 17.1 ms | 29 ms | 58/64 |
+
+MoveIt's failures are trajectories its own `ValidateSolution` rejected, and
+its colliding paths are ones that check passed: both come from collisions
+between the discretely checked states of OMPL and the time-parameterized
+trajectory.
+
+Queries sampled free in MoveIt's model (300):
+
+| | solved | median | collision-free paths |
+|---|---|---|---|
+| robot_manipulation | 137/300 | 1.3 ms | 137/137 |
+| MoveIt 2 | 286/300 | 14.5 ms | 277/286 |
+
+So it is not yet a MoveIt replacement: the capsules contain the meshes and
+never call a colliding state free (0 of 3000 random states), but they give
+up about a third of the free space (68 % of MoveIt-free states are free
+here), mostly at the wrist, where the forearm (link 5) and link 7 capsules
+meet. On the problems it accepts it is about 10x faster and every path it
+returned was collision-free. Path lengths are within a few percent;
+durations are not compared (velocity limits only here, velocity and
+acceleration in MoveIt). Setup and caveats: `bench/moveit/README.md`.
+
 ## Limits
 
 - IK is local (damped least squares from a seed, with seeded restarts in
   `ReachabilityCertifier`).
-- Collision geometry is a chain of spheres (scene) and capsules (self) of
-  one radius along the segments between joint origins; URDF `<collision>`
-  meshes are ignored. Self-collision pairs come from sampling, like MoveIt's
-  allowed-collision matrix, and are coarse for links that sit close together.
+- Collision geometry is capsules (or a sphere chain along the links);
+  URDF `<collision>` meshes are not read, and capsules fitted around them
+  (`bench/moveit/fit_capsules.py`) are conservative: about a third of the
+  Panda's free space is lost (see above).
 - URDF: one serial base-to-tip path; mimic, floating and planar joints are
-  rejected. No comparison against MoveIt 2 / OMPL yet.
+  rejected; joints off that path (such as the Panda's fingers) are fixed.
 - The collision-probability model assumes isotropic Gaussian error and
   independent agents.
 
