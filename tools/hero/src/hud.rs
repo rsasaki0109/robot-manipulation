@@ -304,6 +304,20 @@ pub(crate) fn badge(img: &mut RgbImage, fonts: &Fonts, index: usize, count: usiz
     );
 }
 
+/// Free text in the top-right corner.
+pub(crate) fn corner(img: &mut RgbImage, fonts: &Fonts, s: &str) {
+    text(
+        img,
+        &fonts.bold,
+        15.0,
+        FG,
+        W as f32 - 16.0,
+        24.0,
+        Anchor::RightMiddle,
+        s,
+    );
+}
+
 /// One full-width panel with a title, a status line and the time.
 #[allow(clippy::too_many_arguments)] // the labels of one shot
 pub(crate) fn compose_single(

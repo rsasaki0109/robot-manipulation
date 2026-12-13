@@ -19,9 +19,14 @@
 //!   [`LearnedGraspScorer`], [`ReachabilityCertifier`]) plug into
 //!   [`robot_foresight::HybridPipeline`], gated by the same certifiers
 //!   whatever produced them.
+//! - [`ObjectBelief`] is active grasping: a particle belief over an
+//!   object's pose and centre of mass, sharpened by what failed grasps feel
+//!   (a finger on the top face, the jaws squaring the object up, the wrist
+//!   torque while lifting).
 
 #![deny(missing_docs)]
 
+mod active;
 mod chain;
 mod grasp;
 mod motion;
@@ -31,6 +36,10 @@ mod scene;
 mod timing;
 mod trajectory;
 
+pub use active::{
+    aligned_by_jaws, grasp_outcome, wrist_torque, BarObject, GraspOutcome, ObjectBelief,
+    ObjectState, ParallelGripper, TopDownGrasp, MAX_JAW_MISALIGNMENT_RAD,
+};
 pub use chain::{DhParams, PoseIk, RevoluteJoint, SerialChain, ORIENTATION_LENGTH_M};
 pub use grasp::{
     grasp_features, AntipodalGraspSampler, AntipodalQualityCritic, GraspCandidate,

@@ -29,6 +29,12 @@ plans against the person's forecast instead:
   `LearnedGraspScorer` and `ReachabilityCertifier`, which certifies the
   pre-grasp and grasp tool poses (approach and jaw direction, not only
   position) by IK and returns the joint configurations.
+- Active grasping: `ObjectBelief` is a particle belief over a bar's planar
+  pose and centre of mass. `best_grasp` picks the top-down grasp most likely
+  to lift it; `grasp_outcome` is the quasi-static contact model (a finger
+  lands on the top face, the jaws close on air, the bar slips or holds), and
+  each outcome is an observation (`observe_over`, `observe_clear`,
+  `observe_jaws_aligned`, `observe_wrist_torque`).
 - `default_motion_pipeline` and `default_grasp_pipeline` assemble the
   classical stages of a `robot_foresight::HybridPipeline`.
 
@@ -41,6 +47,20 @@ plans against the person's forecast instead:
   </picture>
   <br><sub>Every pose is planner output, rendered with the Robot Native Engine. Scenes 1, 3 and 4 plan against the floor, the mount and the table drawn with them. In scene 4 only the final approach, where the gripper meets the object, ignores the object.</sub>
 </p>
+
+### Active grasping
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/active.png">
+    <img src="docs/active.gif" alt="The camera's estimate of a bar is about 3 cm off and its steel-headed end is heavy. Attempt 1 (P 18%) lands a finger on the top face; the touch narrows the belief across the bar from 2.2 to 1.0 cm. Attempt 2 (P 30%) closes on the bar, which squares it up, but the bar turns in the grip when lifted; the wrist torque puts the centre of mass 7.8 cm from the grip. Attempt 3 grasps over it and lifts the bar" width="900">
+  </picture>
+  <br><sub>The camera's estimate is off and the weight is hidden. Each grasp is the belief's most likely to succeed; what it does comes from the contact model applied to the hidden true state, and the belief learns only what the gripper would feel. Blue dots: possible bar centres; orange: possible centres of mass.</sub>
+</p>
+
+The world here is the same simplified model the planner scores with, not
+a physics engine: the video shows the belief loop, not sim-to-real
+robustness.
 
 ## Example
 
@@ -64,9 +84,11 @@ same trace, and encodes the GIF and a still poster:
 cargo run --example arm_shared_workspace -- --trace > target/hero-trace.jsonl
 cargo run --release --manifest-path tools/hero/Cargo.toml -- target/hero-trace.jsonl docs/hero.gif
 cargo run --release --manifest-path tools/hero/Cargo.toml -- montage docs/montage.gif
+cargo run --release --manifest-path tools/hero/Cargo.toml -- active docs/active.gif
 ```
 
-The montage plans its four scenes in the tool itself (`tools/hero/src/montage.rs`).
+The montage and the active-grasping video plan and simulate their scenes in
+the tool itself (`tools/hero/src/montage.rs`, `tools/hero/src/active.rs`).
 
 No GPU is needed: Mesa's lavapipe Vulkan driver (`mesa-vulkan-drivers`)
 renders it on the CPU in about 30 s.
@@ -87,7 +109,7 @@ cargo bench --bench planning
 (`shared_workspace`, where retiming around the forecast dominates) and a post
 that forces RRT-Connect to search (`post`). On one cloud CPU core the full
 motion pipeline takes about 2.5 ms and 0.56 ms respectively; the grasp
-pipeline about 0.48 ms.
+pipeline, which solves full-pose IK for each candidate, about 0.8 ms.
 
 Dependencies: `robot_foresight`, `glam`, `serde`.
 
