@@ -1,0 +1,17 @@
+[package]
+name = "hero"
+description = "Renders docs/hero.gif from the arm_shared_workspace trace with the Robot Native Engine wgpu renderer"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+# Kept out of the robot_manipulation build: this tool pulls in wgpu.
+[workspace]
+
+[dependencies]
+png = "0.18"
+rne_math = { git = "https://github.com/rsasaki0109/RobotNativeEngine", rev = "9b8164de50a42c5ffe44bab8d62e781ae60027fa" }
+rne_render = { git = "https://github.com/rsasaki0109/RobotNativeEngine", rev = "9b8164de50a42c5ffe44bab8d62e781ae60027fa" }
+rne_render_wgpu = { git = "https://github.com/rsasaki0109/RobotNativeEngine", rev = "9b8164de50a42c5ffe44bab8d62e781ae60027fa" }
+serde_json = "1"

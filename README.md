@@ -1,6 +1,12 @@
 # robot-manipulation
 
-![A classical sweep waits 1.8 s for a resting hand and arrives at 3.00 s; a learned via-point route swings under the hand's forecast, certifies, and arrives at 1.40 s](docs/hero.gif)
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/hero.png">
+    <img src="docs/hero.gif" alt="Two 6-DOF arms share a workspace with a resting hand that is forecast to withdraw at t = 2 s. The classical direct sweep stops in front of the hand, waits 1.8 s and arrives at 3.00 s; the learned via-point route swings under the hand's forecast, certifies, and arrives at 1.40 s" width="900">
+  </picture>
+  <br><sub>Rendered with the <a href="https://github.com/rsasaki0109/RobotNativeEngine">Robot Native Engine</a> wgpu renderer from the planned trajectories of <code>examples/arm_shared_workspace.rs</code>. The arm is drawn as its collision model; the learned route keeps at least 0.21 m from the hand.</sub>
+</p>
 
 Arm motion and grasp planning around a world that keeps moving, with learned
 and classical stages behind the same certifiers. Built on
@@ -37,12 +43,17 @@ via-point route swings the arm under the hand, certifies, and arrives at
 1.40 s. The models are labelled stand-ins with the shapes a trained network
 would have.
 
-The GIF above is drawn from this example's planned trajectories:
+The GIF above is rendered from this example's planned trajectories by
+[`tools/hero`](tools/hero), a separate crate (it pulls in wgpu) that draws
+the frames with RNE's renderer; `hud.py` adds the labels and encodes the GIF:
 
 ```bash
-cargo run --example arm_shared_workspace -- --trace > trace.jsonl
-python3 docs/render_hero.py trace.jsonl docs/hero.gif   # matplotlib, numpy, pillow
+cargo run --example arm_shared_workspace -- --trace > target/hero-trace.jsonl
+cargo run --release --manifest-path tools/hero/Cargo.toml -- target/hero-trace.jsonl target/hero-frames
+python3 tools/hero/hud.py target/hero-frames target/hero-trace.jsonl docs/hero.gif   # pillow, ffmpeg
 ```
+
+Without a GPU, Mesa's lavapipe Vulkan driver (`mesa-vulkan-drivers`) works.
 
 ## Use
 

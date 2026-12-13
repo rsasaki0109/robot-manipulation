@@ -162,9 +162,9 @@ fn hand_position(at: DVec3, t_s: f64) -> DVec3 {
     at + DVec3::Z * (0.8 * ((t_s - 2.0) / 0.5).clamp(0.0, 1.0))
 }
 
-/// Prints one JSON object per line: time, hand centre and the frame origins
-/// of the direct sweep and the selected motion. `docs/render_hero.py` turns
-/// this into `docs/hero.gif`.
+/// Prints one JSON object per line: time, hand centre and, for the direct
+/// sweep and the selected motion, every frame's origin and joint (z) axis.
+/// `tools/hero` renders this into `docs/hero.gif`.
 fn print_trace(o: &Outcome) {
     let (Some(d), Some(m)) = (&o.direct, &o.motion) else {
         return;
@@ -176,8 +176,11 @@ fn print_trace(o: &Outcome) {
             .frames(&q)
             .iter()
             .map(|f| {
-                let p = f.translation;
-                format!("[{:.4},{:.4},{:.4}]", p.x, p.y, p.z)
+                let (p, z) = (f.translation, f.matrix3.z_axis);
+                format!(
+                    "[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}]",
+                    p.x, p.y, p.z, z.x, z.y, z.z
+                )
             })
             .collect();
         format!("[{}]", v.join(","))
