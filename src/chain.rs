@@ -1,8 +1,72 @@
 //! Serial revolute chains: kinematics and collision spheres.
 
-use glam::{DAffine3, DMat3, DVec3};
+use glam::{DAffine3, DMat3, DQuat, DVec3};
 use robot_foresight::ForesightError;
 use serde::{Deserialize, Serialize};
+
+/// Length (m) that converts a rotation error (rad) into the units of a
+/// position error in [`SerialChain::solve_pose_ik`]: 1 rad of tool rotation
+/// weighs as much as this much tool travel.
+pub const ORIENTATION_LENGTH_M: f64 = 0.3;
+
+/// Result of [`SerialChain::solve_pose_ik`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PoseIk {
+    /// Configuration (rad), within the joint limits.
+    pub q: Vec<f64>,
+    /// Remaining tool position error (m).
+    pub position_error_m: f64,
+    /// Remaining tool orientation error (rad).
+    pub orientation_error_rad: f64,
+}
+
+/// Rotation vector (axis * angle, angle in `[0, pi]`) taking `from` to `to`.
+fn rotation_error(from: DMat3, to: DMat3) -> DVec3 {
+    let mut q = DQuat::from_mat3(&(to * from.transpose())).normalize();
+    if q.w < 0.0 {
+        q = -q;
+    }
+    let (axis, angle) = q.to_axis_angle();
+    if angle.is_finite() {
+        axis * angle
+    } else {
+        DVec3::ZERO
+    }
+}
+
+/// Solves the `n x n` system `a x = b` (row-major) by Gaussian elimination
+/// with partial pivoting; `None` when singular.
+fn solve_dense(mut a: Vec<f64>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = b.len();
+    for col in 0..n {
+        let piv =
+            (col..n).max_by(|&i, &j| a[i * n + col].abs().total_cmp(&a[j * n + col].abs()))?;
+        if a[piv * n + col].abs() < 1e-14 {
+            return None;
+        }
+        if piv != col {
+            for k in 0..n {
+                a.swap(piv * n + k, col * n + k);
+            }
+            b.swap(piv, col);
+        }
+        for r in col + 1..n {
+            let f = a[r * n + col] / a[col * n + col];
+            if f != 0.0 {
+                for k in col..n {
+                    a[r * n + k] -= f * a[col * n + k];
+                }
+                b[r] -= f * b[col];
+            }
+        }
+    }
+    let mut x = vec![0.0; n];
+    for r in (0..n).rev() {
+        let s: f64 = (r + 1..n).map(|k| a[r * n + k] * x[k]).sum();
+        x[r] = (b[r] - s) / a[r * n + r];
+    }
+    Some(x)
+}
 
 /// Standard Denavit-Hartenberg parameters of one joint:
 /// `T = Rz(theta + theta_offset) Tz(d) Tx(a) Rx(alpha)`.
@@ -146,25 +210,52 @@ impl SerialChain {
     /// Tool-frame pose.
     #[must_use]
     pub fn end_effector(&self, q: &[f64]) -> DAffine3 {
-        self.frames(q).last().copied().unwrap_or(self.base)
+        self.joints
+            .iter()
+            .zip(q)
+            .fold(self.base, |t, (joint, v)| t * dh_transform(&joint.dh, *v))
     }
 
     /// Collision spheres along every link segment between consecutive
     /// frame origins, spaced at most one radius apart.
     #[must_use]
     pub fn collision_spheres(&self, q: &[f64]) -> Vec<DVec3> {
-        let frames = self.frames(q);
-        let mut out = Vec::new();
-        for w in frames.windows(2) {
-            let (a, b) = (w[0].translation, w[1].translation);
+        let mut out = Vec::with_capacity(32);
+        self.collision_spheres_into(q, &mut out);
+        out
+    }
+
+    /// For each joint, the total length of the links beyond it: no point of
+    /// the arm is farther than this from the joint's axis, so a joint step
+    /// `dq` moves every collision sphere by at most `sum |dq_i| * reach_i`.
+    pub(crate) fn joint_reach(&self) -> Vec<f64> {
+        let mut reach: Vec<f64> = self
+            .joints
+            .iter()
+            .map(|j| j.dh.a_m.hypot(j.dh.d_m))
+            .collect();
+        for i in (0..reach.len().saturating_sub(1)).rev() {
+            reach[i] += reach[i + 1];
+        }
+        reach
+    }
+
+    /// [`Self::collision_spheres`] into a reused buffer (cleared first).
+    pub(crate) fn collision_spheres_into(&self, q: &[f64], out: &mut Vec<DVec3>) {
+        out.clear();
+        let mut t = self.base;
+        let mut a = t.translation;
+        for (joint, v) in self.joints.iter().zip(q) {
+            t *= dh_transform(&joint.dh, *v);
+            let b = t.translation;
             let n = (a.distance(b) / self.link_radius_m.max(1e-3))
                 .ceil()
                 .max(1.0) as usize;
             for k in 1..=n {
                 out.push(a.lerp(b, k as f64 / n as f64));
             }
+            a = b;
         }
-        out
     }
 
     /// Position IK by damped least squares on a numerical Jacobian.
@@ -191,11 +282,13 @@ impl SerialChain {
                 break;
             }
             // J (3 x n), dq = J^T (J J^T + l^2 I)^-1 err
+            let mut qp = q.clone();
             let cols: Vec<DVec3> = (0..self.dof())
                 .map(|i| {
-                    let mut qp = q.clone();
                     qp[i] += eps;
-                    (self.end_effector(&qp).translation - p) / eps
+                    let col = (self.end_effector(&qp).translation - p) / eps;
+                    qp[i] = q[i];
+                    col
                 })
                 .collect();
             let mut jjt = DMat3::ZERO;
@@ -211,6 +304,97 @@ impl SerialChain {
         }
         let residual = (target_m - self.end_effector(&q).translation).length();
         Ok((q, residual))
+    }
+}
+
+impl SerialChain {
+    /// Full-pose IK by damped least squares on the analytic Jacobian: the
+    /// tool frame (the last DH frame) is driven to `target`'s position and
+    /// orientation. Rotation errors are weighted by
+    /// [`ORIENTATION_LENGTH_M`] against position errors.
+    ///
+    /// This is a local solver: it converges to the solution nearest `seed`
+    /// or reports the residual errors; try other seeds for other branches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForesightError::InvalidInput`] for a malformed seed.
+    pub fn solve_pose_ik(
+        &self,
+        target: DAffine3,
+        seed: &[f64],
+        iterations: usize,
+    ) -> Result<PoseIk, ForesightError> {
+        self.check_q(seed)?;
+        let n = self.dof();
+        let l = ORIENTATION_LENGTH_M;
+        let damping2 = 1e-6;
+        let mut q = self.clamp(seed);
+        let error = |q: &[f64]| {
+            let tool = self.end_effector(q);
+            (
+                target.translation - tool.translation,
+                rotation_error(tool.matrix3, target.matrix3),
+            )
+        };
+        // Stop when the weighted error has not improved by 1% in 10 steps:
+        // the solver is stuck at a joint limit or a singular branch.
+        let (mut best, mut since_best) = (f64::INFINITY, 0);
+        for _ in 0..iterations {
+            let frames = self.frames(&q);
+            let tool = frames[n];
+            let ep = target.translation - tool.translation;
+            let ew = rotation_error(tool.matrix3, target.matrix3);
+            if ep.length() < 1e-7 && ew.length() < 1e-7 {
+                break;
+            }
+            let err = ep.length() + l * ew.length();
+            if err < 0.99 * best {
+                (best, since_best) = (err, 0);
+            } else {
+                since_best += 1;
+                if since_best >= 10 {
+                    break;
+                }
+            }
+            let ep = ep.clamp_length_max(0.1);
+            let ew = ew.clamp_length_max(0.5);
+            let e = [ep.x, ep.y, ep.z, l * ew.x, l * ew.y, l * ew.z];
+            // columns: [z_i x (p_tool - p_i); l * z_i]
+            let cols: Vec<[f64; 6]> = frames[..n]
+                .iter()
+                .map(|f| {
+                    let z = f.matrix3.z_axis;
+                    let v = z.cross(tool.translation - f.translation);
+                    [v.x, v.y, v.z, l * z.x, l * z.y, l * z.z]
+                })
+                .collect();
+            // dq = J^T (J J^T + damping I)^-1 e
+            let mut jjt = vec![0.0; 36];
+            for c in &cols {
+                for r in 0..6 {
+                    for k in 0..6 {
+                        jjt[r * 6 + k] += c[r] * c[k];
+                    }
+                }
+            }
+            for r in 0..6 {
+                jjt[r * 6 + r] += damping2;
+            }
+            let Some(y) = solve_dense(jjt, e.to_vec()) else {
+                break;
+            };
+            for (qi, c) in q.iter_mut().zip(&cols) {
+                *qi += (0..6).map(|r| c[r] * y[r]).sum::<f64>();
+            }
+            q = self.clamp(&q);
+        }
+        let (ep, ew) = error(&q);
+        Ok(PoseIk {
+            q,
+            position_error_m: ep.length(),
+            orientation_error_rad: ew.length(),
+        })
     }
 }
 
@@ -245,6 +429,37 @@ mod tests {
             .solve_position_ik(DVec3::new(3.0, 0.0, 0.0), &[0.0; 6], 100)
             .unwrap();
         assert!(residual > 1.5);
+    }
+
+    #[test]
+    fn pose_ik_recovers_poses_of_random_configurations() {
+        let arm = SerialChain::six_dof_arm(DVec3::ZERO);
+        let mut rng = robot_foresight::SplitMix64::new(3);
+        let mut solved = 0;
+        for _ in 0..200 {
+            let q_true: Vec<f64> = (0..6).map(|_| rng.uniform(-2.5, 2.5)).collect();
+            let target = arm.end_effector(&q_true);
+            // seed near the answer, as a planner would from the last state
+            let seed: Vec<f64> = q_true.iter().map(|x| x + rng.uniform(-0.3, 0.3)).collect();
+            let ik = arm.solve_pose_ik(target, &seed, 200).unwrap();
+            assert!(arm.within_limits(&ik.q));
+            if ik.position_error_m < 1e-5 && ik.orientation_error_rad < 1e-5 {
+                solved += 1;
+                let tool = arm.end_effector(&ik.q);
+                assert!(tool.translation.distance(target.translation) < 1e-5);
+                assert!(rotation_error(tool.matrix3, target.matrix3).length() < 1e-5);
+            }
+        }
+        assert!(solved >= 190, "solved {solved}/200");
+    }
+
+    #[test]
+    fn rotation_error_is_axis_times_angle() {
+        let a = DMat3::from_rotation_z(0.3);
+        let b = DMat3::from_rotation_z(1.0);
+        let e = rotation_error(a, b);
+        assert!((e - DVec3::Z * 0.7).length() < 1e-12, "{e}");
+        assert!(rotation_error(a, a).length() < 1e-12);
     }
 
     #[test]

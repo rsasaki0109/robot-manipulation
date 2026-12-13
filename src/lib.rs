@@ -5,7 +5,7 @@
 //! `robot_manipulation` plans against the person's *forecast* instead:
 //!
 //! - [`SerialChain`] is a DH revolute arm with forward kinematics, link
-//!   collision spheres and damped-least-squares position IK.
+//!   collision spheres and damped-least-squares position and full-pose IK.
 //! - [`MotionProblem`] pairs a static [`ManipScene`] with a
 //!   [`robot_foresight::ForecastSet`] of predicted agents (hands, people,
 //!   other arms).
@@ -31,10 +31,11 @@ mod scene;
 mod timing;
 mod trajectory;
 
-pub use chain::{DhParams, RevoluteJoint, SerialChain};
+pub use chain::{DhParams, PoseIk, RevoluteJoint, SerialChain, ORIENTATION_LENGTH_M};
 pub use grasp::{
-    grasp_features, AntipodalGraspSampler, AntipodalQualityCritic, GraspCandidate, GraspProblem,
-    LearnedGraspScorer, PointCloud, ReachabilityCertifier, GRASP_FEATURES,
+    grasp_features, AntipodalGraspSampler, AntipodalQualityCritic, GraspCandidate,
+    GraspConfigurations, GraspProblem, LearnedGraspScorer, PointCloud, ReachabilityCertifier,
+    GRASP_FEATURES,
 };
 pub use motion::{
     DirectJointProposer, JointPathLengthCritic, LearnedViaPointProposer, MotionCertifier,

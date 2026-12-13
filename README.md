@@ -1,5 +1,13 @@
 # robot-manipulation
 
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/hero.png">
+    <img src="docs/hero.gif" alt="Two 6-DOF arms share a workspace with a resting hand that is forecast to withdraw at t = 2 s. The classical direct sweep stops in front of the hand, waits 1.8 s and arrives at 3.00 s; the learned via-point route swings under the hand's forecast, certifies, and arrives at 1.40 s" width="900">
+  </picture>
+  <br><sub>Rendered with the <a href="https://github.com/rsasaki0109/RobotNativeEngine">Robot Native Engine</a> wgpu renderer from the planned trajectories of <code>examples/arm_shared_workspace.rs</code>. The arm is drawn as its collision model; the learned route keeps at least 0.21 m from the hand.</sub>
+</p>
+
 Arm motion and grasp planning around a world that keeps moving, with learned
 and classical stages behind the same certifiers. Built on
 [robot-foresight](https://github.com/rsasaki0109/robot-foresight).
@@ -9,7 +17,7 @@ person reaches into it: stop, or replan from scratch. `robot_manipulation`
 plans against the person's forecast instead:
 
 - `SerialChain`: a DH revolute arm with forward kinematics, link collision
-  spheres and damped-least-squares position IK.
+  spheres and damped-least-squares position and full-pose IK.
 - `MotionProblem`: a static `ManipScene` plus a `robot_foresight::ForecastSet`
   of predicted agents (hands, people, other arms).
 - `time_scale_path`: path-velocity decomposition. Any geometric joint path is
@@ -18,9 +26,21 @@ plans against the person's forecast instead:
 - Motion proposers `DirectJointProposer`, `RrtConnectProposer` and
   `LearnedViaPointProposer`, gated by `MotionCertifier`.
 - Grasps: `AntipodalGraspSampler`, `AntipodalQualityCritic`,
-  `LearnedGraspScorer` and `ReachabilityCertifier`.
+  `LearnedGraspScorer` and `ReachabilityCertifier`, which certifies the
+  pre-grasp and grasp tool poses (approach and jaw direction, not only
+  position) by IK and returns the joint configurations.
 - `default_motion_pipeline` and `default_grasp_pipeline` assemble the
   classical stages of a `robot_foresight::HybridPipeline`.
+
+## Showcase
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/montage.png">
+    <img src="docs/montage.gif" alt="Four planned scenes: a hand reaches into the arm's sweep and out again, and the retimed sweep waits 1.2 s and arrives at 2.40 s; the classical sweep and the learned via-point route around a resting hand; RRT-Connect goes over a post that blocks the direct sweep and arrives at 1.10 s; antipodal grasp candidates on a box, the selected one certified by IK and reached around the table and the object" width="900">
+  </picture>
+  <br><sub>Every pose is planner output, rendered with the Robot Native Engine. Scenes 1, 3 and 4 plan against the floor, the mount and the table drawn with them. In scene 4 only the final approach, where the gripper meets the object, ignores the object.</sub>
+</p>
 
 ## Example
 
@@ -31,9 +51,25 @@ cargo run --example arm_shared_workspace
 An antipodal grasp is chosen by friction and a learned scorer and certified by
 IK. The swing across the table must pass where a hand rests until t = 2 s: the
 classical direct sweep waits 1.8 s and arrives at 3.00 s, while a learned
-via-point route lifts the elbow over the hand, certifies, and arrives at
+via-point route swings the arm under the hand, certifies, and arrives at
 1.40 s. The models are labelled stand-ins with the shapes a trained network
 would have.
+
+The GIF above is rendered from this example's planned trajectories by
+[`tools/hero`](tools/hero), a separate Rust crate (it pulls in wgpu) that
+draws the 3D frames with RNE's renderer, adds the labels and timeline from the
+same trace, and encodes the GIF and a still poster:
+
+```bash
+cargo run --example arm_shared_workspace -- --trace > target/hero-trace.jsonl
+cargo run --release --manifest-path tools/hero/Cargo.toml -- target/hero-trace.jsonl docs/hero.gif
+cargo run --release --manifest-path tools/hero/Cargo.toml -- montage docs/montage.gif
+```
+
+The montage plans its four scenes in the tool itself (`tools/hero/src/montage.rs`).
+
+No GPU is needed: Mesa's lavapipe Vulkan driver (`mesa-vulkan-drivers`)
+renders it on the CPU in about 30 s.
 
 ## Use
 
@@ -44,13 +80,21 @@ robot_manipulation = { git = "https://github.com/rsasaki0109/robot-manipulation"
 
 ```bash
 cargo test
+cargo bench --bench planning
 ```
+
+`benches/planning.rs` times the example's swing past a resting hand
+(`shared_workspace`, where retiming around the forecast dominates) and a post
+that forces RRT-Connect to search (`post`). On one cloud CPU core the full
+motion pipeline takes about 2.5 ms and 0.56 ms respectively; the grasp
+pipeline about 0.48 ms.
 
 Dependencies: `robot_foresight`, `glam`, `serde`.
 
 ## Limits
 
-- Position-only IK; no self-collision checking.
+- IK is local (damped least squares from a seed, with seeded restarts in
+  `ReachabilityCertifier`); no self-collision checking.
 - The collision-probability model assumes isotropic Gaussian error and
   independent agents.
 

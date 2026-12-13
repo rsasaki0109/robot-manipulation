@@ -11,8 +11,8 @@
 //! 2. A motion pipeline proposes the direct sweep, RRT-Connect and a learned
 //!    via-point prior; every geometric path is retimed around the forecast
 //!    (path-velocity decomposition) and certified against it. The classical
-//!    sweeps wait for the hand to leave; the learned prior lifts the elbow
-//!    over it and arrives first, and is selected because it certifies.
+//!    sweeps wait for the hand to leave; the learned prior swings the arm
+//!    under it and arrives first, and is selected because it certifies.
 //!
 //! ```bash
 //! cargo run --example arm_shared_workspace
@@ -41,7 +41,8 @@ fn grasp_scorer() -> FnModel<impl Fn(&[f32]) -> Vec<f32>> {
     })
 }
 
-/// Stand-in for a learned motion prior: a via point that lifts the elbow.
+/// Stand-in for a learned motion prior: a via point that bends the shoulder
+/// and elbow joints, which carries the arm below the hand.
 fn motion_prior() -> FnModel<impl Fn(&[f32]) -> Vec<f32>> {
     FnModel::new("motion_prior_standin_v0", 15, 6, |x| {
         let mut via: Vec<f32> = (0..6).map(|i| 0.5 * (x[i] + x[6 + i])).collect();
@@ -85,6 +86,8 @@ fn hand_forecast(at: DVec3) -> ForecastSet {
 /// What the example produces.
 #[derive(Debug)]
 struct Outcome {
+    chain: Arc<SerialChain>,
+    hand_at: DVec3,
     grasp: Option<GraspCandidate>,
     motion: Option<JointTrajectory>,
     /// The classical direct sweep, retimed around the hand.
@@ -143,6 +146,8 @@ fn run() -> Outcome {
         .map(|e| e.candidate.solution.clone());
     let selected_provenance = md.selected().map(|e| e.candidate.provenance.label());
     Outcome {
+        chain: arm,
+        hand_at,
         grasp,
         motion: md.into_solution(),
         direct,
@@ -152,8 +157,63 @@ fn run() -> Outcome {
     }
 }
 
+/// The hand's forecast centre at `t_s` (the single mode of `hand_forecast`).
+fn hand_position(at: DVec3, t_s: f64) -> DVec3 {
+    at + DVec3::Z * (0.8 * ((t_s - 2.0) / 0.5).clamp(0.0, 1.0))
+}
+
+/// Prints one JSON object per line: time, hand centre and, for the direct
+/// sweep and the selected motion, every frame's origin and joint (z) axis.
+/// `tools/hero` renders this into `docs/hero.gif`.
+fn print_trace(o: &Outcome) {
+    let (Some(d), Some(m)) = (&o.direct, &o.motion) else {
+        return;
+    };
+    let pts = |q: Option<Vec<f64>>| -> String {
+        let q = q.unwrap_or_default();
+        let v: Vec<String> = o
+            .chain
+            .frames(&q)
+            .iter()
+            .map(|f| {
+                let (p, z) = (f.translation, f.matrix3.z_axis);
+                format!(
+                    "[{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}]",
+                    p.x, p.y, p.z, z.x, z.y, z.z
+                )
+            })
+            .collect();
+        format!("[{}]", v.join(","))
+    };
+    let dt = 0.02;
+    let end = d.end_t_s().max(m.end_t_s()) + 0.6;
+    let n = (end / dt).ceil() as usize;
+    println!(
+        "{{\"direct_end_s\":{:.3},\"direct_wait_s\":{:.3},\"selected_end_s\":{:.3},\"hand_radius_m\":0.06}}",
+        d.end_t_s(),
+        d.wait_time_s(),
+        m.end_t_s()
+    );
+    for i in 0..=n {
+        let t = i as f64 * dt;
+        let h = hand_position(o.hand_at, t);
+        println!(
+            "{{\"t\":{t:.3},\"hand\":[{:.4},{:.4},{:.4}],\"direct\":{},\"selected\":{}}}",
+            h.x,
+            h.y,
+            h.z,
+            pts(d.q_at(t)),
+            pts(m.q_at(t))
+        );
+    }
+}
+
 fn main() {
     let o = run();
+    if std::env::args().any(|a| a == "--trace") {
+        print_trace(&o);
+        return;
+    }
     println!("== grasp candidates (antipodal sampler; friction + learned score; IK-certified)");
     print!("{}", o.grasp_summary);
     if let Some(g) = &o.grasp {
@@ -186,7 +246,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classical_sweep_waits_and_the_learned_route_over_the_hand_wins() {
+    fn classical_sweep_waits_and_the_learned_route_under_the_hand_wins() {
         let o = run();
         assert!(o.grasp.is_some(), "{}", o.grasp_summary);
         let d = o.direct.expect("direct sweep");

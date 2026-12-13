@@ -85,13 +85,54 @@ fn steer(from: &[f64], to: &[f64], step: f64) -> Vec<f64> {
 }
 
 impl RrtConnectProposer {
+    /// Whether every sample of the edge, `check_resolution_rad` apart, keeps
+    /// more than the static margin.
+    ///
+    /// Samples are skipped only where the clearance at an earlier sample
+    /// proves them clear: along the edge a sphere moves at most
+    /// `sum |b_i - a_i| * reach_i` per unit of the edge parameter
+    /// (`SerialChain::joint_reach`), so the answer is the same as checking
+    /// every sample.
     fn edge_free(&self, p: &MotionProblem, a: &[f64], b: &[f64]) -> bool {
+        let margin = self.scaling.static_margin_m;
+        if p.scene.spheres.is_empty() && p.scene.boxes.is_empty() {
+            // static clearance is infinite everywhere
+            return f64::INFINITY > margin;
+        }
         let n = (dist(a, b) / self.check_resolution_rad).ceil().max(1.0) as usize;
-        (0..=n).all(|k| {
+        // Bound on sphere motion between consecutive samples (m), padded
+        // against rounding.
+        let per_sample = p
+            .chain
+            .joint_reach()
+            .iter()
+            .zip(a.iter().zip(b))
+            .map(|(r, (x, y))| r * (y - x).abs())
+            .sum::<f64>()
+            / n as f64
+            * (1.0 + 1e-9)
+            + 1e-12;
+        let (mut q, mut spheres) = (a.to_vec(), Vec::with_capacity(32));
+        let mut k = 0;
+        while k <= n {
             let u = k as f64 / n as f64;
-            let q: Vec<f64> = a.iter().zip(b).map(|(x, y)| x + (y - x) * u).collect();
-            p.static_clearance(&q) > self.scaling.static_margin_m
-        })
+            for ((qi, x), y) in q.iter_mut().zip(a).zip(b) {
+                *qi = x + (y - x) * u;
+            }
+            p.chain.collision_spheres_into(&q, &mut spheres);
+            let slack = p.static_clearance_of(&spheres) - margin;
+            if slack.is_nan() || slack <= 0.0 {
+                return false;
+            }
+            // Samples k + j with j * per_sample < slack are clear too.
+            let skip = (slack / per_sample).ceil();
+            k += if skip.is_finite() && skip >= 1.0 {
+                skip.min((n + 1) as f64) as usize
+            } else {
+                1
+            };
+        }
+        true
     }
 
     /// Extends `tree` towards `target`; returns the new node index.
@@ -334,17 +375,19 @@ impl Certifier<MotionProblem, JointTrajectory> for MotionCertifier {
         let t_end = s.end_t_s() + self.hold_s;
         let n = ((t_end - first.t_s) / self.sample_dt_s).ceil() as usize;
         let mut margin = f64::INFINITY;
+        let mut spheres = Vec::new();
         for k in 0..=n {
             let t = (first.t_s + k as f64 * self.sample_dt_s).min(t_end);
             let Some(q) = s.q_at(t) else { break };
-            let clear = p.static_clearance(&q);
+            p.chain.collision_spheres_into(&q, &mut spheres);
+            let clear = p.static_clearance_of(&spheres);
             if clear <= 0.0 {
                 return reject("static collision", t);
             }
-            if p.risk(&q, t) > p.risk_threshold {
+            if p.risk_of(&spheres, t) > p.risk_threshold {
                 return reject("predicted collision risk above threshold", t);
             }
-            margin = margin.min(clear).min(p.agent_clearance(&q, t));
+            margin = margin.min(clear).min(p.agent_clearance_of(&spheres, t));
         }
         Certificate::Certified { margin }
     }
@@ -410,5 +453,137 @@ impl Critic<MotionProblem, JointTrajectory> for MotionRiskCritic {
                 s.q_at(t).map(|q| p.risk(&q, t) * self.sample_dt_s)
             })
             .sum())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use glam::DVec3;
+    use robot_foresight::{ForecastSet, SplitMix64};
+
+    use super::*;
+    use crate::{Aabb, ManipScene, SerialChain, Sphere};
+
+    fn cluttered(rng: &mut SplitMix64) -> MotionProblem {
+        let mut v = || {
+            DVec3::new(
+                rng.uniform(-0.8, 0.8),
+                rng.uniform(-0.8, 0.8),
+                rng.uniform(-0.6, 0.8),
+            )
+        };
+        let spheres = (0..4)
+            .map(|_| Sphere {
+                center_m: v(),
+                radius_m: 0.12,
+            })
+            .collect();
+        let boxes = (0..4)
+            .map(|_| {
+                let c = v();
+                Aabb {
+                    min_m: c - DVec3::splat(0.1),
+                    max_m: c + DVec3::splat(0.1),
+                }
+            })
+            .collect();
+        MotionProblem {
+            chain: Arc::new(SerialChain::six_dof_arm(DVec3::ZERO)),
+            scene: Arc::new(ManipScene { spheres, boxes }),
+            forecast: Arc::new(ForecastSet::empty(0.0)),
+            start_q: vec![0.0; 6],
+            goal_q: vec![0.0; 6],
+            start_t_s: 0.0,
+            risk_threshold: 0.01,
+            max_duration_s: 10.0,
+        }
+    }
+
+    fn random_q(p: &MotionProblem, rng: &mut SplitMix64) -> Vec<f64> {
+        p.chain
+            .joints
+            .iter()
+            .map(|j| rng.uniform(j.lower_rad, j.upper_rad))
+            .collect()
+    }
+
+    /// The reference: check every sample.
+    fn edge_free_exhaustive(
+        rrt: &RrtConnectProposer,
+        p: &MotionProblem,
+        a: &[f64],
+        b: &[f64],
+    ) -> bool {
+        let n = (dist(a, b) / rrt.check_resolution_rad).ceil().max(1.0) as usize;
+        (0..=n).all(|k| {
+            let u = k as f64 / n as f64;
+            let q: Vec<f64> = a.iter().zip(b).map(|(x, y)| x + (y - x) * u).collect();
+            p.static_clearance(&q) > rrt.scaling.static_margin_m
+        })
+    }
+
+    #[test]
+    fn skipping_edge_check_agrees_with_checking_every_sample() {
+        let mut rng = SplitMix64::new(7);
+        let (mut free, mut blocked) = (0, 0);
+        for margin in [0.0, 0.03] {
+            let rrt = RrtConnectProposer {
+                scaling: TimeScaling {
+                    static_margin_m: margin,
+                    ..TimeScaling::default()
+                },
+                ..RrtConnectProposer::default()
+            };
+            for _ in 0..40 {
+                let p = cluttered(&mut rng);
+                for _ in 0..25 {
+                    let a = random_q(&p, &mut rng);
+                    // short and long edges
+                    let b: Vec<f64> = if rng.uniform(0.0, 1.0) < 0.5 {
+                        random_q(&p, &mut rng)
+                    } else {
+                        a.iter().map(|x| x + rng.uniform(-0.3, 0.3)).collect()
+                    };
+                    let expected = edge_free_exhaustive(&rrt, &p, &a, &b);
+                    assert_eq!(rrt.edge_free(&p, &a, &b), expected, "{a:?} -> {b:?}");
+                    if expected {
+                        free += 1;
+                    } else {
+                        blocked += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            free > 200 && blocked > 200,
+            "free {free}, blocked {blocked}"
+        );
+    }
+
+    #[test]
+    fn joint_reach_bounds_sphere_motion() {
+        let mut rng = SplitMix64::new(11);
+        let p = cluttered(&mut rng);
+        let reach = p.chain.joint_reach();
+        for _ in 0..2000 {
+            let a = random_q(&p, &mut rng);
+            let b: Vec<f64> = a.iter().map(|x| x + rng.uniform(-0.2, 0.2)).collect();
+            let bound: f64 = reach
+                .iter()
+                .zip(a.iter().zip(&b))
+                .map(|(r, (x, y))| r * (y - x).abs())
+                .sum();
+            let sa = p.chain.collision_spheres(&a);
+            let sb = p.chain.collision_spheres(&b);
+            for (x, y) in sa.iter().zip(&sb) {
+                assert!(
+                    x.distance(*y) <= bound + 1e-12,
+                    "{} > {bound}",
+                    x.distance(*y)
+                );
+            }
+        }
     }
 }
