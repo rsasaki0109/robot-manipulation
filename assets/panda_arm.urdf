@@ -3,43 +3,45 @@
   Kinematics of the Franka Emika Panda arm and hand: joint origins, axes
   and limits as given in Franka's documentation and franka_description
   (Apache-2.0). Collision geometry: capsules (written as cylinders, which
-  robot_manipulation reads as the capsule around the axis) that contain every
-  vertex of the collision meshes of moveit_resources_panda_description, the
-  hand with both fingers closed (an earlier, vertex-only version of
-  bench/moveit/fit_capsules.py; a triangle-containing fit replaces it next).
+  robot_manipulation reads as the capsule around the axis) such that every
+  triangle of the collision meshes of moveit_resources_panda_description lies
+  inside one of them, the hand with both fingers closed; fitted by
+  bench/moveit/fit_capsules.py.
 -->
 <robot name="panda">
   <link name="panda_link0">
     <collision><origin xyz="-0.0285 0.0002 0.0331" rpy="0 2.1450 3.1125"/><geometry><cylinder radius="0.1045" length="0.0691"/></geometry></collision>
   </link>
   <link name="panda_link1">
-    <collision><origin xyz="-0.0000 -0.0403 0.0033" rpy="0 1.5708 1.5708"/><geometry><cylinder radius="0.0551" length="0.0778"/></geometry></collision>
-    <collision><origin xyz="0.0001 -0.0003 -0.1557" rpy="0 2.5382 0.3955"/><geometry><cylinder radius="0.0663" length="0.0022"/></geometry></collision>
+    <collision><origin xyz="0.0003 -0.0285 -0.0691" rpy="0 2.8038 1.5626"/><geometry><cylinder radius="0.0760" length="0.1562"/></geometry></collision>
   </link>
   <link name="panda_link2">
-    <collision><origin xyz="0.0000 0.0037 0.0403" rpy="0 0.0000 0.0000"/><geometry><cylinder radius="0.0551" length="0.0785"/></geometry></collision>
-    <collision><origin xyz="-0.0032 -0.1040 -0.0096" rpy="0 1.6732 1.6144"/><geometry><cylinder radius="0.0563" length="0.1774"/></geometry></collision>
+    <collision><origin xyz="0.0013 -0.0795 0.0217" rpy="0 1.6759 -1.5789"/><geometry><cylinder radius="0.0716" length="0.1818"/></geometry></collision>
+    <collision><origin xyz="-0.0013 -0.0807 0.0545" rpy="0 1.2628 1.5578"/><geometry><cylinder radius="0.0541" length="0.1759"/></geometry></collision>
   </link>
   <link name="panda_link3">
     <collision><origin xyz="0.0413 0.0226 -0.0412" rpy="0 2.2869 -2.7067"/><geometry><cylinder radius="0.0701" length="0.1264"/></geometry></collision>
   </link>
   <link name="panda_link4">
-    <collision><origin xyz="-0.0412 0.0355 0.0268" rpy="0 2.0337 2.4528"/><geometry><cylinder radius="0.0778" length="0.1209"/></geometry></collision>
+    <collision><origin xyz="-0.0677 0.0657 0.0097" rpy="0 2.0337 2.4528"/><geometry><cylinder radius="0.0720" length="0.0508"/></geometry></collision>
+    <collision><origin xyz="-0.0164 0.0173 0.0343" rpy="0 2.0604 2.3340"/><geometry><cylinder radius="0.0723" length="0.0589"/></geometry></collision>
   </link>
   <link name="panda_link5">
-    <collision><origin xyz="-0.0021 0.0670 -0.0563" rpy="0 3.0745 2.0926"/><geometry><cylinder radius="0.0675" length="0.1246"/></geometry></collision>
-    <collision><origin xyz="-0.0037 0.0169 -0.2190" rpy="0 0.6504 1.7829"/><geometry><cylinder radius="0.0580" length="0.0676"/></geometry></collision>
+    <collision><origin xyz="0.0010 0.0237 -0.1624" rpy="0 0.3898 1.6092"/><geometry><cylinder radius="0.0721" length="0.1158"/></geometry></collision>
+    <collision><origin xyz="0.0010 0.0534 -0.0503" rpy="0 2.9486 -1.9656"/><geometry><cylinder radius="0.0704" length="0.1098"/></geometry></collision>
   </link>
   <link name="panda_link6">
-    <collision><origin xyz="0.0541 0.0091 -0.0001" rpy="0 1.5708 0.0000"/><geometry><cylinder radius="0.0749" length="0.0690"/></geometry></collision>
+    <collision><origin xyz="0.0144 0.0015 0.0074" rpy="0 1.6607 0.6350"/><geometry><cylinder radius="0.0607" length="0.0208"/></geometry></collision>
+    <collision><origin xyz="0.0723 0.0038 0.0007" rpy="0 0.0000 0.0000"/><geometry><cylinder radius="0.0814" length="0.0000"/></geometry></collision>
   </link>
   <link name="panda_link7">
-    <collision><origin xyz="0.0146 0.0150 0.0751" rpy="0 1.5359 0.7964"/><geometry><cylinder radius="0.0494" length="0.0558"/></geometry></collision>
+    <collision><origin xyz="0.0144 0.0154 0.0757" rpy="0 1.5054 0.8200"/><geometry><cylinder radius="0.0494" length="0.0563"/></geometry></collision>
   </link>
   <link name="panda_link8"/>
   <link name="panda_hand">
-    <collision><origin xyz="0.0003 -0.0666 0.0373" rpy="0 0.1454 1.7502"/><geometry><cylinder radius="0.0386" length="0.0704"/></geometry></collision>
-    <collision><origin xyz="0.0005 0.0245 0.0460" rpy="0 1.8987 1.5121"/><geometry><cylinder radius="0.0601" length="0.0537"/></geometry></collision>
+    <collision><origin xyz="-0.0022 -0.0304 0.0808" rpy="0 1.7540 -1.5561"/><geometry><cylinder radius="0.0292" length="0.0819"/></geometry></collision>
+    <collision><origin xyz="-0.0010 0.0074 0.0167" rpy="0 1.4922 1.5511"/><geometry><cylinder radius="0.0384" length="0.1712"/></geometry></collision>
+    <collision><origin xyz="-0.0018 -0.0030 0.0487" rpy="0 1.6530 -1.5351"/><geometry><cylinder radius="0.0287" length="0.1684"/></geometry></collision>
   </link>
   <link name="panda_hand_tcp"/>
 
