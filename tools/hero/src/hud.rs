@@ -11,13 +11,14 @@ pub(crate) const BAR_H: u32 = 72;
 pub(crate) const W: u32 = PANEL_W * 2;
 pub(crate) const H: u32 = PANEL_H + BAR_H;
 
-const FG: Rgb<u8> = Rgb([230, 237, 243]);
-const MUTED: Rgb<u8> = Rgb([139, 148, 158]);
+pub(crate) const FG: Rgb<u8> = Rgb([230, 237, 243]);
+pub(crate) const MUTED: Rgb<u8> = Rgb([139, 148, 158]);
 const GRID: Rgb<u8> = Rgb([48, 54, 61]);
 const BG: Rgb<u8> = Rgb([13, 17, 23]);
 pub(crate) const HAND: Rgb<u8> = Rgb([248, 81, 73]);
 pub(crate) const CLASSICAL: Rgb<u8> = Rgb([240, 136, 62]);
 pub(crate) const LEARNED: Rgb<u8> = Rgb([63, 185, 80]);
+pub(crate) const BLUE: Rgb<u8> = Rgb([88, 166, 255]);
 
 /// One panel's fixed labels.
 pub(crate) struct Panel {
@@ -87,6 +88,7 @@ enum Anchor {
     MiddleBottom,
     LeftMiddle,
     RightMiddle,
+    Middle,
 }
 
 #[allow(clippy::too_many_arguments)] // position, anchor and style of one label
@@ -109,6 +111,7 @@ fn text(
         Anchor::MiddleBottom => (x - w / 2.0, y - h),
         Anchor::LeftMiddle => (x, y - h / 2.0),
         Anchor::RightMiddle => (x - w, y - h / 2.0),
+        Anchor::Middle => (x - w / 2.0, y - h / 2.0),
     };
     draw_text_mut(
         img,
@@ -283,5 +286,117 @@ pub(crate) fn compose(
         Anchor::LeftMiddle,
         &format!("t = {t_s:.2} s"),
     );
+    img
+}
+
+/// The montage's shot number in the top-right corner.
+pub(crate) fn badge(img: &mut RgbImage, fonts: &Fonts, index: usize, count: usize) {
+    let s = format!("{index} / {count}");
+    text(
+        img,
+        &fonts.bold,
+        13.0,
+        MUTED,
+        W as f32 - 16.0,
+        22.0,
+        Anchor::RightMiddle,
+        &s,
+    );
+}
+
+/// One full-width panel with a title, a status line and the time.
+#[allow(clippy::too_many_arguments)] // the labels of one shot
+pub(crate) fn compose_single(
+    fonts: &Fonts,
+    panel: &RgbaImage,
+    title: &str,
+    subtitle: &str,
+    accent: Rgb<u8>,
+    status: &str,
+    status_color: Rgb<u8>,
+    t_s: Option<f64>,
+) -> RgbImage {
+    let mut img = RgbImage::from_pixel(W, H, BG);
+    for (x, y, px) in panel.enumerate_pixels() {
+        img.put_pixel(x, y, Rgb([px.0[0], px.0[1], px.0[2]]));
+    }
+    for y in 0..90 {
+        shade_row(&mut img, y, 0.75 * (1.0 - y as f32 / 90.0).powf(1.5));
+    }
+    let (bold, regular) = (&fonts.bold, &fonts.regular);
+    text(
+        &mut img,
+        bold,
+        24.0,
+        accent,
+        24.0,
+        30.0,
+        Anchor::LeftMiddle,
+        title,
+    );
+    text(
+        &mut img,
+        regular,
+        15.0,
+        MUTED,
+        24.0,
+        60.0,
+        Anchor::LeftMiddle,
+        subtitle,
+    );
+    let mid = (PANEL_H + BAR_H / 2) as f32;
+    text(
+        &mut img,
+        bold,
+        20.0,
+        status_color,
+        (W / 2) as f32,
+        mid,
+        Anchor::Middle,
+        status,
+    );
+    if let Some(t) = t_s {
+        text(
+            &mut img,
+            bold,
+            15.0,
+            FG,
+            16.0,
+            mid,
+            Anchor::LeftMiddle,
+            &format!("t = {t:.2} s"),
+        );
+    }
+    draw_filled_rect_mut(&mut img, Rect::at(0, PANEL_H as i32).of_size(W, 1), GRID);
+    img
+}
+
+/// The opening card.
+pub(crate) fn title_card(fonts: &Fonts, title: &str, lines: &[&str]) -> RgbImage {
+    let mut img = RgbImage::from_pixel(W, H, BG);
+    let cy = H as f32 * 0.42;
+    text(
+        &mut img,
+        &fonts.bold,
+        46.0,
+        FG,
+        (W / 2) as f32,
+        cy,
+        Anchor::Middle,
+        title,
+    );
+    for (i, line) in lines.iter().enumerate() {
+        let color = if i == 0 { LEARNED } else { MUTED };
+        text(
+            &mut img,
+            &fonts.regular,
+            if i == 0 { 19.0 } else { 15.0 },
+            color,
+            (W / 2) as f32,
+            cy + 52.0 + 30.0 * i as f32,
+            Anchor::Middle,
+            line,
+        );
+    }
     img
 }

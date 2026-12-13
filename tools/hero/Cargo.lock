@@ -862,11 +862,14 @@ dependencies = [
  "ab_glyph",
  "color_quant",
  "gif",
+ "glam",
  "image",
  "imageproc",
  "rne_math",
  "rne_render",
  "rne_render_wgpu",
+ "robot_foresight",
+ "robot_manipulation",
  "serde_json",
 ]
 
@@ -1574,6 +1577,26 @@ dependencies = [
  "rne_core",
  "rne_ecs",
  "rne_math",
+ "serde",
+]
+
+[[package]]
+name = "robot_foresight"
+version = "0.1.0"
+source = "git+https://github.com/rsasaki0109/robot-foresight?rev=0be79eba2f4775317faafa2a314928fe74e23812#0be79eba2f4775317faafa2a314928fe74e23812"
+dependencies = [
+ "glam",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "robot_manipulation"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "robot_foresight",
  "serde",
 ]
 

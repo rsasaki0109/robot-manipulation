@@ -30,6 +30,16 @@ plans against the person's forecast instead:
 - `default_motion_pipeline` and `default_grasp_pipeline` assemble the
   classical stages of a `robot_foresight::HybridPipeline`.
 
+## Showcase
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/montage.png">
+    <img src="docs/montage.gif" alt="Four planned scenes: a hand reaches into the arm's sweep and out again, and the retimed sweep waits 1.2 s and arrives at 2.40 s; the classical sweep and the learned via-point route around a resting hand; RRT-Connect goes over a post that blocks the direct sweep and arrives at 1.10 s; antipodal grasp candidates on a box, the selected one certified by IK and reached around the table and the object" width="900">
+  </picture>
+  <br><sub>Every pose is planner output, rendered with the Robot Native Engine. Scenes 1, 3 and 4 plan against the floor, the mount and the table drawn with them. In scene 4 only the final approach, where the gripper meets the object, ignores the object.</sub>
+</p>
+
 ## Example
 
 ```bash
@@ -51,7 +61,10 @@ same trace, and encodes the GIF and a still poster:
 ```bash
 cargo run --example arm_shared_workspace -- --trace > target/hero-trace.jsonl
 cargo run --release --manifest-path tools/hero/Cargo.toml -- target/hero-trace.jsonl docs/hero.gif
+cargo run --release --manifest-path tools/hero/Cargo.toml -- montage docs/montage.gif
 ```
+
+The montage plans its four scenes in the tool itself (`tools/hero/src/montage.rs`).
 
 No GPU is needed: Mesa's lavapipe Vulkan driver (`mesa-vulkan-drivers`)
 renders it on the CPU in about 30 s.
