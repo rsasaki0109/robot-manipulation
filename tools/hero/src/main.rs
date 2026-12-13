@@ -1,21 +1,32 @@
-//! Renders the arm_shared_workspace trace with the Robot Native Engine wgpu
-//! renderer: one PNG per frame and panel, plus `frames.json` with each
-//! frame's time, for `hud.py` to label and encode.
+//! Renders `docs/hero.gif` from the arm_shared_workspace trace: the 3D
+//! panels with the Robot Native Engine wgpu renderer (a software Vulkan
+//! driver such as Mesa's lavapipe is enough), the labels and timeline from
+//! the same trace, and a still poster beside the GIF.
+//!
+//! ```text
+//! cargo run --example arm_shared_workspace -- --trace > target/hero-trace.jsonl
+//! cargo run --release --manifest-path tools/hero/Cargo.toml -- target/hero-trace.jsonl docs/hero.gif
+//! ```
 //!
 //! Every pose comes from the trace (the planners' output). The arm is drawn
 //! as its collision model: 5 cm-radius cylinders between consecutive DH frame
 //! origins. The hand is the forecast agent's 6 cm sphere.
 
+mod gif_out;
+mod hud;
+
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use image::RgbaImage;
 
 use rne_math::{Quat, Transform3, Vec3};
 use rne_render::{Camera, PbrMaterial, RenderBackend, RenderScene, VisualShape};
 use rne_render_wgpu::{CameraOrbit, WgpuRenderBackend};
 use serde_json::Value;
 
-const W: u32 = 480;
-const H: u32 = 540;
+const W: u32 = hud::PANEL_W;
+const H: u32 = hud::PANEL_H;
 /// Supersampling factor per axis.
 const SS: u32 = 2;
 const FPS: f64 = 25.0;
@@ -23,9 +34,9 @@ const HOLD_S: f64 = 1.6;
 const FLOOR_Z: f64 = -0.80;
 const LINK_R: f64 = 0.05;
 const HAND_R: f64 = 0.06;
+/// When the example's hand forecast starts to withdraw (s).
+const HAND_LEAVES_S: f64 = 2.0;
 const YAW: f64 = 0.35;
-/// Camera yaw sway amplitude (rad) over the loop.
-const SWAY: f64 = 0.0;
 const PITCH: f64 = 0.74;
 const DIST: f64 = 2.7;
 const CLEAR: [f32; 4] = [0.030, 0.036, 0.048, 1.0];
@@ -267,10 +278,10 @@ fn forecast(scene: &mut RenderScene, start: [f64; 3]) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let trace = PathBuf::from(args.get(1).expect("usage: hero TRACE OUT_DIR"));
-    let out = PathBuf::from(args.get(2).expect("usage: hero TRACE OUT_DIR"));
+    let usage = "usage: hero TRACE OUT.gif";
+    let trace = PathBuf::from(args.get(1).expect(usage));
+    let out = PathBuf::from(args.get(2).expect(usage));
     let (meta, frames) = parse(&trace);
-    fs::create_dir_all(&out).expect("output dir");
 
     let sim_end = frames.last().unwrap().t;
     let mut times: Vec<f64> = (0..)
@@ -281,39 +292,44 @@ fn main() {
     let at = |t: f64| &frames[((t / 0.02).round() as usize).min(frames.len() - 1)];
 
     let mut backend = WgpuRenderBackend::new().expect("initialize wgpu");
-    eprintln!("adapter: {:?}", backend.adapter_info().name);
+    eprintln!("adapter: {}", backend.adapter_info().name);
     let mut sun = backend.sun();
     sun.direction = [0.45, 1.0, 0.55];
     sun.shadow_focus = Some(([0.3, FLOOR_Z, 0.0], 2.0));
     backend.set_sun(sun);
     let camera = Camera::new(W * SS, H * SS, 0.62);
-
-    let env = |k: &str, d: f64| {
-        std::env::var(k)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(d)
+    let orbit = CameraOrbit {
+        yaw_rad: YAW,
+        pitch_rad: PITCH,
+        distance_m: DIST,
+        focus: c([0.40, -0.02, -0.10]),
     };
-    let (yaw0, pitch, dist) = (
-        env("HERO_YAW", YAW),
-        env("HERO_PITCH", PITCH),
-        env("HERO_DIST", DIST),
-    );
-    let only: Option<usize> = std::env::var("HERO_ONLY").ok().and_then(|v| v.parse().ok());
+
+    let arrival = |k: &str| meta[k].as_f64().expect("trace meta");
+    let panels = [
+        hud::Panel {
+            title: "Classical sweep",
+            subtitle: "waits for the hand to leave",
+            row_label: "classical",
+            color: hud::CLASSICAL,
+            arrival_s: arrival("direct_end_s"),
+        },
+        hud::Panel {
+            title: "Learned via-point · certified",
+            subtitle: "swings under the hand's forecast",
+            row_label: "learned",
+            color: hud::LEARNED,
+            arrival_s: arrival("selected_end_s"),
+        },
+    ];
+    let fonts = hud::Fonts::load();
     let accents = [CLASSICAL, LEARNED];
     let n = times.len();
+    let mut composed = Vec::with_capacity(n);
     for (k, t) in times.iter().enumerate() {
-        if only.is_some_and(|o| o != k) {
-            continue;
-        }
         let f = at(*t);
-        let phase = std::f64::consts::TAU * k as f64 / n as f64;
-        let orbit = CameraOrbit {
-            yaw_rad: yaw0 + SWAY * phase.sin(),
-            pitch_rad: pitch,
-            distance_m: dist,
-            focus: c([0.40, -0.02, -0.10]),
-        };
+        let mut images = Vec::with_capacity(2);
+        let mut statuses = [hud::Status::Moving; 2];
         for (panel, accent) in accents.iter().enumerate() {
             let mut scene = RenderScene::new();
             stage(&mut scene);
@@ -332,22 +348,40 @@ fn main() {
                 .expect("render")
                 .color
                 .rgba8;
-            write_png(
-                &out.join(format!("f{k:03}-{panel}.png")),
-                &downsample(&rgba),
-            )
-            .expect("write frame");
+            images.push(RgbaImage::from_raw(W, H, downsample(&rgba)).expect("frame size"));
+            statuses[panel] = if *t >= panels[panel].arrival_s {
+                hud::Status::Arrived
+            } else if *t > 0.1 && f.arms[panel] == at(t - 0.06).arms[panel] {
+                hud::Status::Waiting
+            } else {
+                hud::Status::Moving
+            };
         }
+        composed.push(hud::compose(
+            &fonts,
+            &panels,
+            [&images[0], &images[1]],
+            statuses,
+            *t,
+            sim_end,
+            HAND_LEAVES_S,
+        ));
         if k % 10 == 0 {
             eprintln!("frame {k}/{n}");
         }
     }
-    let times_json: Vec<String> = times.iter().map(|t| format!("{t:.3}")).collect();
-    fs::write(
-        out.join("frames.json"),
-        format!("{{\"meta\":{meta},\"times\":[{}]}}", times_json.join(",")),
-    )
-    .expect("write frames.json");
+    gif_out::write(&out, &composed, (100.0 / FPS).round() as u16).expect("write gif");
+    let poster = out.with_extension("png");
+    composed
+        .last()
+        .unwrap()
+        .save(&poster)
+        .expect("write poster");
+    eprintln!(
+        "wrote {} ({n} frames) and {}",
+        out.display(),
+        poster.display()
+    );
 }
 
 fn downsample(rgba: &[u8]) -> Vec<u8> {
@@ -367,13 +401,4 @@ fn downsample(rgba: &[u8]) -> Vec<u8> {
         }
     }
     out
-}
-
-fn write_png(path: &Path, rgba: &[u8]) -> std::io::Result<()> {
-    let mut enc = png::Encoder::new(fs::File::create(path)?, W, H);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header()?
-        .write_image_data(rgba)
-        .map_err(std::io::Error::other)
 }

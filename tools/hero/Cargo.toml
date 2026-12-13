@@ -10,7 +10,11 @@ license = "MIT OR Apache-2.0"
 [workspace]
 
 [dependencies]
-png = "0.18"
+ab_glyph = "0.2"
+color_quant = "1"
+gif = "0.13"
+image = { version = "0.25", default-features = false, features = ["png"] }
+imageproc = { version = "0.25", default-features = false }
 rne_math = { git = "https://github.com/rsasaki0109/RobotNativeEngine", rev = "9b8164de50a42c5ffe44bab8d62e781ae60027fa" }
 rne_render = { git = "https://github.com/rsasaki0109/RobotNativeEngine", rev = "9b8164de50a42c5ffe44bab8d62e781ae60027fa" }
 rne_render_wgpu = { git = "https://github.com/rsasaki0109/RobotNativeEngine", rev = "9b8164de50a42c5ffe44bab8d62e781ae60027fa" }

@@ -44,16 +44,17 @@ via-point route swings the arm under the hand, certifies, and arrives at
 would have.
 
 The GIF above is rendered from this example's planned trajectories by
-[`tools/hero`](tools/hero), a separate crate (it pulls in wgpu) that draws
-the frames with RNE's renderer; `hud.py` adds the labels and encodes the GIF:
+[`tools/hero`](tools/hero), a separate Rust crate (it pulls in wgpu) that
+draws the 3D frames with RNE's renderer, adds the labels and timeline from the
+same trace, and encodes the GIF and a still poster:
 
 ```bash
 cargo run --example arm_shared_workspace -- --trace > target/hero-trace.jsonl
-cargo run --release --manifest-path tools/hero/Cargo.toml -- target/hero-trace.jsonl target/hero-frames
-python3 tools/hero/hud.py target/hero-frames target/hero-trace.jsonl docs/hero.gif   # pillow, ffmpeg
+cargo run --release --manifest-path tools/hero/Cargo.toml -- target/hero-trace.jsonl docs/hero.gif
 ```
 
-Without a GPU, Mesa's lavapipe Vulkan driver (`mesa-vulkan-drivers`) works.
+No GPU is needed: Mesa's lavapipe Vulkan driver (`mesa-vulkan-drivers`)
+renders it on the CPU in about 30 s.
 
 ## Use
 
