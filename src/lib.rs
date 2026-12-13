@@ -19,18 +19,32 @@
 //!   [`LearnedGraspScorer`], [`ReachabilityCertifier`]) plug into
 //!   [`robot_foresight::HybridPipeline`], gated by the same certifiers
 //!   whatever produced them.
+//! - [`ObjectBelief`] is active grasping: a particle belief over an
+//!   object's pose and centre of mass, sharpened by what failed grasps feel
+//!   (a finger on the top face, the jaws squaring the object up, the wrist
+//!   torque while lifting).
+//! - [`run_episode`] picks an object off a conveyor with perception,
+//!   estimation ([`MotionFilter`]), planning ([`TaskSpaceMpc`]) and control
+//!   running asynchronously ([`Architecture::Streaming`]), or stopping to
+//!   look and plan ([`Architecture::StopAndGo`]).
 
 #![deny(missing_docs)]
 
+mod active;
 mod chain;
 mod grasp;
 mod motion;
 mod pipeline;
 mod problem;
+mod reactive;
 mod scene;
 mod timing;
 mod trajectory;
 
+pub use active::{
+    aligned_by_jaws, grasp_outcome, wrist_torque, BarObject, GraspOutcome, ObjectBelief,
+    ObjectState, ParallelGripper, TopDownGrasp, MAX_JAW_MISALIGNMENT_RAD,
+};
 pub use chain::{DhParams, PoseIk, RevoluteJoint, SerialChain, ORIENTATION_LENGTH_M};
 pub use grasp::{
     grasp_features, AntipodalGraspSampler, AntipodalQualityCritic, GraspCandidate,
@@ -43,6 +57,10 @@ pub use motion::{
 };
 pub use pipeline::{default_grasp_pipeline, default_motion_pipeline};
 pub use problem::MotionProblem;
+pub use reactive::{
+    run_episode, Architecture, ConveyorObject, Episode, EpisodeSample, FrameEvent, GraspFailure,
+    MotionEstimate, MotionFilter, MpcState, Phase, ReactiveConfig, TaskSpaceMpc, WristCamera,
+};
 pub use scene::{Aabb, ManipScene, Sphere};
 pub use timing::{time_scale_path, TimeScaling};
 pub use trajectory::{JointTrajectory, JointWaypoint};

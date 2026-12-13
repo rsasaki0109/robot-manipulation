@@ -241,3 +241,26 @@ pub(crate) fn dots(scene: &mut RenderScene, points: &[[f64; 3]], r: f64, rgb: [f
         sphere(scene, c(*p), r, m.clone());
     }
 }
+
+/// A box at `centre` (Z-up) with local sizes `size` (x, y, z), rotated by
+/// the Z-up quaternion `rot` given as `[x, y, z, w]`.
+pub(crate) fn oriented_box(
+    scene: &mut RenderScene,
+    centre: [f64; 3],
+    size: [f64; 3],
+    rot: [f64; 4],
+    m: PbrMaterial,
+) {
+    // The frame change is a proper rotation, so a rotation about a Z-up
+    // axis is the same rotation about that axis converted.
+    let axis = c([rot[0], rot[1], rot[2]]);
+    let q = Quat::from_xyzw(axis.x, axis.y, axis.z, rot[3]).normalize();
+    push(
+        scene,
+        VisualShape::Box {
+            size_m: Vec3::new(size[0], size[2], size[1]),
+        },
+        Transform3::from_translation_rotation(c(centre), q),
+        m,
+    );
+}

@@ -30,18 +30,18 @@ use crate::hud::{self, Fonts, Status};
 use crate::render::{orbit, Renderer};
 use crate::scene::{self, ArmPose, BLUE, CLASSICAL, FLOOR_Z, HAND, LEARNED};
 
-const HOME: [f64; 6] = [-0.8, -0.4, 0.8, 0.0, 0.0, 0.0];
+pub(crate) const HOME: [f64; 6] = [-0.8, -0.4, 0.8, 0.0, 0.0, 0.0];
 const SHOTS: usize = 4;
 
-fn chain() -> Arc<SerialChain> {
+pub(crate) fn chain() -> Arc<SerialChain> {
     Arc::new(SerialChain::six_dof_arm(DVec3::ZERO))
 }
 
-fn v(p: DVec3) -> [f64; 3] {
+pub(crate) fn v(p: DVec3) -> [f64; 3] {
     [p.x, p.y, p.z]
 }
 
-fn pose(chain: &SerialChain, q: &[f64]) -> ArmPose {
+pub(crate) fn pose(chain: &SerialChain, q: &[f64]) -> ArmPose {
     chain
         .frames(q)
         .iter()
@@ -65,7 +65,7 @@ fn mid_tip(chain: &SerialChain) -> DVec3 {
     chain.end_effector(&mid).translation
 }
 
-fn aabb(min: [f64; 3], max: [f64; 3]) -> Aabb {
+pub(crate) fn aabb(min: [f64; 3], max: [f64; 3]) -> Aabb {
     Aabb {
         min_m: DVec3::from_array(min),
         max_m: DVec3::from_array(max),
@@ -73,7 +73,7 @@ fn aabb(min: [f64; 3], max: [f64; 3]) -> Aabb {
 }
 
 /// The floor and the mount drawn by `scene::stage`, as planning obstacles.
-fn mount() -> Vec<Aabb> {
+pub(crate) fn mount() -> Vec<Aabb> {
     vec![
         aabb([-2.0, -2.0, FLOOR_Z - 0.2], [2.5, 2.0, FLOOR_Z]),
         aabb([-0.72, -0.07, FLOOR_Z], [-0.58, 0.07, 0.02]),
@@ -82,7 +82,7 @@ fn mount() -> Vec<Aabb> {
     ]
 }
 
-fn problem(
+pub(crate) fn problem(
     scene: ManipScene,
     forecast: ForecastSet,
     start: Vec<f64>,
