@@ -302,6 +302,7 @@ dependencies = [
  "robot_foresight",
  "roxmltree",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

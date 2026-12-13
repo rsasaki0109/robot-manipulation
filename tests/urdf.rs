@@ -100,19 +100,28 @@ fn seven_dof_pose_ik_and_limits() {
     assert!(solved >= 90, "solved {solved}/100");
 }
 
-/// Elbow folded flat, so swinging the hand (joint 6) drives it through the
-/// upper arm.
-const FOLDED: [f64; 7] = [0.0, -0.3, 0.0, -2.9, 0.0, 0.0, FRAC_PI_4];
+const SRDF: &str = include_str!("../assets/panda.srdf");
 
-fn folded_swing(arm: SerialChain) -> MotionProblem {
-    let mut goal = FOLDED;
-    goal[5] = 2.5;
+fn panda_with_self_collision() -> SerialChain {
+    panda("panda_hand_tcp")
+        .with_srdf_self_collision(SRDF)
+        .expect("panda SRDF")
+}
+
+/// A swing whose straight joint-space path drives the forearm into the
+/// base: free at both ends, colliding on the way.
+const SWING: ([f64; 7], [f64; 7]) = (
+    [-1.1, 1.7, -1.4, -2.2, -2.7, 0.9, -1.9],
+    [-1.5, 1.4, 2.3, -2.8, -1.6, 0.7, 1.1],
+);
+
+fn swing(arm: SerialChain) -> MotionProblem {
     MotionProblem {
         chain: Arc::new(arm),
         scene: Arc::new(ManipScene::default()),
         forecast: Arc::new(ForecastSet::empty(0.0)),
-        start_q: FOLDED.to_vec(),
-        goal_q: goal.to_vec(),
+        start_q: SWING.0.to_vec(),
+        goal_q: SWING.1.to_vec(),
         start_t_s: 0.0,
         risk_threshold: 0.01,
         max_duration_s: 10.0,
@@ -120,19 +129,24 @@ fn folded_swing(arm: SerialChain) -> MotionProblem {
 }
 
 #[test]
-fn self_collision_pairs_skip_neighbours_and_always_touching_links() {
-    let arm = panda("panda_hand_tcp").with_self_collision(2000, 7);
-    assert!(!arm.self_collision_pairs.is_empty());
-    for &(i, j) in &arm.self_collision_pairs {
-        assert!(j >= i + 2, "adjacent pair ({i}, {j})");
+fn panda_collision_capsules_and_srdf_pairs() {
+    let arm = panda_with_self_collision();
+    // every link carries capsules; the hand rides on the last chain link
+    for k in 0..=7 {
+        assert!(arm.capsules.iter().any(|c| c.link == k), "link {k}");
     }
-    // Shoulder column against the hand is checked; the zero-length link
-    // between joints 2 and 3 (and so any pair with it) is not.
-    assert!(arm.self_collision_pairs.contains(&(0, 6)));
-    assert!(!arm
-        .self_collision_pairs
-        .iter()
-        .any(|&(i, j)| i == 1 || j == 1));
+    let names = |&(i, j): &(usize, usize)| {
+        let (a, b) = (&arm.capsules[i].link_name, &arm.capsules[j].link_name);
+        (a.as_str().min(b.as_str()), a.as_str().max(b.as_str()))
+    };
+    let pairs: Vec<_> = arm.self_collision_pairs.iter().map(names).collect();
+    // checked as in MoveIt: base against forearm and hand ...
+    assert!(pairs.contains(&("panda_hand", "panda_link0")));
+    assert!(pairs.contains(&("panda_link0", "panda_link5")));
+    // ... but not pairs the SRDF disables, nor parts of one rigid link
+    assert!(!pairs.contains(&("panda_link0", "panda_link2")));
+    assert!(!pairs.contains(&("panda_hand", "panda_link6")));
+    assert!(!pairs.contains(&("panda_hand", "panda_link7")));
     let ready = [
         0.0,
         -FRAC_PI_4,
@@ -142,7 +156,7 @@ fn self_collision_pairs_skip_neighbours_and_always_touching_links() {
         FRAC_PI_2,
         FRAC_PI_4,
     ];
-    assert!(arm.self_clearance(&ready) > 0.05);
+    assert!(arm.self_clearance(&ready) > 0.0);
     // No pairs, no check.
     assert_eq!(
         panda("panda_hand_tcp").self_clearance(&ready),
@@ -151,13 +165,32 @@ fn self_collision_pairs_skip_neighbours_and_always_touching_links() {
 }
 
 #[test]
-fn the_planner_unfolds_the_elbow_instead_of_swinging_the_hand_through_it() {
+fn sampled_self_collision_pairs_without_an_srdf() {
     let arm = panda("panda_hand_tcp").with_self_collision(2000, 7);
-    let p = folded_swing(arm.clone());
-    // The straight joint-space swing passes through the upper arm ...
+    assert!(!arm.self_collision_pairs.is_empty());
+    for &(i, j) in &arm.self_collision_pairs {
+        assert!(arm.capsules[i].link.abs_diff(arm.capsules[j].link) >= 2);
+    }
+    // the bare kinematic chain falls back to link segments
+    let mut bare = panda("panda_hand_tcp");
+    bare.capsules.clear();
+    let bare = bare.with_self_collision(2000, 7);
+    // segment 1 (between joints 2 and 3) has zero length: never paired
+    assert!(!bare
+        .self_collision_pairs
+        .iter()
+        .any(|&(i, j)| i == 1 || j == 1));
+}
+
+#[test]
+fn the_planner_goes_around_a_self_collision() {
+    let arm = panda_with_self_collision();
+    let (a, b) = SWING;
+    assert!(arm.self_clearance(&a) > 0.0 && arm.self_clearance(&b) > 0.0);
+    // The straight joint-space swing passes through the base ...
     let direct = DirectJointProposer::default()
         .propose(
-            &folded_swing(panda("panda_hand_tcp")),
+            &swing(panda("panda_hand_tcp")),
             &mut ProposalContext {
                 rng: SplitMix64::new(0),
             },
@@ -173,12 +206,13 @@ fn the_planner_unfolds_the_elbow_instead_of_swinging_the_hand_through_it() {
         .fold(f64::INFINITY, f64::min);
     assert!(worst < 0.0, "direct swing clearance {worst}");
     // ... so with self-collision on, the pipeline picks a path around it.
-    let d = default_motion_pipeline(4).decide(&p);
+    let d = default_motion_pipeline(4).decide(&swing(arm.clone()));
     let traj = &d
         .selected()
         .unwrap_or_else(|| panic!("{}", d.summary()))
         .candidate
         .solution;
+    assert_eq!(d.selected().unwrap().candidate.proposer, "rrt_connect");
     let t0 = traj.start_t_s();
     for k in 0..=400 {
         let q = traj

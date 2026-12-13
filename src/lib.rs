@@ -49,7 +49,7 @@ pub use active::{
     ObjectState, ParallelGripper, TopDownGrasp, MAX_JAW_MISALIGNMENT_RAD,
 };
 pub use chain::{
-    DhParams, Joint, JointKind, JointPlacement, PoseIk, SerialChain, ORIENTATION_LENGTH_M,
+    Capsule, DhParams, Joint, JointKind, JointPlacement, PoseIk, SerialChain, ORIENTATION_LENGTH_M,
 };
 pub use grasp::{
     grasp_features, AntipodalGraspSampler, AntipodalQualityCritic, GraspCandidate,

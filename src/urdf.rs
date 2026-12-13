@@ -4,14 +4,20 @@
 //! a tip link and keeps that path: revolute, continuous and prismatic
 //! joints become [`Joint`]s with [`JointPlacement::Origin`]; fixed joints are
 //! folded into the next moving joint's origin, or into the tool offset when
-//! they come after the last one. Visual and collision geometry is not read:
-//! the chain's collision model stays a sphere chain of
+//! they come after the last one.
+//!
+//! `<collision>` primitives of the links on the path become
+//! [`SerialChain::capsules`]: a cylinder is read as the capsule around its
+//! axis (it contains the cylinder), a sphere as a zero-length capsule and a
+//! box as the capsule along its longest edge that contains it. Meshes are
+//! not read; if any link on the path has one, all collision geometry is
+//! ignored and the chain keeps the sphere chain of
 //! [`SerialChain::link_radius_m`] along the links.
 
 use glam::{DAffine3, DMat3, DVec3};
 use roxmltree::{Document, Node};
 
-use crate::{Joint, JointKind, JointPlacement, SerialChain};
+use crate::{Capsule, Joint, JointKind, JointPlacement, SerialChain};
 
 /// Why a URDF could not be turned into a chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +90,75 @@ fn child<'a, 'i>(node: Node<'a, 'i>, tag: &str) -> Option<Node<'a, 'i>> {
     node.children().find(|c| c.has_tag_name(tag))
 }
 
+/// The `<origin>` child of `node`, identity when absent.
+fn parse_origin(node: Node<'_, '_>) -> Result<DAffine3, UrdfError> {
+    Ok(match child(node, "origin") {
+        None => DAffine3::IDENTITY,
+        Some(o) => {
+            let xyz = o
+                .attribute("xyz")
+                .map_or(Ok(vec![0.0; 3]), |s| numbers(s, 3, "origin xyz"))?;
+            let r = o
+                .attribute("rpy")
+                .map_or(Ok(vec![0.0; 3]), |s| numbers(s, 3, "origin rpy"))?;
+            DAffine3 {
+                matrix3: rpy(r[0], r[1], r[2]),
+                translation: DVec3::new(xyz[0], xyz[1], xyz[2]),
+            }
+        }
+    })
+}
+
+/// A capsule in a link's frame: axis ends and radius.
+type LinkCapsule = (DVec3, DVec3, f64);
+
+/// The capsules containing the `<collision>` primitives of `link`, in
+/// the link's frame; `None` if one of them is a mesh (or unknown).
+fn link_capsules(link: Node<'_, '_>) -> Result<Option<Vec<LinkCapsule>>, UrdfError> {
+    let name = link.attribute("name").unwrap_or("?");
+    let mut out = Vec::new();
+    for c in link.children().filter(|n| n.has_tag_name("collision")) {
+        let origin = parse_origin(c)?;
+        let Some(shape) = child(c, "geometry").and_then(|g| g.children().find(Node::is_element))
+        else {
+            return Err(UrdfError::Malformed(format!(
+                "link `{name}` has a <collision> without <geometry>"
+            )));
+        };
+        let num = |key: &str| -> Result<f64, UrdfError> {
+            shape
+                .attribute(key)
+                .and_then(|v| v.trim().parse().ok())
+                .ok_or_else(|| {
+                    UrdfError::Malformed(format!(
+                        "link `{name}`: <{}> needs a numeric {key}",
+                        shape.tag_name().name()
+                    ))
+                })
+        };
+        let (half, r) = match shape.tag_name().name() {
+            "cylinder" => (DVec3::Z * 0.5 * num("length")?, num("radius")?),
+            "sphere" => (DVec3::ZERO, num("radius")?),
+            "box" => {
+                let size = shape.attribute("size").ok_or_else(|| {
+                    UrdfError::Malformed(format!("link `{name}`: <box> needs a size"))
+                })?;
+                let v = numbers(size, 3, "box size")?;
+                let long = (0..3).fold(0, |m, k| if v[k] > v[m] { k } else { m });
+                let (p, q) = ((long + 1) % 3, (long + 2) % 3);
+                (DVec3::AXES[long] * 0.5 * v[long], 0.5 * v[p].hypot(v[q]))
+            }
+            _ => return Ok(None),
+        };
+        out.push((
+            origin.transform_point3(-half),
+            origin.transform_point3(half),
+            r,
+        ));
+    }
+    Ok(Some(out))
+}
+
 fn parse_joint(node: Node<'_, '_>) -> Result<UrdfJoint, UrdfError> {
     let name = node
         .attribute("name")
@@ -101,21 +176,7 @@ fn parse_joint(node: Node<'_, '_>) -> Result<UrdfJoint, UrdfError> {
         .to_owned();
     let parent = attr("parent", "link")?;
     let child_link = attr("child", "link")?;
-    let origin = match child(node, "origin") {
-        None => DAffine3::IDENTITY,
-        Some(o) => {
-            let xyz = o
-                .attribute("xyz")
-                .map_or(Ok(vec![0.0; 3]), |s| numbers(s, 3, "origin xyz"))?;
-            let r = o
-                .attribute("rpy")
-                .map_or(Ok(vec![0.0; 3]), |s| numbers(s, 3, "origin rpy"))?;
-            DAffine3 {
-                matrix3: rpy(r[0], r[1], r[2]),
-                translation: DVec3::new(xyz[0], xyz[1], xyz[2]),
-            }
-        }
-    };
+    let origin = parse_origin(node)?;
     let axis = match child(node, "axis").and_then(|a| a.attribute("xyz")) {
         None => DVec3::X,
         Some(s) => {
@@ -206,13 +267,18 @@ impl SerialChain {
             joints: Vec::new(),
             tool: DAffine3::IDENTITY,
             link_radius_m: 0.05,
+            capsules: Vec::new(),
             self_collision_pairs: Vec::new(),
         };
+        // every link on the path, with the chain link it is fixed to and
+        // its pose in that link's frame
+        let mut attached = vec![(base_link, 0usize, DAffine3::IDENTITY)];
         let mut pending = DAffine3::IDENTITY;
         for j in path {
             let kind = match j.kind.as_str() {
                 "fixed" => {
                     pending *= j.origin;
+                    attached.push((&j.child, chain.joints.len(), pending));
                     continue;
                 }
                 "revolute" | "continuous" => JointKind::Revolute,
@@ -262,9 +328,76 @@ impl SerialChain {
                 max_velocity: if velocity > 0.0 { velocity } else { 1.0 },
             });
             pending = DAffine3::IDENTITY;
+            attached.push((&j.child, chain.joints.len(), pending));
         }
         chain.tool = pending;
+        let mut capsules = Vec::new();
+        for (name, link, pose) in attached {
+            let Some(node) = robot
+                .children()
+                .find(|n| n.has_tag_name("link") && n.attribute("name") == Some(name))
+            else {
+                continue;
+            };
+            let Some(caps) = link_capsules(node)? else {
+                return Ok(chain);
+            };
+            capsules.extend(caps.into_iter().map(|(a, b, r)| Capsule {
+                link,
+                link_name: name.to_owned(),
+                a_m: pose.transform_point3(a),
+                b_m: pose.transform_point3(b),
+                radius_m: r,
+            }));
+        }
+        chain.capsules = capsules;
         Ok(chain)
+    }
+
+    /// Sets [`SerialChain::self_collision_pairs`] from an SRDF, as MoveIt
+    /// does: every pair of [`SerialChain::capsules`] on different chain
+    /// links, except pairs whose URDF links the SRDF lists under
+    /// `<disable_collisions>`.
+    ///
+    /// # Errors
+    ///
+    /// [`UrdfError`] when the SRDF is malformed or the chain has no
+    /// capsules.
+    pub fn with_srdf_self_collision(mut self, srdf: &str) -> Result<Self, UrdfError> {
+        let doc = Document::parse(srdf).map_err(|e| UrdfError::Xml(e.to_string()))?;
+        if self.capsules.is_empty() {
+            return Err(UrdfError::Malformed(
+                "SRDF self-collision needs URDF collision primitives".into(),
+            ));
+        }
+        let mut disabled = Vec::new();
+        for d in doc
+            .root_element()
+            .children()
+            .filter(|n| n.has_tag_name("disable_collisions"))
+        {
+            match (d.attribute("link1"), d.attribute("link2")) {
+                (Some(a), Some(b)) => disabled.push((a, b)),
+                _ => {
+                    return Err(UrdfError::Malformed(
+                        "<disable_collisions> needs link1 and link2".into(),
+                    ))
+                }
+            }
+        }
+        let caps = &self.capsules;
+        let off = |a: &str, b: &str| {
+            disabled
+                .iter()
+                .any(|&(x, y)| (x == a && y == b) || (x == b && y == a))
+        };
+        self.self_collision_pairs = (0..caps.len())
+            .flat_map(|i| (i + 1..caps.len()).map(move |j| (i, j)))
+            .filter(|&(i, j)| {
+                caps[i].link != caps[j].link && !off(&caps[i].link_name, &caps[j].link_name)
+            })
+            .collect();
+        Ok(self)
     }
 }
 
@@ -317,6 +450,55 @@ mod tests {
             .solve_pose_ik(c.end_effector(&[0.4, 0.25]), &[0.0, 0.1], 200)
             .unwrap();
         assert!(ik.position_error_m < 1e-7, "{ik:?}");
+    }
+
+    #[test]
+    fn collision_primitives_become_capsules() {
+        let xml = TWO_LINK
+            .replace(
+                r#"<link name="a"/>"#,
+                r#"<link name="a"><collision><origin xyz="0.1 0 0" rpy="0 1.5707963267948966 0"/>
+                   <geometry><cylinder radius="0.04" length="0.2"/></geometry></collision></link>"#,
+            )
+            .replace(
+                r#"<link name="tip"/>"#,
+                r#"<link name="tip"><collision><origin xyz="0 0 0.02"/>
+                   <geometry><sphere radius="0.03"/></geometry></collision>
+                   <collision><geometry><box size="0.02 0.1 0.04"/></geometry></collision></link>"#,
+            );
+        let c = SerialChain::from_urdf(&xml, "base", "tip").unwrap();
+        assert_eq!(c.capsules.len(), 3);
+        let cyl = &c.capsules[0];
+        assert_eq!((cyl.link, cyl.link_name.as_str()), (1, "a"));
+        assert!(cyl.a_m.abs_diff_eq(DVec3::ZERO, 1e-12));
+        assert!(cyl.b_m.abs_diff_eq(DVec3::new(0.2, 0.0, 0.0), 1e-12));
+        assert!((cyl.radius_m - 0.04).abs() < 1e-12);
+        // the tip is fixed to link 2, 0.1 along its z
+        let sph = &c.capsules[1];
+        assert_eq!(sph.link, 2);
+        assert!(sph.a_m.abs_diff_eq(DVec3::new(0.0, 0.0, 0.12), 1e-12));
+        assert_eq!(sph.a_m, sph.b_m);
+        // box: capsule along its longest (y) edge, radius its half diagonal
+        let bx = &c.capsules[2];
+        assert!((bx.a_m - bx.b_m).abs_diff_eq(DVec3::new(0.0, -0.1, 0.0), 1e-12));
+        assert!((bx.radius_m - 0.5 * 0.02f64.hypot(0.04)).abs() < 1e-12);
+        // a mesh anywhere on the path: no capsules at all
+        let mesh = xml.replace(
+            r#"<link name="b"/>"#,
+            r#"<link name="b"><collision><geometry><mesh filename="b.stl"/></geometry></collision></link>"#,
+        );
+        assert!(SerialChain::from_urdf(&mesh, "base", "tip")
+            .unwrap()
+            .capsules
+            .is_empty());
+        // SRDF: the only cross-link pair, unless disabled
+        let srdf = |body: &str| format!("<robot name=\"two\">{body}</robot>");
+        let on = c.clone().with_srdf_self_collision(&srdf("")).unwrap();
+        assert_eq!(on.self_collision_pairs, vec![(0, 1), (0, 2)]);
+        let off = c
+            .with_srdf_self_collision(&srdf(r#"<disable_collisions link1="tip" link2="a"/>"#))
+            .unwrap();
+        assert!(off.self_collision_pairs.is_empty());
     }
 
     #[test]

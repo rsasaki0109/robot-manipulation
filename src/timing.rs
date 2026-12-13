@@ -1,6 +1,5 @@
 //! Path-velocity decomposition: retime a geometric path around the forecast.
 
-use glam::DVec3;
 use robot_foresight::ForesightError;
 use serde::{Deserialize, Serialize};
 
@@ -31,34 +30,29 @@ const UNKNOWN: u8 = 0;
 const SAFE: u8 = 1;
 const UNSAFE: u8 = 2;
 
-/// Samples `path` so that consecutive samples are `step_s` apart at the
-/// velocity limits.
+/// Samples `path` so that consecutive samples are at most `step_s` apart
+/// at the velocity limits, keeping every vertex of the path so that the
+/// polyline through the samples is the path itself.
 fn resample(problem: &MotionProblem, path: &[Vec<f64>], step_s: f64) -> Vec<Vec<f64>> {
-    let seg: Vec<f64> = path
-        .windows(2)
-        .map(|w| problem.min_time_s(&w[0], &w[1]))
-        .collect();
-    let total: f64 = seg.iter().sum();
-    let n = (total / step_s).ceil().max(1.0) as usize;
-    let mut out = Vec::with_capacity(n + 1);
-    let (mut i, mut acc) = (0usize, 0.0);
-    for k in 0..=n {
-        let target = total * k as f64 / n as f64;
-        while i + 1 < seg.len() && acc + seg[i] < target {
-            acc += seg[i];
-            i += 1;
+    let mut out = vec![path[0].clone()];
+    for w in path.windows(2) {
+        let t = problem.min_time_s(&w[0], &w[1]);
+        if t <= 0.0 {
+            continue;
         }
-        let u = if seg.is_empty() || seg[i] <= 0.0 {
-            1.0
-        } else {
-            ((target - acc) / seg[i]).clamp(0.0, 1.0)
-        };
-        let (a, b) = if seg.is_empty() {
-            (&path[0], &path[0])
-        } else {
-            (&path[i], &path[i + 1])
-        };
-        out.push(a.iter().zip(b).map(|(x, y)| x + (y - x) * u).collect());
+        let n = (t / step_s).ceil().max(1.0) as usize;
+        for k in 1..=n {
+            let u = k as f64 / n as f64;
+            out.push(
+                w[0].iter()
+                    .zip(&w[1])
+                    .map(|(x, y)| x + (y - x) * u)
+                    .collect(),
+            );
+        }
+    }
+    if out.len() == 1 {
+        out.push(path[0].clone());
     }
     out
 }
@@ -99,7 +93,7 @@ pub fn time_scale_path(
     }
     let samples = resample(problem, path, scaling.dt_s / scaling.substeps as f64);
     // The samples are fixed: place their collision spheres once.
-    let spheres: Vec<Vec<DVec3>> = samples
+    let spheres: Vec<Vec<crate::Sphere>> = samples
         .iter()
         .map(|q| problem.chain.collision_spheres(q))
         .collect();
@@ -194,16 +188,41 @@ pub fn time_scale_path(
     ))
 }
 
+/// The trajectory through the samples each layer reached, including every
+/// sample swept in between (spread evenly over the step), so that it
+/// follows the path instead of cutting its corners.
 fn backtrack(parents: &[Vec<usize>], samples: &[Vec<f64>], t0: f64, dt: f64) -> JointTrajectory {
+    let mut reached = Vec::with_capacity(parents.len());
     let mut s = samples.len() - 1;
-    let mut rev = Vec::with_capacity(parents.len());
     for k in (0..parents.len()).rev() {
-        rev.push(JointWaypoint {
-            t_s: t0 + k as f64 * dt,
-            q: samples[s].clone(),
-        });
+        reached.push(s);
         s = parents[k][s];
     }
-    rev.reverse();
-    JointTrajectory { waypoints: rev }
+    reached.reverse();
+    let mut waypoints = vec![JointWaypoint {
+        t_s: t0,
+        q: samples[reached[0]].clone(),
+    }];
+    for (k, w) in reached.windows(2).enumerate() {
+        let t_start = t0 + k as f64 * dt;
+        let (from, to) = (w[0], w[1]);
+        if to == from {
+            waypoints.push(JointWaypoint {
+                t_s: t_start + dt,
+                q: samples[to].clone(),
+            });
+            continue;
+        }
+        for (j, q) in samples.iter().enumerate().take(to + 1).skip(from + 1) {
+            waypoints.push(JointWaypoint {
+                t_s: if j == to {
+                    t_start + dt
+                } else {
+                    t_start + dt * (j - from) as f64 / (to - from) as f64
+                },
+                q: q.clone(),
+            });
+        }
+    }
+    JointTrajectory { waypoints }
 }

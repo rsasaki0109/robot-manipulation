@@ -2,10 +2,9 @@
 
 use std::sync::Arc;
 
-use glam::DVec3;
 use robot_foresight::{ForecastSet, ForesightError, WorldForecast};
 
-use crate::{ManipScene, SerialChain};
+use crate::{ManipScene, SerialChain, Sphere};
 
 /// Plan a timed joint trajectory from `start_q` to `goal_q`.
 #[derive(Clone, Debug)]
@@ -92,32 +91,32 @@ impl MotionProblem {
 
     /// [`Self::static_clearance`] at `q` with its collision spheres
     /// precomputed.
-    pub(crate) fn static_clearance_of(&self, q: &[f64], spheres: &[DVec3]) -> f64 {
+    pub(crate) fn static_clearance_of(&self, q: &[f64], spheres: &[Sphere]) -> f64 {
         spheres
             .iter()
-            .map(|p| self.scene.clearance(*p, self.chain.link_radius_m))
+            .map(|s| self.scene.clearance(s.center_m, s.radius_m))
             .fold(self.chain.self_clearance(q), f64::min)
     }
 
     /// [`Self::risk`] of precomputed collision spheres.
-    pub(crate) fn risk_of(&self, spheres: &[DVec3], t_s: f64) -> f64 {
+    pub(crate) fn risk_of(&self, spheres: &[Sphere], t_s: f64) -> f64 {
         if self.forecast.agents.is_empty() {
             return 0.0;
         }
         spheres
             .iter()
-            .map(|p| {
+            .map(|s| {
                 self.forecast
-                    .collision_probability(*p, self.chain.link_radius_m, t_s)
+                    .collision_probability(s.center_m, s.radius_m, t_s)
             })
             .fold(0.0, f64::max)
     }
 
     /// [`Self::agent_clearance`] of precomputed collision spheres.
-    pub(crate) fn agent_clearance_of(&self, spheres: &[DVec3], t_s: f64) -> f64 {
+    pub(crate) fn agent_clearance_of(&self, spheres: &[Sphere], t_s: f64) -> f64 {
         spheres
             .iter()
-            .map(|p| self.forecast.clearance(*p, self.chain.link_radius_m, t_s))
+            .map(|s| self.forecast.clearance(s.center_m, s.radius_m, t_s))
             .fold(f64::INFINITY, f64::min)
     }
 

@@ -113,6 +113,22 @@ impl RrtConnectProposer {
             * (1.0 + 1e-9)
             + 1e-12;
         let (mut q, mut spheres) = (a.to_vec(), Vec::with_capacity(32));
+        // Probe the middle and quarter samples first: a blocked edge is
+        // usually blocked there, and as grid samples they cannot change
+        // the answer.
+        if n >= 4 {
+            for k in [n / 2, n / 4, 3 * n / 4] {
+                let u = k as f64 / n as f64;
+                for ((qi, x), y) in q.iter_mut().zip(a).zip(b) {
+                    *qi = x + (y - x) * u;
+                }
+                p.chain.collision_spheres_into(&q, &mut spheres);
+                let slack = p.static_clearance_of(&q, &spheres) - margin;
+                if slack.is_nan() || slack <= 0.0 {
+                    return false;
+                }
+            }
+        }
         let mut k = 0;
         while k <= n {
             let u = k as f64 / n as f64;
@@ -213,14 +229,24 @@ impl RrtConnectProposer {
         mut path: Vec<Vec<f64>>,
         rng: &mut SplitMix64,
     ) -> Vec<Vec<f64>> {
+        // Vertex ids, to remember shortcuts already found blocked: the
+        // same pair is drawn again and again once the path is short.
+        let mut ids: Vec<usize> = (0..path.len()).collect();
+        let mut blocked = std::collections::HashSet::new();
         for _ in 0..self.shortcut_iterations {
             if path.len() < 3 {
                 break;
             }
             let i = rng.index(path.len() - 2);
             let j = i + 2 + rng.index(path.len() - i - 2);
+            if blocked.contains(&(ids[i], ids[j])) {
+                continue;
+            }
             if self.edge_free(p, &path[i], &path[j]) {
                 path.drain(i + 1..j);
+                ids.drain(i + 1..j);
+            } else {
+                blocked.insert((ids[i], ids[j]));
             }
         }
         path
@@ -579,9 +605,9 @@ mod tests {
             let sb = p.chain.collision_spheres(&b);
             for (x, y) in sa.iter().zip(&sb) {
                 assert!(
-                    x.distance(*y) <= bound + 1e-12,
+                    x.center_m.distance(y.center_m) <= bound + 1e-12,
                     "{} > {bound}",
-                    x.distance(*y)
+                    x.center_m.distance(y.center_m)
                 );
             }
         }
