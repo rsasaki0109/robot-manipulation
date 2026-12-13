@@ -65,7 +65,14 @@ robot_manipulation = { git = "https://github.com/rsasaki0109/robot-manipulation"
 
 ```bash
 cargo test
+cargo bench --bench planning
 ```
+
+`benches/planning.rs` times the example's swing past a resting hand
+(`shared_workspace`, where retiming around the forecast dominates) and a post
+that forces RRT-Connect to search (`post`). On one cloud CPU core the full
+motion pipeline takes about 2.5 ms and 0.56 ms respectively; the grasp
+pipeline about 0.48 ms.
 
 Dependencies: `robot_foresight`, `glam`, `serde`.
 

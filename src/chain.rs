@@ -146,25 +146,52 @@ impl SerialChain {
     /// Tool-frame pose.
     #[must_use]
     pub fn end_effector(&self, q: &[f64]) -> DAffine3 {
-        self.frames(q).last().copied().unwrap_or(self.base)
+        self.joints
+            .iter()
+            .zip(q)
+            .fold(self.base, |t, (joint, v)| t * dh_transform(&joint.dh, *v))
     }
 
     /// Collision spheres along every link segment between consecutive
     /// frame origins, spaced at most one radius apart.
     #[must_use]
     pub fn collision_spheres(&self, q: &[f64]) -> Vec<DVec3> {
-        let frames = self.frames(q);
-        let mut out = Vec::new();
-        for w in frames.windows(2) {
-            let (a, b) = (w[0].translation, w[1].translation);
+        let mut out = Vec::with_capacity(32);
+        self.collision_spheres_into(q, &mut out);
+        out
+    }
+
+    /// For each joint, the total length of the links beyond it: no point of
+    /// the arm is farther than this from the joint's axis, so a joint step
+    /// `dq` moves every collision sphere by at most `sum |dq_i| * reach_i`.
+    pub(crate) fn joint_reach(&self) -> Vec<f64> {
+        let mut reach: Vec<f64> = self
+            .joints
+            .iter()
+            .map(|j| j.dh.a_m.hypot(j.dh.d_m))
+            .collect();
+        for i in (0..reach.len().saturating_sub(1)).rev() {
+            reach[i] += reach[i + 1];
+        }
+        reach
+    }
+
+    /// [`Self::collision_spheres`] into a reused buffer (cleared first).
+    pub(crate) fn collision_spheres_into(&self, q: &[f64], out: &mut Vec<DVec3>) {
+        out.clear();
+        let mut t = self.base;
+        let mut a = t.translation;
+        for (joint, v) in self.joints.iter().zip(q) {
+            t *= dh_transform(&joint.dh, *v);
+            let b = t.translation;
             let n = (a.distance(b) / self.link_radius_m.max(1e-3))
                 .ceil()
                 .max(1.0) as usize;
             for k in 1..=n {
                 out.push(a.lerp(b, k as f64 / n as f64));
             }
+            a = b;
         }
-        out
     }
 
     /// Position IK by damped least squares on a numerical Jacobian.
@@ -191,11 +218,13 @@ impl SerialChain {
                 break;
             }
             // J (3 x n), dq = J^T (J J^T + l^2 I)^-1 err
+            let mut qp = q.clone();
             let cols: Vec<DVec3> = (0..self.dof())
                 .map(|i| {
-                    let mut qp = q.clone();
                     qp[i] += eps;
-                    (self.end_effector(&qp).translation - p) / eps
+                    let col = (self.end_effector(&qp).translation - p) / eps;
+                    qp[i] = q[i];
+                    col
                 })
                 .collect();
             let mut jjt = DMat3::ZERO;

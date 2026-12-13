@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use glam::DVec3;
 use robot_foresight::{ForecastSet, ForesightError, WorldForecast};
 
 use crate::{ManipScene, SerialChain};
@@ -56,18 +57,44 @@ impl MotionProblem {
     /// Smallest static clearance (m) of the arm at `q`.
     #[must_use]
     pub fn static_clearance(&self, q: &[f64]) -> f64 {
-        self.chain
-            .collision_spheres(q)
-            .iter()
-            .map(|p| self.scene.clearance(*p, self.chain.link_radius_m))
-            .fold(f64::INFINITY, f64::min)
+        if self.scene.spheres.is_empty() && self.scene.boxes.is_empty() {
+            return f64::INFINITY;
+        }
+        self.static_clearance_of(&self.chain.collision_spheres(q))
     }
 
     /// Largest per-sphere collision probability of the arm at `q`, `t_s`.
     #[must_use]
     pub fn risk(&self, q: &[f64], t_s: f64) -> f64 {
-        self.chain
-            .collision_spheres(q)
+        if self.forecast.agents.is_empty() {
+            return 0.0;
+        }
+        self.risk_of(&self.chain.collision_spheres(q), t_s)
+    }
+
+    /// Smallest clearance (m) of the arm to predicted agents at `t_s`.
+    #[must_use]
+    pub fn agent_clearance(&self, q: &[f64], t_s: f64) -> f64 {
+        if self.forecast.agents.is_empty() {
+            return f64::INFINITY;
+        }
+        self.agent_clearance_of(&self.chain.collision_spheres(q), t_s)
+    }
+
+    /// [`Self::static_clearance`] of precomputed collision spheres.
+    pub(crate) fn static_clearance_of(&self, spheres: &[DVec3]) -> f64 {
+        spheres
+            .iter()
+            .map(|p| self.scene.clearance(*p, self.chain.link_radius_m))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// [`Self::risk`] of precomputed collision spheres.
+    pub(crate) fn risk_of(&self, spheres: &[DVec3], t_s: f64) -> f64 {
+        if self.forecast.agents.is_empty() {
+            return 0.0;
+        }
+        spheres
             .iter()
             .map(|p| {
                 self.forecast
@@ -76,11 +103,9 @@ impl MotionProblem {
             .fold(0.0, f64::max)
     }
 
-    /// Smallest clearance (m) of the arm to predicted agents at `t_s`.
-    #[must_use]
-    pub fn agent_clearance(&self, q: &[f64], t_s: f64) -> f64 {
-        self.chain
-            .collision_spheres(q)
+    /// [`Self::agent_clearance`] of precomputed collision spheres.
+    pub(crate) fn agent_clearance_of(&self, spheres: &[DVec3], t_s: f64) -> f64 {
+        spheres
             .iter()
             .map(|p| self.forecast.clearance(*p, self.chain.link_radius_m, t_s))
             .fold(f64::INFINITY, f64::min)

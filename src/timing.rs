@@ -1,5 +1,6 @@
 //! Path-velocity decomposition: retime a geometric path around the forecast.
 
+use glam::DVec3;
 use robot_foresight::ForesightError;
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +26,10 @@ impl Default for TimeScaling {
         }
     }
 }
+
+const UNKNOWN: u8 = 0;
+const SAFE: u8 = 1;
+const UNSAFE: u8 = 2;
 
 /// Samples `path` so that consecutive samples are `step_s` apart at the
 /// velocity limits.
@@ -93,9 +98,14 @@ pub fn time_scale_path(
         }
     }
     let samples = resample(problem, path, scaling.dt_s / scaling.substeps as f64);
-    if let Some(k) = samples
+    // The samples are fixed: place their collision spheres once.
+    let spheres: Vec<Vec<DVec3>> = samples
         .iter()
-        .position(|q| problem.static_clearance(q) <= scaling.static_margin_m)
+        .map(|q| problem.chain.collision_spheres(q))
+        .collect();
+    if let Some(k) = spheres
+        .iter()
+        .position(|sp| problem.static_clearance_of(sp) <= scaling.static_margin_m)
     {
         return Err(ForesightError::NoSolution(format!(
             "path collides with the scene at sample {k}"
@@ -103,7 +113,8 @@ pub fn time_scale_path(
     }
     let n = samples.len() - 1;
     let t0 = problem.start_t_s;
-    if problem.risk(&samples[0], t0) > problem.risk_threshold {
+    let safe = |s: usize, t: f64| problem.risk_of(&spheres[s], t) <= problem.risk_threshold;
+    if !safe(0, t0) {
         return Err(ForesightError::NoSolution(
             "start configuration is at predicted risk".into(),
         ));
@@ -112,21 +123,36 @@ pub fn time_scale_path(
     // parents[k][s] = path sample at layer k - 1 that led to s, or usize::MAX.
     let mut parents: Vec<Vec<usize>> = vec![vec![usize::MAX; n + 1]];
     parents[0][0] = 0;
+    // Whether each sample was safe at the end of the previous step, which is
+    // the start of this one (UNKNOWN where it was not evaluated).
+    let mut end_prev = vec![UNKNOWN; n + 1];
+    let mut end_now = vec![UNKNOWN; n + 1];
     let (mut lo, mut hi) = (0usize, 0usize);
     for k in 1..=layers {
+        let t_start = t0 + (k - 1) as f64 * scaling.dt_s;
         let t = t0 + k as f64 * scaling.dt_s;
         let prev = &parents[k - 1];
         let top = (hi + scaling.substeps).min(n);
+        end_now.fill(UNKNOWN);
         // A sample swept during the step is admissible only if it is safe at
         // the start, middle and end of the step, so the piecewise-linear
         // trajectory stays safe in between.
         let valid: Vec<bool> = (lo..=top)
             .map(|s| {
-                [t - scaling.dt_s, t - 0.5 * scaling.dt_s, t]
-                    .iter()
-                    .all(|&tt| problem.risk(&samples[s], tt) <= problem.risk_threshold)
+                let start_ok = match end_prev[s] {
+                    SAFE => true,
+                    UNSAFE => false,
+                    _ => safe(s, t_start),
+                };
+                if !start_ok || !safe(s, t - 0.5 * scaling.dt_s) {
+                    return false;
+                }
+                let end_ok = safe(s, t);
+                end_now[s] = if end_ok { SAFE } else { UNSAFE };
+                end_ok
             })
             .collect();
+        std::mem::swap(&mut end_prev, &mut end_now);
         let mut row = vec![usize::MAX; n + 1];
         let (mut new_lo, mut new_hi) = (usize::MAX, 0usize);
         #[allow(clippy::needless_range_loop)] // `s` indexes `row`, `valid` and `prev`.
