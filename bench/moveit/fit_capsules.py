@@ -162,7 +162,17 @@ def best_capsule(points, dirs=None):
     return vol[k], a[k], b[k], r[k]
 
 
-def split(tris, dirs):
+def union_volume(caps, probes, box_volume):
+    """Monte Carlo volume of the union of capsules."""
+    inside = np.zeros(len(probes), dtype=bool)
+    for _, a, b, r in caps:
+        d = b - a
+        u = np.clip((probes - a) @ d / max(d @ d, 1e-18), 0, 1)
+        inside |= np.linalg.norm(probes - (a + u[:, None] * d), axis=1) <= r
+    return inside.mean() * box_volume
+
+
+def split(tris, dirs, others=(), probes=None, box_volume=1.0):
     """Best split of the triangles into two capsules, by cuts of their
     centroids across the principal axes; returns (total volume,
     [capsule, capsule], [triangles, triangles]). Each capsule contains every
@@ -179,29 +189,39 @@ def split(tris, dirs):
             if min(len(x) for x in parts) < 2:
                 continue
             caps = [best_capsule(vertices(x), dirs) for x in parts]
-            vol = sum(c[0] for c in caps)
+            vol = union_volume(list(others) + caps, probes, box_volume)
             if best is None or vol < best[0]:
                 best = (vol, caps, parts)
     return best
 
 
-def fit(tris, max_caps=4, gain=0.8):
-    """Capsules covering the triangles: split the piece whose split saves the
-    most volume while that saves at least 20 %, up to `max_caps` capsules."""
-    dirs = directions(vertices(tris), extra=80)
-    # (capsule, triangles, best split of them or None), the split cached
-    pieces = [(best_capsule(vertices(tris), dirs), tris)]
-    pieces = [(c, t, split(t, dirs)) for c, t in pieces]
+def fit(tris, max_caps=4, gain=0.9):
+    """Capsules covering the triangles: split the piece whose split shrinks
+    the union of all capsules the most, while that saves at least 10 %, up
+    to `max_caps` capsules."""
+    pts = vertices(tris)
+    dirs = directions(pts, extra=80)
+    first = best_capsule(pts, dirs)
+    lo, hi = first[1:3]
+    r = first[3]
+    lo, hi = np.minimum(first[1], first[2]) - r, np.maximum(first[1], first[2]) + r
+    probes = np.random.default_rng(2).uniform(lo, hi, size=(20000, 3))
+    box = float(np.prod(hi - lo))
+    pieces = [(first, tris)]
     while len(pieces) < max_caps:
-        options = [(s[0] - c[0], k) for k, (c, _, s) in enumerate(pieces)
-                   if s is not None and s[0] < gain * c[0]]
-        if not options:
+        caps = [c for c, _ in pieces]
+        now = union_volume(caps, probes, box)
+        best = None
+        for k, (_, part) in enumerate(pieces):
+            s = split(part, dirs, caps[:k] + caps[k + 1:], probes, box)
+            if s is not None and s[0] < gain * now and (best is None or s[0] < best[0][0]):
+                best = (s, k)
+        if best is None:
             break
-        _, k = min(options)
-        _, caps, parts = pieces[k][2]
-        pieces[k:k + 1] = [(c, t, split(t, dirs)) for c, t in zip(caps, parts)]
+        (_, new, parts), k = best
+        pieces[k:k + 1] = list(zip(new, parts))
     # refine each piece with more directions
-    return [best_capsule(vertices(part)) for _, part, _ in pieces]
+    return [best_capsule(vertices(part)) for _, part in pieces]
 
 
 def check(tris, caps):
