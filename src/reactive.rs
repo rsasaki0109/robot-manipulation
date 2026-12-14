@@ -407,8 +407,15 @@ pub struct ReactiveConfig {
     pub accel_sigma_mps2: f64,
     /// Servo rate (Hz).
     pub control_hz: f64,
-    /// Re-planning rate of the streaming architecture (Hz).
+    /// Re-planning rate of the streaming architecture (Hz); also the MPC's
+    /// step.
     pub mpc_hz: f64,
+    /// MPC horizon (steps).
+    pub mpc_steps: usize,
+    /// MPC weight of velocity tracking against position tracking.
+    pub mpc_velocity_weight: f64,
+    /// MPC weight of acceleration effort against position tracking.
+    pub mpc_effort_weight: f64,
     /// Joint speed limit (rad/s).
     pub joint_speed_rps: f64,
     /// Tool speed limit (m/s).
@@ -465,6 +472,9 @@ impl ReactiveConfig {
             accel_sigma_mps2: 0.1,
             control_hz: 500.0,
             mpc_hz: 50.0,
+            mpc_steps: 15,
+            mpc_velocity_weight: 0.01,
+            mpc_effort_weight: 1e-4,
             joint_speed_rps: 3.0,
             tool_speed_mps: 0.6,
             tool_accel_mps2: 3.0,
@@ -688,10 +698,12 @@ pub fn run_episode(
     let mut attached: Option<DVec3> = None; // object offset from the tool
     let mut mpc = TaskSpaceMpc::new(
         1.0 / cfg.mpc_hz,
-        15,
+        cfg.mpc_steps,
         cfg.tool_accel_mps2,
         cfg.tool_speed_mps,
     );
+    mpc.velocity_weight = cfg.mpc_velocity_weight;
+    mpc.effort_weight = cfg.mpc_effort_weight;
     let mut mpc_plan: Vec<MpcState> = vec![(tool, DVec3::ZERO)];
     let mut mpc_t0 = 0.0;
     let mut plan: Option<OpenLoopPlan> = None;

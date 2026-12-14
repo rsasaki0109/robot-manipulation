@@ -12,49 +12,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::DVec3;
-use robot_foresight::{ForecastSet, SplitMix64};
-use robot_manipulation::{default_motion_pipeline, Aabb, ManipScene, MotionProblem, SerialChain};
+use robot_foresight::SplitMix64;
+use robot_manipulation::tuning::{panda, panda_scenes, static_problem};
+use robot_manipulation::{default_motion_pipeline, Aabb, MotionProblem, SerialChain};
 use serde_json::{json, Value};
-
-const PANDA: &str = include_str!("../assets/panda_arm.urdf");
-const SRDF: &str = include_str!("../assets/panda.srdf");
-
-/// The Panda with the capsules that contain MoveIt's collision meshes and
-/// MoveIt's self-collision exceptions.
-fn panda() -> SerialChain {
-    SerialChain::from_urdf(PANDA, "panda_link0", "panda_hand_tcp")
-        .and_then(|arm| arm.with_srdf_self_collision(SRDF))
-        .expect("panda URDF and SRDF")
-}
-
-fn aabb(min: [f64; 3], max: [f64; 3]) -> Aabb {
-    Aabb {
-        min_m: DVec3::from_array(min),
-        max_m: DVec3::from_array(max),
-    }
-}
-
-fn scenes() -> Vec<(&'static str, Vec<Aabb>)> {
-    let table = aabb([0.3, -0.8, -0.05], [1.1, 0.8, 0.0]);
-    let mut shelf = vec![
-        aabb([0.55, -0.5, 0.0], [0.85, 0.5, 0.02]),
-        aabb([0.55, -0.5, 0.36], [0.85, 0.5, 0.38]),
-        aabb([0.55, -0.5, 0.72], [0.85, 0.5, 0.74]),
-        aabb([0.83, -0.5, 0.0], [0.85, 0.5, 0.74]),
-        aabb([0.55, -0.52, 0.0], [0.85, -0.5, 0.74]),
-        aabb([0.55, 0.5, 0.0], [0.85, 0.52, 0.74]),
-    ];
-    shelf.push(table);
-    vec![
-        ("free", vec![]),
-        (
-            "table_post",
-            vec![table, aabb([0.40, -0.06, 0.0], [0.52, 0.06, 0.9])],
-        ),
-        ("shelf", shelf),
-    ]
-}
 
 fn problem(
     arm: &Arc<SerialChain>,
@@ -62,19 +23,11 @@ fn problem(
     start: Vec<f64>,
     goal: Vec<f64>,
 ) -> MotionProblem {
-    MotionProblem {
-        chain: arm.clone(),
-        scene: Arc::new(ManipScene {
-            spheres: vec![],
-            boxes: boxes.to_vec(),
-        }),
-        forecast: Arc::new(ForecastSet::empty(0.0)),
-        start_q: start,
-        goal_q: goal,
-        start_t_s: 0.0,
-        risk_threshold: 0.01,
-        max_duration_s: 60.0,
-    }
+    static_problem(arm, boxes, start, goal)
+}
+
+fn scenes() -> Vec<(&'static str, Vec<Aabb>)> {
+    panda_scenes()
 }
 
 fn floats(v: &Value) -> Vec<f64> {

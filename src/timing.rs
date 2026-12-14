@@ -28,6 +28,8 @@ impl Default for TimeScaling {
 
 const UNKNOWN: u8 = 0;
 const SAFE: u8 = 1;
+/// Largest step of the continuous path check (it is exact at any step).
+const SEGMENT_CHECK_STEP_RAD: f64 = 0.5;
 const UNSAFE: u8 = 2;
 
 /// Samples `path` so that consecutive samples are at most `step_s` apart
@@ -71,7 +73,7 @@ fn resample(problem: &MotionProblem, path: &[Vec<f64>], step_s: f64) -> Vec<Vec<
 /// # Errors
 ///
 /// Returns [`ForesightError::NoSolution`] when the path collides with the
-/// static scene, the start is already at risk, or the goal cannot be
+/// static scene anywhere along it, the start is already at risk, or the goal cannot be
 /// reached within `max_duration_s`.
 pub fn time_scale_path(
     problem: &MotionProblem,
@@ -97,14 +99,24 @@ pub fn time_scale_path(
         .iter()
         .map(|q| problem.chain.collision_spheres(q))
         .collect();
-    if let Some(k) = samples
-        .iter()
-        .zip(&spheres)
-        .position(|(q, sp)| problem.static_clearance_of(q, sp) <= scaling.static_margin_m)
-    {
+    // The trajectory follows the path exactly, so the path must be clear
+    // along its whole length, not only at the samples.
+    if let Some(k) = path.windows(2).position(|w| {
+        !problem.segment_is_clear(
+            &w[0],
+            &w[1],
+            scaling.static_margin_m,
+            SEGMENT_CHECK_STEP_RAD,
+        )
+    }) {
         return Err(ForesightError::NoSolution(format!(
-            "path collides with the scene at sample {k}"
+            "path collides with the scene on segment {k}"
         )));
+    }
+    if path.len() == 1 && problem.static_clearance(&path[0]) <= scaling.static_margin_m {
+        return Err(ForesightError::NoSolution(
+            "path collides with the scene at its only point".into(),
+        ));
     }
     let n = samples.len() - 1;
     let t0 = problem.start_t_s;

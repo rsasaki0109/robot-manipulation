@@ -35,6 +35,8 @@
 mod active;
 mod chain;
 mod grasp;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 mod motion;
 mod pipeline;
 mod problem;
@@ -42,6 +44,7 @@ mod reactive;
 mod scene;
 mod timing;
 mod trajectory;
+pub mod tuning;
 mod urdf;
 
 pub use active::{

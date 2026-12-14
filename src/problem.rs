@@ -64,6 +64,84 @@ impl MotionProblem {
         self.static_clearance_of(q, &self.chain.collision_spheres(q))
     }
 
+    /// Whether the straight joint motion `a -> b` keeps more than
+    /// `margin_m` of static clearance (scene and self) along all of it, not
+    /// only at samples.
+    ///
+    /// Conservative advancement: along the motion no point of carrier `c`
+    /// (a link's collision geometry) moves faster than
+    /// `rate_c = sum |b_i - a_i| * reach[i][c]` per unit of the motion
+    /// parameter (`SerialChain::reach_table`). A sphere `margin + s` clear of
+    /// the scene therefore stays clear for the next `s / rate_c` of the
+    /// motion. Joints before both carriers of a self-collision pair move
+    /// it rigidly, so a pair with gap `2 margin + g` stays clear for the
+    /// next `g / rate`, its `rate` summing only the joints `c1..c2` between
+    /// its carriers (the higher carrier's speed in the lower one's frame).
+    /// The check jumps by the smallest of these. Steps are at most `max_step_rad` of joint motion. Motions that
+    /// pass within 0.1 mm of the margin count as blocked.
+    #[must_use]
+    pub fn segment_is_clear(&self, a: &[f64], b: &[f64], margin_m: f64, max_step_rad: f64) -> bool {
+        const MIN_SLACK_M: f64 = 1e-4;
+        if self.is_static_free() {
+            return f64::INFINITY > margin_m;
+        }
+        let length = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (y - x) * (y - x))
+            .sum::<f64>()
+            .sqrt();
+        let (rate, pair_rate) = motion_rates(&self.chain.reach_table(), a, b);
+        let max_du = if length > 0.0 {
+            (max_step_rad / length).max(1e-9)
+        } else {
+            1.0
+        };
+        let (mut q, mut spheres, mut on) =
+            (a.to_vec(), Vec::with_capacity(64), Vec::with_capacity(64));
+        // the largest safe step from u, or None when u itself is too close
+        let mut step_at = |u: f64, q: &mut Vec<f64>| -> Option<f64> {
+            for ((qi, x), y) in q.iter_mut().zip(a).zip(b) {
+                *qi = x + (y - x) * u;
+            }
+            self.chain
+                .collision_spheres_with_carriers_into(q, &mut spheres, &mut on);
+            let mut du = max_du;
+            for (s, &c) in spheres.iter().zip(&on) {
+                let slack = self.scene.clearance(s.center_m, s.radius_m) - margin_m;
+                if slack.is_nan() || slack <= MIN_SLACK_M {
+                    return None;
+                }
+                du = du.min(slack / rate[c]);
+            }
+            for (gap, c1, c2) in self.chain.self_gaps(q) {
+                let slack = gap - 2.0 * margin_m;
+                if slack.is_nan() || slack <= 2.0 * MIN_SLACK_M {
+                    return None;
+                }
+                du = du.min(slack / pair_rate[c1.min(c2)][c1.max(c2)]);
+            }
+            Some(du)
+        };
+        // A blocked motion is usually blocked in the middle: look there
+        // first (any point that collides decides the answer).
+        for u in [0.5, 0.25, 0.75] {
+            if step_at(u, &mut q).is_none() {
+                return false;
+            }
+        }
+        let mut u = 0.0;
+        loop {
+            let Some(du) = step_at(u, &mut q) else {
+                return false;
+            };
+            if u >= 1.0 {
+                return true;
+            }
+            u = (u + du).min(1.0);
+        }
+    }
+
     /// Nothing static to hit: no scene and no self-collision pairs.
     pub(crate) fn is_static_free(&self) -> bool {
         self.scene.spheres.is_empty()
@@ -130,4 +208,31 @@ impl MotionProblem {
             .map(|(j, (a, b))| (b - a).abs() / j.max_velocity)
             .fold(0.0, f64::max)
     }
+}
+
+/// Bounds for the straight joint motion `a -> b` over a unit of its
+/// parameter, from [`SerialChain::reach_table`]: how far any point of each
+/// carrier moves, and for carriers `lo < hi` how far any point of `hi` moves
+/// in the frame of `lo` (joints before both move them rigidly together).
+pub(crate) fn motion_rates(table: &[Vec<f64>], a: &[f64], b: &[f64]) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let carriers = table.first().map_or(0, Vec::len);
+    let sum = |c: usize, joints: std::ops::Range<usize>| {
+        table[joints.clone()]
+            .iter()
+            .zip(&a[joints.clone()])
+            .zip(&b[joints])
+            .map(|((row, x), y)| row[c] * (y - x).abs())
+            .sum::<f64>()
+            * (1.0 + 1e-9)
+            + 1e-12
+    };
+    let rate = (0..carriers).map(|c| sum(c, 0..table.len())).collect();
+    let pair_rate = (0..carriers)
+        .map(|lo| {
+            (0..carriers)
+                .map(|hi| sum(hi, lo.min(hi)..hi.min(table.len())))
+                .collect()
+        })
+        .collect();
+    (rate, pair_rate)
 }

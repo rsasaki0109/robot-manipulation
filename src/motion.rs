@@ -47,7 +47,9 @@ pub struct RrtConnectProposer {
     pub max_iterations: usize,
     /// Shortcut attempts.
     pub shortcut_iterations: usize,
-    /// Edge checking resolution (rad).
+    /// Largest step (rad) of the edge collision check. Edges are checked
+    /// along their whole length whatever the value (see
+    /// [`MotionProblem::segment_is_clear`]); smaller steps only add checks.
     pub check_resolution_rad: f64,
     /// Retiming settings.
     pub scaling: TimeScaling,
@@ -85,70 +87,15 @@ fn steer(from: &[f64], to: &[f64], step: f64) -> Vec<f64> {
 }
 
 impl RrtConnectProposer {
-    /// Whether every sample of the edge, `check_resolution_rad` apart, keeps
-    /// more than the static margin.
-    ///
-    /// Samples are skipped only where the clearance at an earlier sample
-    /// proves them clear: along the edge a sphere moves at most
-    /// `sum |b_i - a_i| * reach_i` per unit of the edge parameter
-    /// (`SerialChain::joint_reach`), so the answer is the same as checking
-    /// every sample.
+    /// Whether the whole edge keeps more than the static margin (see
+    /// [`MotionProblem::segment_is_clear`]).
     fn edge_free(&self, p: &MotionProblem, a: &[f64], b: &[f64]) -> bool {
-        let margin = self.scaling.static_margin_m;
-        if p.is_static_free() {
-            // static clearance is infinite everywhere
-            return f64::INFINITY > margin;
-        }
-        let n = (dist(a, b) / self.check_resolution_rad).ceil().max(1.0) as usize;
-        // Bound on sphere motion between consecutive samples (m), padded
-        // against rounding.
-        let per_sample = p
-            .chain
-            .joint_reach()
-            .iter()
-            .zip(a.iter().zip(b))
-            .map(|(r, (x, y))| r * (y - x).abs())
-            .sum::<f64>()
-            / n as f64
-            * (1.0 + 1e-9)
-            + 1e-12;
-        let (mut q, mut spheres) = (a.to_vec(), Vec::with_capacity(32));
-        // Probe the middle and quarter samples first: a blocked edge is
-        // usually blocked there, and as grid samples they cannot change
-        // the answer.
-        if n >= 4 {
-            for k in [n / 2, n / 4, 3 * n / 4] {
-                let u = k as f64 / n as f64;
-                for ((qi, x), y) in q.iter_mut().zip(a).zip(b) {
-                    *qi = x + (y - x) * u;
-                }
-                p.chain.collision_spheres_into(&q, &mut spheres);
-                let slack = p.static_clearance_of(&q, &spheres) - margin;
-                if slack.is_nan() || slack <= 0.0 {
-                    return false;
-                }
-            }
-        }
-        let mut k = 0;
-        while k <= n {
-            let u = k as f64 / n as f64;
-            for ((qi, x), y) in q.iter_mut().zip(a).zip(b) {
-                *qi = x + (y - x) * u;
-            }
-            p.chain.collision_spheres_into(&q, &mut spheres);
-            let slack = p.static_clearance_of(&q, &spheres) - margin;
-            if slack.is_nan() || slack <= 0.0 {
-                return false;
-            }
-            // Samples k + j with j * per_sample < slack are clear too.
-            let skip = (slack / per_sample).ceil();
-            k += if skip.is_finite() && skip >= 1.0 {
-                skip.min((n + 1) as f64) as usize
-            } else {
-                1
-            };
-        }
-        true
+        p.segment_is_clear(
+            a,
+            b,
+            self.scaling.static_margin_m,
+            self.check_resolution_rad,
+        )
     }
 
     /// Extends `tree` towards `target`; returns the new node index.
@@ -535,25 +482,26 @@ mod tests {
             .collect()
     }
 
-    /// The reference: check every sample.
-    fn edge_free_exhaustive(
-        rrt: &RrtConnectProposer,
+    /// The reference: check samples `step_rad` apart.
+    fn edge_free_sampled(
         p: &MotionProblem,
         a: &[f64],
         b: &[f64],
+        margin: f64,
+        step_rad: f64,
     ) -> bool {
-        let n = (dist(a, b) / rrt.check_resolution_rad).ceil().max(1.0) as usize;
+        let n = (dist(a, b) / step_rad).ceil().max(1.0) as usize;
         (0..=n).all(|k| {
             let u = k as f64 / n as f64;
             let q: Vec<f64> = a.iter().zip(b).map(|(x, y)| x + (y - x) * u).collect();
-            p.static_clearance(&q) > rrt.scaling.static_margin_m
+            p.static_clearance(&q) > margin
         })
     }
 
     #[test]
-    fn skipping_edge_check_agrees_with_checking_every_sample() {
+    fn continuous_edge_check_is_sound_and_tight() {
         let mut rng = SplitMix64::new(7);
-        let (mut free, mut blocked) = (0, 0);
+        let (mut free, mut blocked, mut only_continuous_blocks, mut grid_misses) = (0, 0, 0, 0);
         for margin in [0.0, 0.03] {
             let rrt = RrtConnectProposer {
                 scaling: TimeScaling {
@@ -562,7 +510,7 @@ mod tests {
                 },
                 ..RrtConnectProposer::default()
             };
-            for _ in 0..40 {
+            for _ in 0..24 {
                 let p = cluttered(&mut rng);
                 for _ in 0..25 {
                     let a = random_q(&p, &mut rng);
@@ -572,13 +520,19 @@ mod tests {
                     } else {
                         a.iter().map(|x| x + rng.uniform(-0.3, 0.3)).collect()
                     };
-                    let expected = edge_free_exhaustive(&rrt, &p, &a, &b);
-                    assert_eq!(rrt.edge_free(&p, &a, &b), expected, "{a:?} -> {b:?}");
-                    if expected {
+                    let dense = edge_free_sampled(&p, &a, &b, margin, 0.004);
+                    let clear = rrt.edge_free(&p, &a, &b);
+                    // never clear where a dense sample collides
+                    assert!(!clear || dense, "{a:?} -> {b:?}");
+                    if clear {
                         free += 1;
                     } else {
                         blocked += 1;
+                        only_continuous_blocks += usize::from(dense);
                     }
+                    // what a 0.05 rad grid alone would have let through
+                    grid_misses +=
+                        usize::from(!dense && edge_free_sampled(&p, &a, &b, margin, 0.05));
                 }
             }
         }
@@ -586,29 +540,119 @@ mod tests {
             free > 200 && blocked > 200,
             "free {free}, blocked {blocked}"
         );
+        // blocked only by the 0.1 mm slack or between dense samples: rare
+        assert!(
+            only_continuous_blocks * 50 < blocked,
+            "{only_continuous_blocks} of {blocked}"
+        );
+        assert!(
+            grid_misses > 0,
+            "the sampled check this replaces missed nothing here"
+        );
     }
 
     #[test]
-    fn joint_reach_bounds_sphere_motion() {
+    fn continuous_edge_check_is_sound_with_capsules_and_self_collision() {
+        // the bundled Panda: capsules on origin-placed joints, SRDF pairs
+        let arm = Arc::new(crate::tuning::panda());
+        let scenes = crate::tuning::panda_scenes();
+        let mut rng = SplitMix64::new(9);
+        let (mut free, mut blocked, mut self_blocked) = (0, 0, 0);
+        for (k, (_, boxes)) in scenes.iter().enumerate() {
+            // with the scene and with self-collision alone
+            for boxes in [&boxes[..], &[]] {
+                for margin in [0.0, 0.01] {
+                    for _ in 0..60 {
+                        let random = |rng: &mut SplitMix64| -> Vec<f64> {
+                            arm.joints
+                                .iter()
+                                .map(|j| rng.uniform(j.lower, j.upper))
+                                .collect()
+                        };
+                        let a = random(&mut rng);
+                        let b: Vec<f64> = if rng.uniform(0.0, 1.0) < 0.5 {
+                            random(&mut rng)
+                        } else {
+                            a.iter().map(|x| x + rng.uniform(-0.4, 0.4)).collect()
+                        };
+                        let p = crate::tuning::static_problem(&arm, boxes, a.clone(), b.clone());
+                        // no step cap: only the clearance bounds decide the steps
+                        let clear = p.segment_is_clear(&a, &b, margin, 1e3);
+                        assert!(
+                            !clear || edge_free_sampled(&p, &a, &b, margin, 0.002),
+                            "scene {k}: {a:?} -> {b:?}"
+                        );
+                        if clear {
+                            free += 1;
+                        } else {
+                            blocked += 1;
+                            self_blocked += usize::from(boxes.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            free > 100 && blocked > 100 && self_blocked > 20,
+            "free {free}, blocked {blocked} (self {self_blocked})"
+        );
+    }
+
+    #[test]
+    fn motion_rates_bound_sphere_and_self_gap_motion() {
+        let arm = crate::tuning::panda();
+        let table = arm.reach_table();
+        let mut rng = SplitMix64::new(12);
+        let (mut sa, mut ca, mut sb, mut cb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut tightest: f64 = 0.0;
+        for _ in 0..3000 {
+            let a: Vec<f64> = arm
+                .joints
+                .iter()
+                .map(|j| rng.uniform(j.lower, j.upper))
+                .collect();
+            let b: Vec<f64> = a.iter().map(|x| x + rng.uniform(-0.1, 0.1)).collect();
+            let (rate, pair_rate) = crate::problem::motion_rates(&table, &a, &b);
+            arm.collision_spheres_with_carriers_into(&a, &mut sa, &mut ca);
+            arm.collision_spheres_with_carriers_into(&b, &mut sb, &mut cb);
+            for ((x, y), &c) in sa.iter().zip(&sb).zip(&ca) {
+                let moved = x.center_m.distance(y.center_m);
+                assert!(moved <= rate[c], "{moved} > {}", rate[c]);
+            }
+            for ((ga, c1, c2), (gb, ..)) in arm.self_gaps(&a).into_iter().zip(arm.self_gaps(&b)) {
+                let bound = pair_rate[c1.min(c2)][c1.max(c2)];
+                let shrunk = ga - gb;
+                assert!(shrunk <= bound, "{shrunk} > {bound} ({c1}, {c2})");
+                tightest = tightest.max(shrunk / bound);
+            }
+        }
+        // the pair bound is not loose by an order of magnitude
+        assert!(tightest > 0.3, "{tightest}");
+    }
+
+    #[test]
+    fn reach_table_bounds_sphere_motion() {
         let mut rng = SplitMix64::new(11);
         let p = cluttered(&mut rng);
-        let reach = p.chain.joint_reach();
+        let table = p.chain.reach_table();
+        let (mut sa, mut ca, mut sb, mut cb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for _ in 0..2000 {
             let a = random_q(&p, &mut rng);
             let b: Vec<f64> = a.iter().map(|x| x + rng.uniform(-0.2, 0.2)).collect();
-            let bound: f64 = reach
-                .iter()
-                .zip(a.iter().zip(&b))
-                .map(|(r, (x, y))| r * (y - x).abs())
-                .sum();
-            let sa = p.chain.collision_spheres(&a);
-            let sb = p.chain.collision_spheres(&b);
-            for (x, y) in sa.iter().zip(&sb) {
-                assert!(
-                    x.center_m.distance(y.center_m) <= bound + 1e-12,
-                    "{} > {bound}",
-                    x.center_m.distance(y.center_m)
-                );
+            p.chain
+                .collision_spheres_with_carriers_into(&a, &mut sa, &mut ca);
+            p.chain
+                .collision_spheres_with_carriers_into(&b, &mut sb, &mut cb);
+            assert_eq!(ca, cb);
+            assert_eq!(sa, p.chain.collision_spheres(&a));
+            for ((x, y), &c) in sa.iter().zip(&sb).zip(&ca) {
+                let bound: f64 = table
+                    .iter()
+                    .zip(a.iter().zip(&b))
+                    .map(|(row, (x, y))| row[c] * (y - x).abs())
+                    .sum();
+                let moved = x.center_m.distance(y.center_m);
+                assert!(moved <= bound + 1e-12, "{moved} > {bound}");
             }
         }
     }
