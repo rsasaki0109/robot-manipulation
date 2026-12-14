@@ -540,7 +540,7 @@ mod tests {
             free > 200 && blocked > 200,
             "free {free}, blocked {blocked}"
         );
-        // blocked only by the 0.1 mm slack or between dense samples: rare
+        // blocked only by the 0.01 mm slack or between dense samples: rare
         assert!(
             only_continuous_blocks * 50 < blocked,
             "{only_continuous_blocks} of {blocked}"

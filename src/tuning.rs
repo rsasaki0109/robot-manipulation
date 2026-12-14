@@ -17,9 +17,9 @@ use robot_foresight::{ForecastSet, HybridPipeline, SplitMix64};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    run_episode, Aabb, Architecture, DirectJointProposer, JointPathLengthCritic, JointTrajectory,
-    ManipScene, MotionCertifier, MotionDurationCritic, MotionProblem, MotionRiskCritic,
-    ReactiveConfig, RrtConnectProposer, SerialChain, TimeScaling,
+    run_episode, Aabb, Architecture, DirectJointProposer, Episode, JointPathLengthCritic,
+    JointTrajectory, ManipScene, MotionCertifier, MotionDurationCritic, MotionProblem,
+    MotionRiskCritic, ReactiveConfig, RrtConnectProposer, SerialChain, TimeScaling,
 };
 
 const PANDA_URDF: &str = include_str!("../assets/panda_arm.urdf");
@@ -210,8 +210,10 @@ impl Suite {
                  tracks it with a 30 Hz camera (60 ms latency), a Kalman filter, a \
                  task-space MPC and a 500 Hz servo, then descends and grasps. Metrics: \
                  success_rate (higher is better), median_grasp_s and mean_failed_grasps \
-                 (lower is better). Tool speed and acceleration are hardware limits and are \
-                 not tunable."
+                 (lower is better), and median_rms_accel_radps2 and \
+                 median_peak_accel_radps2, the joint accelerations up to the grasp (how \
+                 hard the arm is driven: report them with any speed-up). Tool speed and \
+                 acceleration are hardware limits and are not tunable."
             }
         }
     }
@@ -348,7 +350,13 @@ fn densely_collides(p: &MotionProblem, traj: &JointTrajectory, step_rad: f64, st
     })
 }
 
-fn panda_planning(p: &BTreeMap<String, f64>, split: Split, size: usize) -> Metrics {
+/// The motion pipeline of [`Suite::PandaPlanning`] with parameters `p`
+/// (validated, see [`Suite::validate`]).
+#[must_use]
+pub fn panda_pipeline(
+    p: &BTreeMap<String, f64>,
+    seed: u64,
+) -> HybridPipeline<MotionProblem, JointTrajectory> {
     let scaling = TimeScaling {
         dt_s: p["scaling.dt_s"],
         substeps: p["scaling.substeps"] as usize,
@@ -365,6 +373,16 @@ fn panda_planning(p: &BTreeMap<String, f64>, split: Split, size: usize) -> Metri
         sample_dt_s: p["certifier.sample_dt_s"],
         ..MotionCertifier::default()
     };
+    HybridPipeline::new(seed)
+        .with_proposer(DirectJointProposer { scaling })
+        .with_proposer(rrt)
+        .with_critic(1.0, MotionDurationCritic)
+        .with_critic(0.1, JointPathLengthCritic)
+        .with_critic(5.0, MotionRiskCritic::default())
+        .with_certifier(certifier)
+}
+
+fn panda_planning(p: &BTreeMap<String, f64>, split: Split, size: usize) -> Metrics {
     let arm = Arc::new(panda());
     let mut rng = SplitMix64::new(match split {
         Split::Train => 101,
@@ -379,13 +397,7 @@ fn panda_planning(p: &BTreeMap<String, f64>, split: Split, size: usize) -> Metri
         {
             total += 1;
             let problem = static_problem(&arm, &boxes, start, goal);
-            let pipeline = HybridPipeline::new(i as u64 + 31 * name.len() as u64)
-                .with_proposer(DirectJointProposer { scaling })
-                .with_proposer(rrt)
-                .with_critic(1.0, MotionDurationCritic)
-                .with_critic(0.1, JointPathLengthCritic)
-                .with_critic(5.0, MotionRiskCritic::default())
-                .with_certifier(certifier);
+            let pipeline = panda_pipeline(p, i as u64 + 31 * name.len() as u64);
             let t = Instant::now();
             let d = pipeline.decide(&problem);
             times.push(t.elapsed().as_secs_f64() * 1e3);
@@ -421,6 +433,7 @@ fn conveyor(p: &BTreeMap<String, f64>, split: Split, size: usize) -> Metrics {
         Split::Test => 2000,
     };
     let (mut grasped, mut times, mut failed) = (0usize, Vec::new(), 0usize);
+    let (mut rms_accel, mut peak_accel) = (Vec::new(), Vec::new());
     for k in 0..size as u64 {
         let seed = offset + k;
         let mut cfg = ReactiveConfig::conveyor_demo(&chain, 0.15, seed);
@@ -434,6 +447,9 @@ fn conveyor(p: &BTreeMap<String, f64>, split: Split, size: usize) -> Metrics {
         cfg.descend_mps = p["grasp.descend_mps"];
         let e = run_episode(&chain, &cfg, arch, seed);
         failed += e.failures.len();
+        let (rms, peak) = joint_acceleration(&e);
+        rms_accel.push(rms);
+        peak_accel.push(peak);
         if let Some(t) = e.grasped_s {
             grasped += 1;
             times.push(t);
@@ -447,7 +463,29 @@ fn conveyor(p: &BTreeMap<String, f64>, split: Split, size: usize) -> Metrics {
             "mean_failed_grasps".into(),
             failed as f64 / size.max(1) as f64,
         ),
+        ("median_rms_accel_radps2".into(), median(rms_accel)),
+        ("median_peak_accel_radps2".into(), median(peak_accel)),
     ])
+}
+
+/// RMS and peak joint acceleration (rad/s^2) of an episode until the grasp
+/// (or its end), from second differences of its recorded samples.
+fn joint_acceleration(e: &Episode) -> (f64, f64) {
+    let end = e.grasped_s.unwrap_or(f64::INFINITY);
+    let (mut sum, mut n, mut peak) = (0.0, 0usize, 0.0f64);
+    for w in e.samples.windows(3).filter(|w| w[2].t_s <= end) {
+        let (h1, h2) = (w[1].t_s - w[0].t_s, w[2].t_s - w[1].t_s);
+        if h1 <= 0.0 || h2 <= 0.0 {
+            continue;
+        }
+        for ((a, b), c) in w[0].q.iter().zip(&w[1].q).zip(&w[2].q) {
+            let acc = 2.0 * ((c - b) / h2 - (b - a) / h1) / (h1 + h2);
+            sum += acc * acc;
+            n += 1;
+            peak = peak.max(acc.abs());
+        }
+    }
+    ((sum / n.max(1) as f64).sqrt(), peak)
 }
 
 #[cfg(test)]

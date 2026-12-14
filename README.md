@@ -26,7 +26,10 @@ plans against the person's forecast instead:
   Franka's published DH parameters (to 1e-12) and plans around a
   self-collision.
 - `MotionProblem`: a static `ManipScene` plus a `robot_foresight::ForecastSet`
-  of predicted agents (hands, people, other arms).
+  of predicted agents (hands, people, other arms). `segment_is_clear` checks
+  a straight joint motion against the scene and the arm itself along its
+  whole length, not at samples (conservative advancement with per-link
+  motion bounds); planner edges and retimed paths go through it.
 - `time_scale_path`: path-velocity decomposition. Any geometric joint path is
   retimed by a search over (path position, time), so the arm slows, waits and
   resumes around the predicted motion. Every motion proposer reuses it.
@@ -51,6 +54,9 @@ plans against the person's forecast instead:
   look, then running one open-loop plan (`StopAndGo`).
 - `default_motion_pipeline` and `default_grasp_pipeline` assemble the
   classical stages of a `robot_foresight::HybridPipeline`.
+- `tuning` and the `robot-manipulation-mcp` server (feature `mcp`): tunable
+  parameters and deterministic train/test benchmark suites, for an AI agent
+  to tune (see [Tuning with an agent](#tuning-with-an-agent)).
 
 ## Showcase
 
@@ -156,7 +162,7 @@ cargo bench --bench planning
 `benches/planning.rs` times the example's swing past a resting hand
 (`shared_workspace`, where retiming around the forecast dominates) and a post
 that forces RRT-Connect to search (`post`). On one cloud CPU core the full
-motion pipeline takes about 2.5 ms and 0.56 ms respectively; the grasp
+motion pipeline takes about 2.5 ms and 0.3 ms respectively; the grasp
 pipeline, which solves full-pose IK for each candidate, about 0.8 ms.
 
 Dependencies: `robot_foresight`, `glam`, `serde`, `roxmltree`.
@@ -173,10 +179,16 @@ Queries sampled free in this crate's model (300; all also free for MoveIt):
 
 | | solved | median | p95 | collision-free paths |
 |---|---|---|---|---|
-| robot_manipulation | 300/300 | 1.2 ms | 13 ms | 300/300 |
+| robot_manipulation | 300/300 | 1.4 ms | 17 ms | 300/300 |
+| robot_manipulation, agent-tuned (`rrt.step_rad` 1.5) | 300/300 | 1.6 ms | 8.3 ms | 300/300 |
 | MoveIt 2 | 292/300 | 11.3 ms (own `planning_time` 6.9 ms) | 23 ms | 286/292 |
-| ... of them, the 72 the straight joint path cannot solve: robot_manipulation | 72/72 | 6.2 ms | 25 ms | 72/72 |
+| ... of them, the 72 the straight joint path cannot solve: robot_manipulation | 72/72 | 9.8 ms | 41 ms | 72/72 |
+| ... agent-tuned | 72/72 | 4.8 ms | 14 ms | 72/72 |
 | ... MoveIt 2 | 64/72 | 17.1 ms | 29 ms | 58/64 |
+
+The tuned row uses the setting found in the session below, on queries drawn
+independently of this benchmark; its paths through blocked queries are 7 %
+longer (6.8 rad median against 6.4 rad, MoveIt 6.2 rad).
 
 MoveIt's failures are trajectories its own `ValidateSolution` rejected, and
 its colliding paths are ones that check passed: both come from collisions
@@ -187,17 +199,71 @@ Queries sampled free in MoveIt's model (300):
 
 | | solved | median | collision-free paths |
 |---|---|---|---|
-| robot_manipulation | 137/300 | 1.3 ms | 137/137 |
+| robot_manipulation | 137/300 | 1.8 ms | 137/137 |
 | MoveIt 2 | 286/300 | 14.5 ms | 277/286 |
 
 So it is not yet a MoveIt replacement: the capsules contain the meshes and
 never call a colliding state free (0 of 3000 random states), but they give
 up about a third of the free space (68 % of MoveIt-free states are free
 here), mostly at the wrist, where the forearm (link 5) and link 7 capsules
-meet. On the problems it accepts it is about 10x faster and every path it
+meet. On the problems it accepts it is about 8x faster and every path it
 returned was collision-free. Path lengths are within a few percent;
 durations are not compared (velocity limits only here, velocity and
 acceleration in MoveIt). Setup and caveats: `bench/moveit/README.md`.
+
+## Tuning with an agent
+
+`robot-manipulation-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server over stdio. An agent such as Claude Code reads the parameters, sets
+them, scores them on a benchmark suite and keeps the history:
+
+```bash
+cargo build --release --features mcp
+claude mcp add robot-manipulation -- target/release/robot-manipulation-mcp --log tuning.jsonl
+```
+
+| tool | does |
+|---|---|
+| `list_suites` | the suites and what their metrics mean |
+| `get_parameters` | name, description, bounds, default and current value of each |
+| `set_parameters` / `reset_parameters` | change them (bounds enforced, integers rounded) |
+| `evaluate` | score the current values on the `train` or `test` split |
+| `get_history` | every evaluation with its parameters and metrics |
+
+Two suites, deterministic except for timings:
+
+- `panda_planning`: the Panda in the three scenes above, random collision-free
+  queries; planner, retiming and certifier parameters. Metrics: solved rate,
+  median and p95 planning time, path length, duration, and paths that
+  collide when re-checked every 0.005 rad and 2 ms (must stay 0).
+- `conveyor`: the conveyor pick of the showcase with a wobbling belt; filter,
+  MPC, servo and grasp parameters. Metrics: success rate, time to grasp,
+  failed grasps, and RMS and peak joint acceleration (so a faster setting
+  cannot hide that it drives the arm harder).
+
+The agent tunes on `train` and confirms on `test`. One session (Claude Code
+as the agent, 150 queries per scene, 200 episodes):
+
+| suite | setting | split | result |
+|---|---|---|---|
+| `panda_planning` | defaults | test | solved 99.6 %, median 1.5 ms, p95 23.5 ms, 0 colliding |
+| | `rrt.step_rad` 0.3 → 1.5 | test | solved 99.8 %, median 1.5 ms, p95 8.7 ms, 0 colliding, path +2.4 %, duration 1.5 → 1.6 s |
+| `conveyor` | defaults | test | 200/200, grasp 1.69 s, joint accel RMS 8.7 / peak 18.4 rad/s² |
+| | `mpc.effort_weight` 1e-4 → 0, `servo.control_hz` 500 → 1000 | test | 200/200, grasp 1.45 s, RMS 5.1 / peak 15.2 rad/s² |
+
+Settings that only helped on `train` (a 0.05 s retiming step, more shortcut
+attempts) were dropped. Dropping the MPC effort weight alone is 10 % faster
+but drives the arm harder (peak 24 rad/s²); with the faster servo it is both
+faster and gentler. 750 Hz scores the same as 1000 Hz because the servo runs
+on the simulation's 1 ms tick.
+
+The held-out split also found a bug, not just a setting: with the defaults,
+2 of 450 test paths collided when re-checked densely. Planner edges had been
+checked at samples 0.05 rad apart, and the retimed path only at its samples.
+Both now use `MotionProblem::segment_is_clear`, which bounds how fast each
+link (and, for a self-collision pair, each link relative to the other) can
+move and certifies the whole motion; the first version cost over 10x in planning
+time, the per-link bounds brought it back to about where it was.
 
 ## Limits
 

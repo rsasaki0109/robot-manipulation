@@ -71,7 +71,17 @@ fn queries(out: &str, n: usize) {
     std::fs::write(out, serde_json::to_string_pretty(&doc).unwrap()).expect("write");
 }
 
-fn plan(input: &str, out: &str) {
+/// `overrides`: `name=value` parameters of the `panda_planning` tuning
+/// suite (the library defaults otherwise).
+fn plan(input: &str, out: &str, overrides: &[String]) {
+    use robot_manipulation::tuning::{panda_pipeline, Suite};
+    let suite = Suite::PandaPlanning;
+    let mut params = suite.defaults();
+    for o in overrides {
+        let (k, v) = o.split_once('=').expect("name=value");
+        params.insert(k.to_string(), v.parse().expect("number"));
+    }
+    let params = suite.validate(&params).expect("valid parameters");
     let doc: Value =
         serde_json::from_str(&std::fs::read_to_string(input).expect("read")).expect("json");
     let arm = Arc::new(panda());
@@ -84,7 +94,11 @@ fn plan(input: &str, out: &str) {
         let name = q["scene"].as_str().unwrap();
         let boxes = &scenes.iter().find(|s| s.0 == name).unwrap().1;
         let p = problem(&arm, boxes, floats(&q["start"]), floats(&q["goal"]));
-        let pipeline = default_motion_pipeline(i as u64);
+        let pipeline = if overrides.is_empty() {
+            default_motion_pipeline(i as u64)
+        } else {
+            panda_pipeline(&params, i as u64)
+        };
         let t = Instant::now();
         let d = pipeline.decide(&p);
         let time_s = t.elapsed().as_secs_f64();
@@ -184,9 +198,11 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("queries") => queries(&args[2], args.get(3).map_or(100, |n| n.parse().unwrap())),
-        Some("plan") => plan(&args[2], &args[3]),
+        Some("plan") => plan(&args[2], &args[3], &args[4..]),
         Some("profile") => profile(&args[2]),
         Some("states") => states(&args[2], args.get(3).map_or(1000, |n| n.parse().unwrap())),
-        _ => eprintln!("usage: panda_bench queries OUT.json [N] | plan QUERIES.json OUT.json"),
+        _ => eprintln!(
+            "usage: panda_bench queries OUT.json [N] | plan QUERIES.json OUT.json [name=value ...]"
+        ),
     }
 }

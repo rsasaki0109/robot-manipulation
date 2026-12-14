@@ -78,10 +78,10 @@ impl MotionProblem {
     /// next `g / rate`, its `rate` summing only the joints `c1..c2` between
     /// its carriers (the higher carrier's speed in the lower one's frame).
     /// The check jumps by the smallest of these. Steps are at most `max_step_rad` of joint motion. Motions that
-    /// pass within 0.1 mm of the margin count as blocked.
+    /// pass within 0.01 mm of the margin count as blocked.
     #[must_use]
     pub fn segment_is_clear(&self, a: &[f64], b: &[f64], margin_m: f64, max_step_rad: f64) -> bool {
-        const MIN_SLACK_M: f64 = 1e-4;
+        const MIN_SLACK_M: f64 = 1e-5;
         if self.is_static_free() {
             return f64::INFINITY > margin_m;
         }
