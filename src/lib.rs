@@ -49,8 +49,9 @@ pub mod tuning;
 mod urdf;
 
 pub use active::{
-    aligned_by_jaws, grasp_outcome, wrist_torque, BarObject, GraspOutcome, ObjectBelief,
-    ObjectState, ParallelGripper, TopDownGrasp, MAX_JAW_MISALIGNMENT_RAD,
+    action_reading, aligned_by_jaws, grasp_outcome, state_after, wrist_torque, ActionChoice,
+    ActivePolicy, BarObject, GraspOutcome, ManipAction, ObjectBelief, ObjectState, ParallelGripper,
+    Reading, TopDownGrasp, MAX_JAW_MISALIGNMENT_RAD,
 };
 pub use chain::{
     Capsule, DhParams, Joint, JointKind, JointPlacement, PoseIk, SerialChain, HULL_REFINE_M,

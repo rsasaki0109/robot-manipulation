@@ -512,6 +512,249 @@ impl ObjectBelief {
     }
 }
 
+/// Something the gripper does to the bar: a probe that only gathers
+/// information, or a grasp that tries to lift it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ManipAction {
+    /// Lower the closed fingers onto `(x, y)` and feel whether they meet
+    /// the top face.
+    Touch {
+        /// x (m).
+        x_m: f64,
+        /// y (m).
+        y_m: f64,
+    },
+    /// Close on the bar, raise it a few millimetres to read the wrist
+    /// torque and set it down again: the jaws square it up, and the torque
+    /// says how far the weight is from the grip.
+    Heft(TopDownGrasp),
+    /// Grasp and lift for good.
+    Grasp(TopDownGrasp),
+}
+
+/// What the gripper felt during a [`ManipAction`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Reading {
+    /// A touch met the top face (`true`) or went past it (`false`).
+    Touched(bool),
+    /// What the jaws did on a heft or a grasp.
+    Grasped(GraspOutcome),
+}
+
+/// What `action` feels on an object in `state` (noise-free).
+#[must_use]
+pub fn action_reading(
+    object: &BarObject,
+    gripper: &ParallelGripper,
+    state: &ObjectState,
+    action: &ManipAction,
+) -> Reading {
+    match action {
+        ManipAction::Touch { x_m, y_m } => {
+            let p = DVec3::new(*x_m, *y_m, 0.0);
+            Reading::Touched(state.footprint_distance(object, p, gripper.finger_radius_m) < 0.0)
+        }
+        ManipAction::Heft(g) | ManipAction::Grasp(g) => {
+            Reading::Grasped(grasp_outcome(object, gripper, state, g))
+        }
+    }
+}
+
+/// The object's state after `action` felt `reading`: jaws that close on
+/// it square it up ([`aligned_by_jaws`]); a touch leaves it where it is.
+#[must_use]
+pub fn state_after(state: &ObjectState, action: &ManipAction, reading: &Reading) -> ObjectState {
+    match (action, reading) {
+        (
+            ManipAction::Heft(g) | ManipAction::Grasp(g),
+            Reading::Grasped(GraspOutcome::Slips { .. } | GraspOutcome::Holds { .. }),
+        ) => aligned_by_jaws(state, g),
+        _ => *state,
+    }
+}
+
+/// How an active manipulator chooses what to do next
+/// ([`ObjectBelief::choose_action`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActivePolicy {
+    /// Grasp once the best grasp's success probability reaches this.
+    pub commit_probability: f64,
+    /// Grasp anyway when no probe is expected to raise that probability by
+    /// at least this much.
+    pub min_gain: f64,
+    /// Hypothetical true states drawn from the belief to score a probe.
+    pub hypotheses: usize,
+    /// Touch-position noise (m) of the belief updates.
+    pub touch_sigma_m: f64,
+    /// Wrist-torque noise (N m) of the belief updates.
+    pub torque_sigma_nm: f64,
+    /// Seed of the hypothesis draws.
+    pub seed: u64,
+}
+
+impl Default for ActivePolicy {
+    fn default() -> Self {
+        Self {
+            commit_probability: 0.9,
+            min_gain: 0.03,
+            hypotheses: 32,
+            touch_sigma_m: 0.002,
+            torque_sigma_nm: 0.02,
+            seed: 1,
+        }
+    }
+}
+
+/// A probe chosen by [`ObjectBelief::choose_action`], or the grasp.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActionChoice {
+    /// What to do.
+    pub action: ManipAction,
+    /// Success probability of the best grasp now.
+    pub grasp_probability: f64,
+    /// Expected success probability of the best grasp after the action
+    /// (for a grasp, the same as `grasp_probability`).
+    pub expected_probability: f64,
+}
+
+impl ObjectBelief {
+    /// Updates the belief with what `action` felt: a touch with
+    /// [`Self::observe_over`] or [`Self::observe_clear`], jaws by where the
+    /// fingertips landed or closed, and a lift by the wrist torque.
+    pub fn observe_action(
+        &mut self,
+        action: &ManipAction,
+        reading: &Reading,
+        touch_sigma_m: f64,
+        torque_sigma_nm: f64,
+    ) {
+        match (action, reading) {
+            (ManipAction::Touch { x_m, y_m }, Reading::Touched(over)) => {
+                let p = DVec3::new(*x_m, *y_m, 0.0);
+                if *over {
+                    self.observe_over(p, touch_sigma_m);
+                } else {
+                    self.observe_clear(p, touch_sigma_m);
+                }
+            }
+            (ManipAction::Heft(g) | ManipAction::Grasp(g), Reading::Grasped(outcome)) => {
+                let tips = g.fingertips(&self.gripper, 0.0);
+                match outcome {
+                    GraspOutcome::LandsOnTop(i) => {
+                        self.observe_over(tips[*i], touch_sigma_m);
+                        self.observe_clear(tips[1 - *i], touch_sigma_m);
+                    }
+                    GraspOutcome::Misses => {
+                        for t in tips {
+                            self.observe_clear(t, touch_sigma_m);
+                        }
+                    }
+                    GraspOutcome::Slips { torque_nm } | GraspOutcome::Holds { torque_nm } => {
+                        self.observe_jaws_aligned(g);
+                        self.observe_wrist_torque(g, *torque_nm, torque_sigma_nm);
+                    }
+                }
+            }
+            // a reading that does not belong to the action says nothing
+            _ => {}
+        }
+    }
+
+    /// The next action of an active manipulator: the best grasp once it is
+    /// likely enough to hold, otherwise the probe expected to raise that
+    /// likelihood most (touches around the believed bar, hefts along it),
+    /// scored by drawing hypothetical true states from the belief and
+    /// updating a copy with what each would feel. Probes are free of
+    /// failure: a touch cannot drop the bar, and a heft sets it down.
+    #[must_use]
+    pub fn choose_action(&self, policy: &ActivePolicy) -> ActionChoice {
+        let (g, p) = self.best_grasp(0.005);
+        let grasp = ActionChoice {
+            action: ManipAction::Grasp(g),
+            grasp_probability: p,
+            expected_probability: p,
+        };
+        if p >= policy.commit_probability {
+            return grasp;
+        }
+        let hypotheses = self.draw(policy.hypotheses, policy.seed);
+        let mut best = grasp;
+        for action in self.probe_candidates() {
+            let mut total = 0.0;
+            for h in &hypotheses {
+                let reading = action_reading(&self.object, &self.gripper, h, &action);
+                let mut b = self.clone();
+                b.observe_action(
+                    &action,
+                    &reading,
+                    policy.touch_sigma_m,
+                    policy.torque_sigma_nm,
+                );
+                total += b.best_grasp(0.01).1;
+            }
+            let expected = total / hypotheses.len().max(1) as f64;
+            if expected > best.expected_probability {
+                best = ActionChoice {
+                    action,
+                    grasp_probability: p,
+                    expected_probability: expected,
+                };
+            }
+        }
+        if best.expected_probability < p + policy.min_gain {
+            grasp
+        } else {
+            best
+        }
+    }
+
+    /// Touches across both long sides and beyond both ends of the mean bar,
+    /// and hefts at its middle and towards its ends.
+    fn probe_candidates(&self) -> Vec<ManipAction> {
+        let m = self.mean();
+        let (w, l) = (0.5 * self.object.size_m.x, 0.5 * self.object.size_m.y);
+        let at = |u: f64, v: f64| {
+            let p = m.centre(0.0) + m.across() * u + m.along() * v;
+            ManipAction::Touch { x_m: p.x, y_m: p.y }
+        };
+        let mut out = Vec::new();
+        for v in [-0.6 * l, 0.0, 0.6 * l] {
+            for u in [-w - 0.015, -w, -w + 0.015, w - 0.015, w, w + 0.015] {
+                out.push(at(u, v));
+            }
+        }
+        for v in [-l - 0.015, -l, -l + 0.015, l - 0.015, l, l + 0.015] {
+            out.push(at(0.0, v));
+        }
+        for v in [-0.5 * l, 0.0, 0.5 * l] {
+            let c = m.centre(0.0) + m.along() * v;
+            out.push(ManipAction::Heft(TopDownGrasp {
+                x_m: c.x,
+                y_m: c.y,
+                yaw_rad: m.yaw_rad,
+            }));
+        }
+        out
+    }
+
+    /// `n` particles drawn by weight (systematic sampling).
+    fn draw(&self, n: usize, seed: u64) -> Vec<ObjectState> {
+        let mut rng = SplitMix64::new(seed);
+        let start = rng.next_f64() / n.max(1) as f64;
+        let mut out = Vec::with_capacity(n);
+        let (mut i, mut acc) = (0, self.weights[0]);
+        for k in 0..n {
+            let u = start + k as f64 / n as f64;
+            while u > acc && i + 1 < self.particles.len() {
+                i += 1;
+                acc += self.weights[i];
+            }
+            out.push(self.particles[i]);
+        }
+        out
+    }
+}
+
 /// A standard normal sample (Box-Muller).
 fn normal(rng: &mut SplitMix64) -> f64 {
     let u1 = rng.next_f64().max(1e-12);
@@ -617,5 +860,72 @@ mod tests {
         // the bar's own position along its axis was never felt
         let truth_com = truth_now.com_point(0.0);
         assert!(b.mean_com_point(0.0).distance(truth_com) < 0.01);
+    }
+
+    /// Runs a policy against `truth` until a grasp holds or `budget`
+    /// actions are spent: (lifted, failed grasps, probes).
+    fn episode(truth: ObjectState, seed: u64, active: bool, budget: usize) -> (bool, usize, usize) {
+        let (o, gr) = (bar(), ParallelGripper::default());
+        let mut b = ObjectBelief::gaussian(
+            o,
+            gr,
+            ObjectState::default(),
+            ObjectState {
+                x_m: 0.022,
+                y_m: 0.015,
+                yaw_rad: 0.12,
+                com_m: 0.06,
+            },
+            300,
+            seed,
+        );
+        let policy = ActivePolicy::default();
+        let (mut truth, mut failed, mut probes) = (truth, 0, 0);
+        for _ in 0..budget {
+            let action = if active {
+                b.choose_action(&policy).action
+            } else {
+                ManipAction::Grasp(b.best_grasp(0.005).0)
+            };
+            let reading = action_reading(&o, &gr, &truth, &action);
+            if let ManipAction::Grasp(_) = action {
+                if matches!(reading, Reading::Grasped(GraspOutcome::Holds { .. })) {
+                    return (true, failed, probes);
+                }
+                failed += 1;
+            } else {
+                probes += 1;
+            }
+            b.observe_action(&action, &reading, 0.002, 0.02);
+            truth = state_after(&truth, &action, &reading);
+        }
+        (false, failed, probes)
+    }
+
+    #[test]
+    fn probing_first_avoids_failed_grasps() {
+        let mut rng = SplitMix64::new(42);
+        let (mut reactive_failed, mut active_failed, mut active_lifted, mut probes) = (0, 0, 0, 0);
+        let n = 20;
+        for k in 0..n as u64 {
+            let truth = ObjectState {
+                x_m: 0.022 * normal(&mut rng),
+                y_m: 0.015 * normal(&mut rng),
+                yaw_rad: 0.12 * normal(&mut rng),
+                com_m: (0.06 * normal(&mut rng)).clamp(-0.11, 0.11),
+            };
+            let r = episode(truth, k, false, 8);
+            let a = episode(truth, k, true, 12);
+            reactive_failed += r.1;
+            active_failed += a.1;
+            active_lifted += usize::from(a.0);
+            probes += a.2;
+        }
+        assert!(active_lifted >= n - 1, "{active_lifted}/{n}");
+        assert!(probes > n, "{probes} probes");
+        assert!(
+            2 * active_failed < reactive_failed,
+            "failed grasps: active {active_failed}, reactive {reactive_failed}"
+        );
     }
 }
