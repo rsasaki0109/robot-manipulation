@@ -582,6 +582,10 @@ pub struct ActivePolicy {
     /// Grasp anyway when no probe is expected to raise that probability by
     /// at least this much.
     pub min_gain: f64,
+    /// Heft only where the jaws close around the bar with at least this
+    /// probability: fingers that come down on the bar at grasping speed
+    /// could knock it, so the pose is found by touching first.
+    pub heft_fit_probability: f64,
     /// Hypothetical true states drawn from the belief to score a probe.
     pub hypotheses: usize,
     /// Touch-position noise (m) of the belief updates.
@@ -597,6 +601,7 @@ impl Default for ActivePolicy {
         Self {
             commit_probability: 0.9,
             min_gain: 0.03,
+            heft_fit_probability: 0.9,
             hypotheses: 32,
             touch_sigma_m: 0.002,
             torque_sigma_nm: 0.02,
@@ -662,7 +667,8 @@ impl ObjectBelief {
 
     /// The next action of an active manipulator: the best grasp once it is
     /// likely enough to hold, otherwise the probe expected to raise that
-    /// likelihood most (touches around the believed bar, hefts along it),
+    /// likelihood most (touches around the believed bar, and hefts along it
+    /// where the jaws are likely to fit, [`ActivePolicy::heft_fit_probability`]),
     /// scored by drawing hypothetical true states from the belief and
     /// updating a copy with what each would feel. Probes are free of
     /// failure: a touch cannot drop the bar, and a heft sets it down.
@@ -679,7 +685,8 @@ impl ObjectBelief {
         }
         let hypotheses = self.draw(policy.hypotheses, policy.seed);
         let mut best = grasp;
-        for action in self.probe_candidates() {
+        let mut score = p;
+        for action in self.probe_candidates(policy.heft_fit_probability) {
             let mut total = 0.0;
             for h in &hypotheses {
                 let reading = action_reading(&self.object, &self.gripper, h, &action);
@@ -693,7 +700,8 @@ impl ObjectBelief {
                 total += b.best_grasp(0.01).1;
             }
             let expected = total / hypotheses.len().max(1) as f64;
-            if expected > best.expected_probability {
+            if expected > score {
+                score = expected;
                 best = ActionChoice {
                     action,
                     grasp_probability: p,
@@ -701,7 +709,7 @@ impl ObjectBelief {
                 };
             }
         }
-        if best.expected_probability < p + policy.min_gain {
+        if score < p + policy.min_gain {
             grasp
         } else {
             best
@@ -709,8 +717,9 @@ impl ObjectBelief {
     }
 
     /// Touches across both long sides and beyond both ends of the mean bar,
-    /// and hefts at its middle and towards its ends.
-    fn probe_candidates(&self) -> Vec<ManipAction> {
+    /// and hefts at its middle and towards its ends where the jaws close
+    /// around the bar with at least `fit` probability.
+    fn probe_candidates(&self, fit: f64) -> Vec<ManipAction> {
         let m = self.mean();
         let (w, l) = (0.5 * self.object.size_m.x, 0.5 * self.object.size_m.y);
         let at = |u: f64, v: f64| {
@@ -728,13 +737,33 @@ impl ObjectBelief {
         }
         for v in [-0.5 * l, 0.0, 0.5 * l] {
             let c = m.centre(0.0) + m.along() * v;
-            out.push(ManipAction::Heft(TopDownGrasp {
+            let g = TopDownGrasp {
                 x_m: c.x,
                 y_m: c.y,
                 yaw_rad: m.yaw_rad,
-            }));
+            };
+            if self.fit_probability(&g) >= fit {
+                out.push(ManipAction::Heft(g));
+            }
         }
         out
+    }
+
+    /// Probability that the jaws close around the bar at `g` (it slips or
+    /// holds rather than a finger landing on it or both missing).
+    #[must_use]
+    pub fn fit_probability(&self, g: &TopDownGrasp) -> f64 {
+        self.particles
+            .iter()
+            .zip(&self.weights)
+            .filter(|(s, _)| {
+                matches!(
+                    grasp_outcome(&self.object, &self.gripper, s, g),
+                    GraspOutcome::Slips { .. } | GraspOutcome::Holds { .. }
+                )
+            })
+            .map(|(_, w)| w)
+            .sum()
     }
 
     /// `n` particles drawn by weight (systematic sampling).

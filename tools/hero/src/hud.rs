@@ -127,7 +127,7 @@ fn text(
 fn pill(img: &mut RgbImage, x0: f32, x1: f32, y: i32, h: u32, color: Rgb<u8>) {
     let r = (h / 2) as i32;
     let (a, b) = (x0.round() as i32, x1.round() as i32);
-    if b - a < 2 * r {
+    if b - a <= 2 * r {
         draw_filled_circle_mut(img, (a + r, y + r), r, color);
         return;
     }
@@ -443,4 +443,10 @@ pub(crate) fn title_card(fonts: &Fonts, title: &str, lines: &[&str]) -> RgbImage
         );
     }
     img
+}
+
+/// A small counter line under panel `p`'s subtitle.
+pub(crate) fn panel_note(img: &mut RgbImage, fonts: &Fonts, p: usize, color: Rgb<u8>, s: &str) {
+    let cx = (PANEL_W / 2 + PANEL_W * p as u32) as f32;
+    text(img, &fonts.bold, 15.0, color, cx, 72.0, Anchor::MiddleTop, s);
 }

@@ -47,7 +47,10 @@ plans against the person's forecast instead:
   to lift it; `grasp_outcome` is the quasi-static contact model (a finger
   lands on the top face, the jaws close on air, the bar slips or holds), and
   each outcome is an observation (`observe_over`, `observe_clear`,
-  `observe_jaws_aligned`, `observe_wrist_torque`).
+  `observe_jaws_aligned`, `observe_wrist_torque`). `choose_action` probes
+  before it grasps: it touches the bar or hefts it (`ManipAction`), picking
+  the probe expected to raise the best grasp's success probability most,
+  and grasps once that probability is high.
 - Moving while perceiving: `run_episode` picks a box off a conveyor with a
   wrist camera (`WristCamera`: rate, latency, range-dependent noise), a
   Kalman filter that fuses delayed frames at their capture time and predicts
@@ -71,15 +74,30 @@ plans against the person's forecast instead:
   <br><sub>Every pose is planner output, rendered with the Robot Native Engine. Scenes 1, 3 and 4 plan against the floor, the mount and the table drawn with them. In scene 4 only the final approach, where the gripper meets the object, ignores the object.</sub>
 </p>
 
-### Active grasping
+### Active manipulation
 
 <p align="center">
   <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/active.png">
-    <img src="docs/active.gif" alt="The camera's estimate of a bar is about 3 cm off and its steel-headed end is heavy. Attempt 1 (P 18%) lands a finger on the top face; the touch narrows the belief across the bar from 2.2 to 1.0 cm. Attempt 2 (P 30%) closes on the bar, which squares it up, but the bar turns in the grip when lifted; the wrist torque puts the centre of mass 7.8 cm from the grip. Attempt 3 grasps over it and lifts the bar" width="900">
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/probe.png">
+    <img src="docs/probe.gif" alt="Split view of the same bar, whose camera estimate is about 3 cm off and whose steel-headed end is heavy, from the same starting belief. Left, reactive: grasp 1 lands a finger on the top face, grasp 2 closes on the bar but it turns in the grip, grasp 3 lifts it: two failed grasps. Right, active: it touches beside the believed bar and finds nothing, touches again, hefts the bar 2 cm to read the wrist torque and sets it down, then grasps over the centre of mass once and lifts it: no failed grasp, but it finishes about 2 s later. A closing card gives the 200-bar statistics" width="900">
   </picture>
-  <br><sub>The camera's estimate is off and the weight is hidden. Each grasp is the belief's most likely to succeed; what it does comes from the contact model applied to the hidden true state, and the belief learns only what the gripper would feel. Blue dots: possible bar centres; orange: possible centres of mass.</sub>
+  <br><sub>Both panels start from the same belief over the bar's pose and centre of mass. Left grasps where success is likeliest and learns only from its failures. Right runs <code>ObjectBelief::choose_action</code>: each touch or heft is the probe expected to raise the chance of a good grasp most, and it grasps once that chance is 90 %. Every reading is <code>action_reading</code> on the hidden true state. Red dot: a touch that met the bar; grey: one that went past it. Blue dots: possible bar centres; orange: possible centres of mass.</sub>
 </p>
+
+`cargo run --release --example active_probe` over 200 random bars (position
+±2.2 × 1.5 cm, yaw ±0.12 rad, centre of mass ±6 cm, at most 12 actions):
+
+| policy | lifted | lifted on the 1st grasp | failed grasps per bar | probes per bar | actions per bar |
+|---|---|---|---|---|---|
+| one-shot | 18.0 % | 18.0 % | 0.82 | 0 | 1.00 |
+| reactive | 100 % | 18.0 % | 1.19 | 0 | 2.19 |
+| active | 99.5 % | 94.5 % | 0.12 | 3.25 | 4.36 |
+
+Probing first trades failed grasps for more, gentler actions: the active
+policy takes twice as many actions, and in the video it lifts the bar about
+2 s later than the reactive one. It pays off where a failed grasp costs
+more than a touch (a bar that is dropped, knocked over or damaged), which
+this model does not price.
 
 The world here is the same simplified model the planner scores with, not
 a physics engine: the video shows the belief loop, not sim-to-real
@@ -139,12 +157,12 @@ same trace, and encodes the GIF and a still poster:
 cargo run --example arm_shared_workspace -- --trace > target/hero-trace.jsonl
 cargo run --release --manifest-path tools/hero/Cargo.toml -- target/hero-trace.jsonl docs/hero.gif
 cargo run --release --manifest-path tools/hero/Cargo.toml -- montage docs/montage.gif
-cargo run --release --manifest-path tools/hero/Cargo.toml -- active docs/active.gif
+cargo run --release --manifest-path tools/hero/Cargo.toml -- probe docs/probe.gif
 cargo run --release --manifest-path tools/hero/Cargo.toml -- conveyor docs/conveyor.gif
 ```
 
-The montage and the active-grasping video plan and simulate their scenes in
-the tool itself (`tools/hero/src/montage.rs`, `tools/hero/src/active.rs`);
+The montage and the active-manipulation video plan and simulate their scenes in
+the tool itself (`tools/hero/src/montage.rs`, `tools/hero/src/active.rs`, `tools/hero/src/active/probe.rs`);
 the conveyor video renders two `run_episode` runs (`tools/hero/src/conveyor.rs`).
 
 No GPU is needed: Mesa's lavapipe Vulkan driver (`mesa-vulkan-drivers`)
