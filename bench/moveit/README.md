@@ -74,11 +74,12 @@ cd bench/moveit && python3.12 fit_hulls.py > ../../assets/panda_hulls.txt
 
 ## Caveats
 
-- The two planners do not solve the same collision problem: this crate's
-  capsules contain the meshes, so it is conservative and rejects part of the
-  free space MoveIt accepts (see `states`). The first query set is sampled
-  free in this crate's model, which favours it; the second (`moveit-queries`)
-  is sampled free in MoveIt's and shows the cost.
+- The collision models agree on all 3000 random states of `states`
+  (the hulls are MoveIt's meshes), but they are not identical: this crate
+  keeps 10 µm of slack and rounds hull vertices to 1 µm, so states closer
+  than that to contact can differ. The first query set was sampled free in
+  an earlier capsule-only model (so it avoids states near the wrist); the
+  second (`moveit-queries`) is sampled free in MoveIt's.
 - The trajectories are timed differently (velocity limits only here;
   velocity and acceleration limits in MoveIt), so durations are not
   compared; path lengths are.
