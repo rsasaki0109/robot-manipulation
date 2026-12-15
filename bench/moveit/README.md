@@ -39,10 +39,12 @@ python3.12 bench/moveit/moveit_bench.py moveit-queries target/bench/states.json 
   target/bench/queries.json target/bench/mq.json
 ```
 
-Refit the capsules (prints URDF `<collision>` elements; a few minutes):
+Refit the capsules (prints URDF `<collision>` elements; a few minutes) and
+retake the hulls (needs scipy, e.g. in a virtualenv with system packages):
 
 ```bash
 python3.12 bench/moveit/fit_capsules.py
+cd bench/moveit && python3.12 fit_hulls.py > ../../assets/panda_hulls.txt
 ```
 
 ## What is compared
@@ -55,8 +57,11 @@ python3.12 bench/moveit/fit_capsules.py
   RRT-Connect with shortcutting, retimed at the velocity limits and checked
   by `MotionCertifier`). Collision model: the capsules in
   `assets/panda_arm.urdf`, fitted around MoveIt's collision meshes by
-  `fit_capsules.py` (every mesh triangle lies inside one capsule), and the
-  self-collision exceptions of MoveIt's SRDF (`assets/panda.srdf`).
+  `fit_capsules.py` (every mesh triangle lies inside one capsule), the
+  convex hulls of those meshes in `assets/panda_hulls.txt` (`fit_hulls.py`;
+  the meshes are convex, so the hulls are the meshes), which decide near
+  contact, and the self-collision exceptions of MoveIt's SRDF
+  (`assets/panda.srdf`).
 - MoveIt 2: `MoveItPy` `plan()` with `RRTConnectkConfigDefault`, 5 s
   timeout, one attempt, the configuration's default request and response
   adapters (time-optimal parameterization, solution validation). Collision

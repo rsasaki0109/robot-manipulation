@@ -19,12 +19,15 @@ plans against the person's forecast instead:
 - `SerialChain`: a serial arm of revolute and prismatic joints, from DH
   parameters or URDF (`SerialChain::from_urdf`), with forward kinematics,
   capsule collision geometry (from URDF collision primitives, or a sphere
-  chain along the links), self-collision checking (pairs from an SRDF, as
-  MoveIt does, or sampled) and damped-least-squares position and full-pose
-  IK. `assets/panda_arm.urdf` is a Franka Panda whose capsules contain
-  MoveIt's collision meshes; `tests/urdf.rs` checks its kinematics against
-  Franka's published DH parameters (to 1e-12) and plans around a
-  self-collision.
+  chain along the links), optional exact convex hulls that decide near
+  contact (`SerialChain::from_urdf_with_hulls`; GJK lower bounds against
+  the arm itself and the scene), self-collision checking (pairs from an
+  SRDF, as MoveIt does, or sampled) and damped-least-squares position and
+  full-pose IK. `assets/panda_arm.urdf` is a Franka Panda whose capsules
+  contain MoveIt's collision meshes, and `assets/panda_hulls.txt` those
+  meshes themselves (they are convex); `tests/urdf.rs` checks its
+  kinematics against Franka's published DH parameters (to 1e-12) and plans
+  around a self-collision.
 - `MotionProblem`: a static `ManipScene` plus a `robot_foresight::ForecastSet`
   of predicted agents (hands, people, other arms). `segment_is_clear` checks
   a straight joint motion against the scene and the arm itself along its
@@ -175,41 +178,41 @@ scenes (no obstacles, a table with a post, a bookcase), and checks every
 returned path with MoveIt's own collision checker on the Panda's meshes
 (waypoints interpolated at 0.01 rad). One machine, single-threaded, one run.
 
-Queries sampled free in this crate's model (300; all also free for MoveIt):
+The collision models agree: on 3000 random configurations (1000 per scene)
+this crate and MoveIt give the same verdict on every one. Capsules are the
+quick first test and the Panda's convex collision meshes decide near
+contact, so nothing MoveIt calls colliding is free here and nothing it
+calls free is lost.
+
+Queries sampled free in MoveIt's model (300):
 
 | | solved | median | p95 | collision-free paths |
 |---|---|---|---|---|
-| robot_manipulation | 300/300 | 1.4 ms | 17 ms | 300/300 |
-| robot_manipulation, agent-tuned (`rrt.step_rad` 1.5) | 300/300 | 1.6 ms | 8.3 ms | 300/300 |
-| MoveIt 2 | 292/300 | 11.3 ms (own `planning_time` 6.9 ms) | 23 ms | 286/292 |
-| ... of them, the 72 the straight joint path cannot solve: robot_manipulation | 72/72 | 9.8 ms | 41 ms | 72/72 |
-| ... agent-tuned | 72/72 | 4.8 ms | 14 ms | 72/72 |
-| ... MoveIt 2 | 64/72 | 17.1 ms | 29 ms | 58/64 |
+| robot_manipulation | 300/300 | 2.3 ms | 16 ms | 300/300 |
+| MoveIt 2 | 286/300 | 14.5 ms (own `planning_time` 11.7 ms) | 24 ms | 277/286 |
 
-The tuned row uses the setting found in the session below, on queries drawn
-independently of this benchmark; its paths through blocked queries are 7 %
-longer (6.8 rad median against 6.4 rad, MoveIt 6.2 rad).
+Queries sampled free in an earlier, capsule-only version of this crate's
+model (300, all free for MoveIt):
+
+| | solved | median | p95 | collision-free paths |
+|---|---|---|---|---|
+| robot_manipulation | 300/300 | 2.2 ms | 14 ms | 300/300 |
+| MoveIt 2 | 292/300 | 11.3 ms (own `planning_time` 6.9 ms) | 23 ms | 286/292 |
+| ... of them, the 55 the straight joint path cannot solve: robot_manipulation | 55/55 | 10.3 ms | 34 ms | 55/55 |
+| ... MoveIt 2 | 47/55 | 18.7 ms | 30 ms | 41/47 |
 
 MoveIt's failures are trajectories its own `ValidateSolution` rejected, and
 its colliding paths are ones that check passed: both come from collisions
 between the discretely checked states of OMPL and the time-parameterized
-trajectory.
+trajectory. Every path this crate returned was free in MoveIt's own check,
+because edges and retimed paths are checked continuously, not at samples.
 
-Queries sampled free in MoveIt's model (300):
-
-| | solved | median | collision-free paths |
-|---|---|---|---|
-| robot_manipulation | 137/300 | 1.8 ms | 137/137 |
-| MoveIt 2 | 286/300 | 14.5 ms | 277/286 |
-
-So it is not yet a MoveIt replacement: the capsules contain the meshes and
-never call a colliding state free (0 of 3000 random states), but they give
-up about a third of the free space (68 % of MoveIt-free states are free
-here), mostly at the wrist, where the forearm (link 5) and link 7 capsules
-meet. On the problems it accepts it is about 8x faster and every path it
-returned was collision-free. Path lengths are within a few percent;
-durations are not compared (velocity limits only here, velocity and
-acceleration in MoveIt). Setup and caveats: `bench/moveit/README.md`.
+Where it is behind: on queries the straight path cannot solve, its p95 is
+about MoveIt's (34 against 30 ms) and its paths are 9 % longer (7.1 rad
+median against 6.5 rad); RRT-Connect's step (1.5 rad by default) is the
+one the tuning session below chose. Durations are not compared (velocity
+limits only here, velocity and acceleration in MoveIt). Setup and caveats:
+`bench/moveit/README.md`.
 
 ## Tuning with an agent
 
@@ -242,7 +245,8 @@ Two suites, deterministic except for timings:
   cannot hide that it drives the arm harder).
 
 The agent tunes on `train` and confirms on `test`. One session (Claude Code
-as the agent, 150 queries per scene, 200 episodes):
+as the agent, 150 queries per scene, 200 episodes; the planning rows predate
+the convex hulls):
 
 | suite | setting | split | result |
 |---|---|---|---|
@@ -269,10 +273,11 @@ time, the per-link bounds brought it back to about where it was.
 
 - IK is local (damped least squares from a seed, with seeded restarts in
   `ReachabilityCertifier`).
-- Collision geometry is capsules (or a sphere chain along the links);
-  URDF `<collision>` meshes are not read, and capsules fitted around them
-  (`bench/moveit/fit_capsules.py`) are conservative: about a third of the
-  Panda's free space is lost (see above).
+- Collision geometry is capsules (or a sphere chain along the links) and
+  convex hulls; URDF `<collision>` meshes are not read: capsules are fitted
+  around them and hulls taken of them offline (`bench/moveit/fit_capsules.py`,
+  `fit_hulls.py`). Non-convex meshes would need a convex decomposition.
+  Agents (forecast hands and people) are checked against the capsules only.
 - URDF: one serial base-to-tip path; mimic, floating and planar joints are
   rejected; joints off that path (such as the Panda's fingers) are fixed.
 - The collision-probability model assumes isotropic Gaussian error and
