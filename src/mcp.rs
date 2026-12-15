@@ -292,6 +292,6 @@ mod tests {
             "reset_parameters",
             json!({"suite": "panda_planning"}),
         );
-        assert_eq!(s.current(Suite::PandaPlanning)["rrt.step_rad"], 0.3);
+        assert_eq!(s.current(Suite::PandaPlanning)["rrt.step_rad"], 1.5);
     }
 }

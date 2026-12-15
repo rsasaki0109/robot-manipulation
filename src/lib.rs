@@ -35,6 +35,7 @@
 mod active;
 mod chain;
 mod grasp;
+mod hull;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 mod motion;
@@ -52,13 +53,15 @@ pub use active::{
     ObjectState, ParallelGripper, TopDownGrasp, MAX_JAW_MISALIGNMENT_RAD,
 };
 pub use chain::{
-    Capsule, DhParams, Joint, JointKind, JointPlacement, PoseIk, SerialChain, ORIENTATION_LENGTH_M,
+    Capsule, DhParams, Joint, JointKind, JointPlacement, PoseIk, SerialChain, HULL_REFINE_M,
+    ORIENTATION_LENGTH_M,
 };
 pub use grasp::{
     grasp_features, AntipodalGraspSampler, AntipodalQualityCritic, GraspCandidate,
     GraspConfigurations, GraspProblem, LearnedGraspScorer, PointCloud, ReachabilityCertifier,
     GRASP_FEATURES,
 };
+pub use hull::ConvexHull;
 pub use motion::{
     DirectJointProposer, JointPathLengthCritic, LearnedViaPointProposer, MotionCertifier,
     MotionDurationCritic, MotionRiskCritic, RrtConnectProposer,

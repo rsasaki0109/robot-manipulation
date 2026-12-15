@@ -58,7 +58,7 @@ pub struct RrtConnectProposer {
 impl Default for RrtConnectProposer {
     fn default() -> Self {
         Self {
-            step_rad: 0.3,
+            step_rad: 1.5,
             max_iterations: 5000,
             shortcut_iterations: 100,
             check_resolution_rad: 0.05,
@@ -601,10 +601,37 @@ mod tests {
     #[test]
     fn motion_rates_bound_sphere_and_self_gap_motion() {
         let arm = crate::tuning::panda();
+        let capsules_only = SerialChain {
+            hulls: Vec::new(),
+            ..arm.clone()
+        };
         let table = arm.reach_table();
         let mut rng = SplitMix64::new(12);
         let (mut sa, mut ca, mut sb, mut cb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut tightest: f64 = 0.0;
+        let (mut tightest, mut hull_pairs): (f64, usize) = (0.0, 0);
+        // exact distance between the hulls of two URDF links
+        let exact = |frames: &[glam::DAffine3], (a, b): (&String, &String)| {
+            let placed = |name: &String| -> Vec<Vec<DVec3>> {
+                arm.hulls
+                    .iter()
+                    .filter(|h| &h.link_name == name)
+                    .map(|h| {
+                        h.vertices_m
+                            .iter()
+                            .map(|v| frames[h.link].transform_point3(*v))
+                            .collect()
+                    })
+                    .collect()
+            };
+            let (pa, pb) = (placed(a), placed(b));
+            let mut d = f64::INFINITY;
+            for x in &pa {
+                for y in &pb {
+                    d = d.min(crate::hull::hull_distance(x, y));
+                }
+            }
+            d
+        };
         for _ in 0..3000 {
             let a: Vec<f64> = arm
                 .joints
@@ -619,15 +646,100 @@ mod tests {
                 let moved = x.center_m.distance(y.center_m);
                 assert!(moved <= rate[c], "{moved} > {}", rate[c]);
             }
-            for ((ga, c1, c2), (gb, ..)) in arm.self_gaps(&a).into_iter().zip(arm.self_gaps(&b)) {
+            // hull vertices move within their link's rate
+            let (fa, fb) = (arm.link_frames(&a), arm.link_frames(&b));
+            for h in &arm.hulls {
+                for v in &h.vertices_m {
+                    let moved = fa[h.link]
+                        .transform_point3(*v)
+                        .distance(fb[h.link].transform_point3(*v));
+                    assert!(moved <= rate[h.link], "{moved} > {}", rate[h.link]);
+                }
+            }
+            // capsule gaps, and hull distances where both ends use them,
+            // shrink within the pair rate
+            let (ca_gaps, cb_gaps) = (capsules_only.self_gaps(&a), capsules_only.self_gaps(&b));
+            let (ha, hb) = (arm.self_gaps(&a), arm.self_gaps(&b));
+            for k in 0..ca_gaps.len() {
+                let (ga, c1, c2) = ca_gaps[k];
                 let bound = pair_rate[c1.min(c2)][c1.max(c2)];
-                let shrunk = ga - gb;
+                let shrunk = ga - cb_gaps[k].0;
                 assert!(shrunk <= bound, "{shrunk} > {bound} ({c1}, {c2})");
                 tightest = tightest.max(shrunk / bound);
+                // refined gaps are lower bounds of the exact hull distance
+                // of the two URDF links (or of the capsule gap), and the
+                // exact distance shrinks within the pair rate
+                let (i, j) = arm.self_collision_pairs[k];
+                let names = (&arm.capsules[i].link_name, &arm.capsules[j].link_name);
+                let (ea, eb) = (exact(&fa, names), exact(&fb, names));
+                assert!(ha[k].0 >= ga && hb[k].0 >= cb_gaps[k].0);
+                assert!(ha[k].0 <= ga.max(ea) + 1e-9, "{} > {ea}", ha[k].0);
+                assert!(hb[k].0 <= cb_gaps[k].0.max(eb) + 1e-9, "{} > {eb}", hb[k].0);
+                if ea.is_finite() && ga < crate::HULL_REFINE_M {
+                    hull_pairs += 1;
+                    let shrunk = ea - eb;
+                    assert!(shrunk <= bound, "hulls: {shrunk} > {bound} ({c1}, {c2})");
+                }
             }
         }
         // the pair bound is not loose by an order of magnitude
         assert!(tightest > 0.3, "{tightest}");
+        assert!(hull_pairs > 100, "{hull_pairs}");
+    }
+
+    #[test]
+    fn hull_refined_clearance_is_a_lower_bound() {
+        let arm = Arc::new(crate::tuning::panda());
+        let mut rng = SplitMix64::new(21);
+        let mut refined = 0;
+        for (_, boxes) in crate::tuning::panda_scenes() {
+            for _ in 0..1500 {
+                let q: Vec<f64> = arm
+                    .joints
+                    .iter()
+                    .map(|j| rng.uniform(j.lower, j.upper))
+                    .collect();
+                let p = crate::tuning::static_problem(&arm, &boxes, q.clone(), q.clone());
+                let frames = arm.link_frames(&q);
+                // exact distance from the hulls (the meshes) to the boxes
+                let mut exact = f64::INFINITY;
+                for h in &arm.hulls {
+                    let v: Vec<DVec3> = h
+                        .vertices_m
+                        .iter()
+                        .map(|x| frames[h.link].transform_point3(*x))
+                        .collect();
+                    for b in &boxes {
+                        let corners: Vec<DVec3> = (0..8)
+                            .map(|k| {
+                                DVec3::new(
+                                    if k & 1 == 0 { b.min_m.x } else { b.max_m.x },
+                                    if k & 2 == 0 { b.min_m.y } else { b.max_m.y },
+                                    if k & 4 == 0 { b.min_m.z } else { b.max_m.z },
+                                )
+                            })
+                            .collect();
+                        exact = exact.min(crate::hull::hull_distance(&v, &corners));
+                    }
+                }
+                let spheres = arm.collision_spheres(&q);
+                let capsules = spheres
+                    .iter()
+                    .map(|s| p.scene.clearance(s.center_m, s.radius_m))
+                    .fold(f64::INFINITY, f64::min);
+                // every sphere's refined clearance is at most the larger of
+                // its own and its link's exact clearance, so their minimum
+                // is at most the exact clearance of the arm
+                let clear = p.static_clearance(&q);
+                assert!(clear <= exact + 1e-9, "{clear} > {exact}");
+                if capsules <= 0.0 && clear > 0.0 {
+                    refined += 1;
+                    // freed by the hulls: they really are clear of the boxes
+                    assert!(exact > 0.0, "{clear} but the meshes touch a box");
+                }
+            }
+        }
+        assert!(refined > 20, "{refined}");
     }
 
     #[test]

@@ -272,4 +272,5 @@ def main():
             print(urdf(a, b, math.ceil(r * 1e4 + 1) / 1e4))
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -232,6 +232,50 @@ impl SerialChain {
     /// [`UrdfError`] when the XML is malformed, no path joins the two
     /// links, or a joint on the path is floating, planar or mimics another.
     pub fn from_urdf(xml: &str, base_link: &str, tip_link: &str) -> Result<Self, UrdfError> {
+        Self::parse_urdf(xml, base_link, tip_link).map(|(chain, _)| chain)
+    }
+
+    /// [`Self::from_urdf`] with [`SerialChain::hulls`] from `hulls`: lines
+    /// `hull LINK` each followed by the hull's vertices `x y z` (m) in URDF
+    /// link `LINK`'s frame, one per line (`#` comments), as
+    /// `assets/panda_hulls.txt` and `bench/moveit/fit_hulls.py`. Links off
+    /// the base-to-tip path are skipped.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_urdf`], or [`UrdfError::Malformed`] for a malformed
+    /// hull list.
+    pub fn from_urdf_with_hulls(
+        xml: &str,
+        base_link: &str,
+        tip_link: &str,
+        hulls: &str,
+    ) -> Result<Self, UrdfError> {
+        let (mut chain, attached) = Self::parse_urdf(xml, base_link, tip_link)?;
+        for (name, vertices, faces) in
+            crate::hull::parse_hulls(hulls).map_err(UrdfError::Malformed)?
+        {
+            let Some((_, link, pose)) = attached.iter().find(|a| a.0 == name) else {
+                continue;
+            };
+            chain.hulls.push(crate::ConvexHull::new(
+                *link,
+                &name,
+                vertices.iter().map(|v| pose.transform_point3(*v)).collect(),
+                &faces,
+            ));
+        }
+        Ok(chain)
+    }
+
+    /// The chain and every link on its path, with the chain link it is
+    /// fixed to and its pose in that link's frame.
+    #[allow(clippy::type_complexity)]
+    fn parse_urdf(
+        xml: &str,
+        base_link: &str,
+        tip_link: &str,
+    ) -> Result<(Self, Vec<(String, usize, DAffine3)>), UrdfError> {
         let doc = Document::parse(xml).map_err(|e| UrdfError::Xml(e.to_string()))?;
         let robot = doc.root_element();
         if !robot.has_tag_name("robot") {
@@ -269,6 +313,7 @@ impl SerialChain {
             link_radius_m: 0.05,
             capsules: Vec::new(),
             self_collision_pairs: Vec::new(),
+            hulls: Vec::new(),
         };
         // every link on the path, with the chain link it is fixed to and
         // its pose in that link's frame
@@ -331,6 +376,10 @@ impl SerialChain {
             attached.push((&j.child, chain.joints.len(), pending));
         }
         chain.tool = pending;
+        let owned: Vec<(String, usize, DAffine3)> = attached
+            .iter()
+            .map(|&(name, link, pose)| (name.to_owned(), link, pose))
+            .collect();
         let mut capsules = Vec::new();
         for (name, link, pose) in attached {
             let Some(node) = robot
@@ -340,7 +389,7 @@ impl SerialChain {
                 continue;
             };
             let Some(caps) = link_capsules(node)? else {
-                return Ok(chain);
+                return Ok((chain, owned));
             };
             capsules.extend(caps.into_iter().map(|(a, b, r)| Capsule {
                 link,
@@ -351,7 +400,7 @@ impl SerialChain {
             }));
         }
         chain.capsules = capsules;
-        Ok(chain)
+        Ok((chain, owned))
     }
 
     /// Sets [`SerialChain::self_collision_pairs`] from an SRDF, as MoveIt

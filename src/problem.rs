@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use robot_foresight::{ForecastSet, ForesightError, WorldForecast};
 
-use crate::{ManipScene, SerialChain, Sphere};
+use glam::{DAffine3, DVec3};
+
+use crate::hull::{Points, WarmStarts};
+use crate::{ManipScene, SerialChain, Sphere, HULL_REFINE_M};
 
 /// Plan a timed joint trajectory from `start_q` to `goal_q`.
 #[derive(Clone, Debug)]
@@ -99,6 +102,7 @@ impl MotionProblem {
         };
         let (mut q, mut spheres, mut on) =
             (a.to_vec(), Vec::with_capacity(64), Vec::with_capacity(64));
+        let mut warm = WarmStarts::default();
         // the largest safe step from u, or None when u itself is too close
         let mut step_at = |u: f64, q: &mut Vec<f64>| -> Option<f64> {
             for ((qi, x), y) in q.iter_mut().zip(a).zip(b) {
@@ -107,14 +111,18 @@ impl MotionProblem {
             self.chain
                 .collision_spheres_with_carriers_into(q, &mut spheres, &mut on);
             let mut du = max_du;
+            let mut hulls = HullClearance::default();
             for (s, &c) in spheres.iter().zip(&on) {
-                let slack = self.scene.clearance(s.center_m, s.radius_m) - margin_m;
+                let mut slack = self.scene.clearance(s.center_m, s.radius_m) - margin_m;
+                if slack < HULL_REFINE_M && self.refines_with_hulls() {
+                    slack = slack.max(hulls.of(self, q, c, &mut warm) - margin_m);
+                }
                 if slack.is_nan() || slack <= MIN_SLACK_M {
                     return None;
                 }
                 du = du.min(slack / rate[c]);
             }
-            for (gap, c1, c2) in self.chain.self_gaps(q) {
+            for (gap, c1, c2) in self.chain.self_gaps_warm(q, &mut warm) {
                 let slack = gap - 2.0 * margin_m;
                 if slack.is_nan() || slack <= 2.0 * MIN_SLACK_M {
                     return None;
@@ -170,10 +178,85 @@ impl MotionProblem {
     /// [`Self::static_clearance`] at `q` with its collision spheres
     /// precomputed.
     pub(crate) fn static_clearance_of(&self, q: &[f64], spheres: &[Sphere]) -> f64 {
-        spheres
+        let scene = spheres
             .iter()
             .map(|s| self.scene.clearance(s.center_m, s.radius_m))
-            .fold(self.chain.self_clearance(q), f64::min)
+            .fold(f64::INFINITY, f64::min);
+        let scene = if scene < HULL_REFINE_M && self.refines_with_hulls() {
+            // each sphere's clearance, or its link's hull clearance if larger
+            let (mut spheres, mut on) = (Vec::new(), Vec::new());
+            self.chain
+                .collision_spheres_with_carriers_into(q, &mut spheres, &mut on);
+            let (mut hulls, mut warm) = (HullClearance::default(), WarmStarts::default());
+            spheres
+                .iter()
+                .zip(&on)
+                .map(|(s, &c)| {
+                    let clear = self.scene.clearance(s.center_m, s.radius_m);
+                    if clear < HULL_REFINE_M {
+                        clear.max(hulls.of(self, q, c, &mut warm))
+                    } else {
+                        clear
+                    }
+                })
+                .fold(f64::INFINITY, f64::min)
+        } else {
+            scene
+        };
+        scene.min(self.chain.self_clearance(q))
+    }
+
+    /// Whether [`SerialChain::hulls`] refine the capsules' checks.
+    fn refines_with_hulls(&self) -> bool {
+        !self.chain.hulls.is_empty() && !self.chain.capsules.is_empty()
+    }
+
+    /// A lower bound on the distance (m) from the [`SerialChain::hulls`] of
+    /// carrier `link` (see `SerialChain::reach_table`) to the scene, with
+    /// the links placed by `frames`: negative infinity for a link without
+    /// hulls, zero on contact. Less 1 µm for the rounding of stored
+    /// vertices. Obstacles beyond the hull's bounding sphere by
+    /// [`HULL_REFINE_M`] are bounded through that sphere.
+    fn link_scene_clearance(&self, frames: &[DAffine3], link: usize, warm: &mut WarmStarts) -> f64 {
+        // warm-start keys of obstacles: past every hull index
+        const OBSTACLE: usize = 1 << 32;
+        let hulls = &self.chain.hulls;
+        let mut out = f64::NEG_INFINITY;
+        for k in (0..hulls.len()).filter(|&k| hulls[k].link == link) {
+            let (c, r) = hulls[k].bounding_sphere();
+            let c = frames[link].transform_point3(c);
+            let placed = warm.place(hulls, k, frames[link]);
+            let mut exact = |far: f64, obstacle: usize, target: &[DVec3]| {
+                if far >= HULL_REFINE_M {
+                    return far;
+                }
+                warm.distance((k, OBSTACLE + obstacle), &placed, k, &Points(target), None)
+                    .max(far)
+            };
+            let mut d = f64::INFINITY;
+            for (i, b) in self.scene.boxes.iter().enumerate() {
+                let corners: [DVec3; 8] = std::array::from_fn(|k| {
+                    DVec3::new(
+                        if k & 1 == 0 { b.min_m.x } else { b.max_m.x },
+                        if k & 2 == 0 { b.min_m.y } else { b.max_m.y },
+                        if k & 4 == 0 { b.min_m.z } else { b.max_m.z },
+                    )
+                });
+                d = d.min(exact(b.distance(c) - r, i, &corners));
+            }
+            let first_sphere = self.scene.boxes.len();
+            for (i, s) in self.scene.spheres.iter().enumerate() {
+                let far = s.center_m.distance(c) - r - s.radius_m;
+                d = d.min(exact(far + s.radius_m, first_sphere + i, &[s.center_m]) - s.radius_m);
+            }
+            // the link's clearance is its closest hull's
+            out = if out == f64::NEG_INFINITY {
+                d - 1e-6
+            } else {
+                out.min(d - 1e-6)
+            };
+        }
+        out
     }
 
     /// [`Self::risk`] of precomputed collision spheres.
@@ -235,4 +318,22 @@ pub(crate) fn motion_rates(table: &[Vec<f64>], a: &[f64], b: &[f64]) -> (Vec<f64
         })
         .collect();
     (rate, pair_rate)
+}
+
+/// [`MotionProblem::link_scene_clearance`] at one configuration, computed
+/// per link on demand.
+#[derive(Default)]
+struct HullClearance {
+    frames: Option<Vec<DAffine3>>,
+    links: Vec<Option<f64>>,
+}
+
+impl HullClearance {
+    fn of(&mut self, p: &MotionProblem, q: &[f64], link: usize, warm: &mut WarmStarts) -> f64 {
+        let frames = self.frames.get_or_insert_with(|| p.chain.link_frames(q));
+        if self.links.len() < frames.len() {
+            self.links.resize(frames.len(), None);
+        }
+        *self.links[link].get_or_insert_with(|| p.link_scene_clearance(frames, link, warm))
+    }
 }

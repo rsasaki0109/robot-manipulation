@@ -24,6 +24,7 @@ use crate::{
 
 const PANDA_URDF: &str = include_str!("../assets/panda_arm.urdf");
 const PANDA_SRDF: &str = include_str!("../assets/panda.srdf");
+const PANDA_HULLS: &str = include_str!("../assets/panda_hulls.txt");
 
 /// The Franka Panda of `assets/`: capsules containing MoveIt's collision
 /// meshes and MoveIt's self-collision exceptions.
@@ -33,7 +34,7 @@ const PANDA_SRDF: &str = include_str!("../assets/panda.srdf");
 /// Never for the bundled assets.
 #[must_use]
 pub fn panda() -> SerialChain {
-    SerialChain::from_urdf(PANDA_URDF, "panda_link0", "panda_hand_tcp")
+    SerialChain::from_urdf_with_hulls(PANDA_URDF, "panda_link0", "panda_hand_tcp", PANDA_HULLS)
         .and_then(|arm| arm.with_srdf_self_collision(PANDA_SRDF))
         .expect("bundled Panda URDF and SRDF")
 }
