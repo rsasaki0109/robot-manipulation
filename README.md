@@ -204,20 +204,18 @@ calls free is lost.
 
 Queries sampled free in MoveIt's model (300):
 
-| | solved | median | p95 | collision-free paths |
-|---|---|---|---|---|
-| robot_manipulation | 300/300 | 2.3 ms | 16 ms | 300/300 |
-| MoveIt 2 | 286/300 | 14.5 ms (own `planning_time` 11.7 ms) | 24 ms | 277/286 |
+| | solved | median | p95 | median path | collision-free paths |
+|---|---|---|---|---|---|
+| robot_manipulation | 300/300 | 2.6 ms | 21 ms | 5.30 rad | 300/300 |
+| MoveIt 2 | 286/300 | 14.5 ms (own `planning_time` 11.7 ms) | 24 ms | 5.37 rad | 277/286 |
 
 Queries sampled free in an earlier, capsule-only version of this crate's
 model (300, all free for MoveIt):
 
-| | solved | median | p95 | collision-free paths |
-|---|---|---|---|---|
-| robot_manipulation | 300/300 | 2.2 ms | 14 ms | 300/300 |
-| MoveIt 2 | 292/300 | 11.3 ms (own `planning_time` 6.9 ms) | 23 ms | 286/292 |
-| ... of them, the 55 the straight joint path cannot solve: robot_manipulation | 55/55 | 10.3 ms | 34 ms | 55/55 |
-| ... MoveIt 2 | 47/55 | 18.7 ms | 30 ms | 41/47 |
+| | solved | median | p95 | median path | collision-free paths |
+|---|---|---|---|---|---|
+| robot_manipulation | 300/300 | 2.2 ms | 19 ms | 5.09 rad | 300/300 |
+| MoveIt 2 | 292/300 | 11.3 ms (own `planning_time` 6.9 ms) | 23 ms | 5.09 rad | 286/292 |
 
 MoveIt's failures are trajectories its own `ValidateSolution` rejected, and
 its colliding paths are ones that check passed: both come from collisions
@@ -225,10 +223,27 @@ between the discretely checked states of OMPL and the time-parameterized
 trajectory. Every path this crate returned was free in MoveIt's own check,
 because edges and retimed paths are checked continuously, not at samples.
 
-Where it is behind: on queries the straight path cannot solve, its p95 is
-about MoveIt's (34 against 30 ms) and its paths are 9 % longer (7.1 rad
-median against 6.5 rad); RRT-Connect's step (1.5 rad by default) is the
-one the tuning session below chose. Durations are not compared (velocity
+The queries the straight joint path cannot solve are where the planners
+differ. Compared on the ones both solved (three runs of this crate, against
+MoveIt's one):
+
+| blocked queries | both solved | median | p95 | median path |
+|---|---|---|---|---|
+| first set: robot_manipulation | 47 | 11.4–12.8 ms | 26–29 ms | 6.40 rad |
+| first set: MoveIt 2 | 47 | 18.7 ms | 30 ms | 6.49 rad |
+| MoveIt-free set: robot_manipulation | 66 | 14.3–14.7 ms | 27 ms | 6.64 rad |
+| MoveIt-free set: MoveIt 2 | 66 | 20.1 ms | 29 ms | 6.73 rad |
+
+On all 55 and 80 blocked queries, including the 8 and 14 MoveIt does not
+solve, this crate solves every one, with a p95 of 30–34 ms and 28 ms. The
+paths are short because shortcuts run between random points anywhere on
+the path, not only between its vertices (RRT-Connect with a 1.5 rad step
+leaves three or four), and they are quick to find because edges that pass
+within 2 mm of an obstacle count as blocked instead of being chased to
+contact (less where the start or goal is closer than that).
+
+The margins on the blocked queries are small: about 1.5 % shorter paths and
+1–4 ms lower p95, from one machine. Durations are not compared (velocity
 limits only here, velocity and acceleration in MoveIt). Setup and caveats:
 `bench/moveit/README.md`.
 
@@ -264,7 +279,7 @@ Two suites, deterministic except for timings:
 
 The agent tunes on `train` and confirms on `test`. One session (Claude Code
 as the agent, 150 queries per scene, 200 episodes; the planning rows predate
-the convex hulls):
+the convex hulls and the point-to-point shortcuts):
 
 | suite | setting | split | result |
 |---|---|---|---|

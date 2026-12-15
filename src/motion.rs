@@ -37,8 +37,8 @@ impl Proposer<MotionProblem, JointTrajectory> for DirectJointProposer {
     }
 }
 
-/// Classical proposer: RRT-Connect around the static scene, randomly
-/// shortcut, then retimed around the forecast.
+/// Classical proposer: RRT-Connect around the static scene, shortcut
+/// between random points of the path, then retimed around the forecast.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RrtConnectProposer {
     /// Largest joint-space step (rad, Euclidean).
@@ -60,12 +60,23 @@ impl Default for RrtConnectProposer {
         Self {
             step_rad: 1.5,
             max_iterations: 5000,
-            shortcut_iterations: 100,
+            shortcut_iterations: 40,
             check_resolution_rad: 0.05,
             scaling: TimeScaling::default(),
         }
     }
 }
+
+/// Edges that pass within this distance (m) of the static margin count as
+/// blocked in the search and the shortcuts. Proving that a grazing edge is
+/// clear takes the continuous check ever smaller steps; giving up on it
+/// costs a little path length and buys time, and leaves the planned path
+/// some room.
+const EDGE_SLACK_M: f64 = 0.002;
+/// Shortcuts that save less joint motion (rad) are not worth checking.
+const MIN_SAVING_RAD: f64 = 0.02;
+/// Shortcut ends this close (rad) to a vertex move onto it.
+const SNAP_RAD: f64 = 0.1;
 
 fn dist(a: &[f64], b: &[f64]) -> f64 {
     a.iter()
@@ -87,15 +98,32 @@ fn steer(from: &[f64], to: &[f64], step: f64) -> Vec<f64> {
 }
 
 impl RrtConnectProposer {
-    /// Whether the whole edge keeps more than the static margin (see
-    /// [`MotionProblem::segment_is_clear`]).
-    fn edge_free(&self, p: &MotionProblem, a: &[f64], b: &[f64]) -> bool {
-        p.segment_is_clear(
+    /// Whether the whole edge keeps more than the static margin, with
+    /// `slack_m` to spare (see [`MotionProblem::segment_is_clear`]).
+    fn edge_free_with(&self, p: &MotionProblem, a: &[f64], b: &[f64], slack_m: f64) -> bool {
+        p.segment_keeps_slack(
             a,
             b,
             self.scaling.static_margin_m,
             self.check_resolution_rad,
+            slack_m,
         )
+    }
+
+    #[cfg(test)]
+    fn edge_free(&self, p: &MotionProblem, a: &[f64], b: &[f64]) -> bool {
+        self.edge_free_with(p, a, b, EDGE_SLACK_M)
+    }
+
+    /// The slack edges of `p` keep: [`EDGE_SLACK_M`], less where the start
+    /// or the goal is itself closer to contact (their own edges could not
+    /// keep it).
+    fn slack_for(&self, p: &MotionProblem) -> f64 {
+        let room = |q: &[f64]| 0.25 * (p.static_clearance(q) - self.scaling.static_margin_m);
+        EDGE_SLACK_M
+            .min(room(&p.start_q))
+            .min(room(&p.goal_q))
+            .max(1e-5)
     }
 
     /// Extends `tree` towards `target`; returns the new node index.
@@ -104,11 +132,12 @@ impl RrtConnectProposer {
         p: &MotionProblem,
         tree: &mut Vec<(Vec<f64>, usize)>,
         target: &[f64],
+        slack_m: f64,
     ) -> Option<usize> {
         let near = (0..tree.len())
             .min_by(|&i, &j| dist(&tree[i].0, target).total_cmp(&dist(&tree[j].0, target)))?;
         let q = steer(&tree[near].0, target, self.step_rad);
-        if !self.edge_free(p, &tree[near].0, &q) {
+        if !self.edge_free_with(p, &tree[near].0, &q, slack_m) {
             return None;
         }
         tree.push((q, near));
@@ -134,7 +163,8 @@ impl RrtConnectProposer {
         p: &MotionProblem,
         rng: &mut SplitMix64,
     ) -> Result<Vec<Vec<f64>>, ForesightError> {
-        if self.edge_free(p, &p.start_q, &p.goal_q) {
+        let slack = self.slack_for(p);
+        if self.edge_free_with(p, &p.start_q, &p.goal_q, slack) {
             return Ok(vec![p.start_q.clone(), p.goal_q.clone()]);
         }
         let mut a = vec![(p.start_q.clone(), 0usize)];
@@ -147,10 +177,10 @@ impl RrtConnectProposer {
                 .iter()
                 .map(|j| rng.uniform(j.lower, j.upper))
                 .collect();
-            if let Some(new) = self.extend(p, &mut a, &sample) {
+            if let Some(new) = self.extend(p, &mut a, &sample, slack) {
                 let target = a[new].0.clone();
                 // Connect: grow the other tree towards the new node.
-                while let Some(i) = self.extend(p, &mut b, &target) {
+                while let Some(i) = self.extend(p, &mut b, &target, slack) {
                     if dist(&b[i].0, &target) < 1e-9 {
                         let mut path = Self::branch(&a, new);
                         path.reverse();
@@ -158,7 +188,7 @@ impl RrtConnectProposer {
                         if !a_is_start {
                             path.reverse();
                         }
-                        return Ok(self.shortcut(p, path, rng));
+                        return Ok(self.shortcut(p, path, rng, slack));
                     }
                 }
             }
@@ -170,30 +200,74 @@ impl RrtConnectProposer {
         ))
     }
 
+    /// Random shortcuts between points anywhere on the path (not only its
+    /// vertices, which RRT-Connect leaves few of), kept when they are shorter
+    /// and clear, then a pass dropping every vertex whose neighbours see each
+    /// other.
     fn shortcut(
         &self,
         p: &MotionProblem,
         mut path: Vec<Vec<f64>>,
         rng: &mut SplitMix64,
+        slack_m: f64,
     ) -> Vec<Vec<f64>> {
-        // Vertex ids, to remember shortcuts already found blocked: the
-        // same pair is drawn again and again once the path is short.
-        let mut ids: Vec<usize> = (0..path.len()).collect();
-        let mut blocked = std::collections::HashSet::new();
         for _ in 0..self.shortcut_iterations {
             if path.len() < 3 {
                 break;
             }
-            let i = rng.index(path.len() - 2);
-            let j = i + 2 + rng.index(path.len() - i - 2);
-            if blocked.contains(&(ids[i], ids[j])) {
+            // arc length at each vertex
+            let mut at = vec![0.0];
+            for w in path.windows(2) {
+                at.push(at.last().unwrap() + dist(&w[0], &w[1]));
+            }
+            let total = *at.last().unwrap();
+            let (mut t1, mut t2) = (rng.next_f64() * total, rng.next_f64() * total);
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            let seg = |t: f64| at.partition_point(|&x| x <= t).clamp(1, path.len() - 1) - 1;
+            let (i1, i2) = (seg(t1), seg(t2));
+            if i1 == i2 {
                 continue;
             }
-            if self.edge_free(p, &path[i], &path[j]) {
-                path.drain(i + 1..j);
-                ids.drain(i + 1..j);
+            let point = |i: usize, t: f64| -> Vec<f64> {
+                let len = at[i + 1] - at[i];
+                let s = if len > 0.0 { (t - at[i]) / len } else { 0.0 };
+                path[i]
+                    .iter()
+                    .zip(&path[i + 1])
+                    .map(|(x, y)| x + (y - x) * s)
+                    .collect()
+            };
+            // snap to a vertex nearby: fewer vertices to retime and check
+            let t1 = if t1 - at[i1] < SNAP_RAD { at[i1] } else { t1 };
+            let t2 = if at[i2 + 1] - t2 < SNAP_RAD {
+                at[i2 + 1]
             } else {
-                blocked.insert((ids[i], ids[j]));
+                t2
+            };
+            let (a, b) = (point(i1, t1), point(i2, t2));
+            if dist(&a, &b) > (t2 - t1) - MIN_SAVING_RAD {
+                continue;
+            }
+            if self.edge_free_with(p, &a, &b, slack_m) {
+                let mut next = path[..=i1].to_vec();
+                if dist(&a, &path[i1]) > 1e-9 {
+                    next.push(a);
+                }
+                if dist(&b, &path[i2 + 1]) > 1e-9 {
+                    next.push(b);
+                }
+                next.extend_from_slice(&path[i2 + 1..]);
+                path = next;
+            }
+        }
+        let mut i = 1;
+        while i + 1 < path.len() {
+            if self.edge_free_with(p, &path[i - 1], &path[i + 1], slack_m) {
+                path.remove(i);
+            } else {
+                i += 1;
             }
         }
         path

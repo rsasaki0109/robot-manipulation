@@ -84,7 +84,21 @@ impl MotionProblem {
     /// pass within 0.01 mm of the margin count as blocked.
     #[must_use]
     pub fn segment_is_clear(&self, a: &[f64], b: &[f64], margin_m: f64, max_step_rad: f64) -> bool {
-        const MIN_SLACK_M: f64 = 1e-5;
+        self.segment_keeps_slack(a, b, margin_m, max_step_rad, 1e-5)
+    }
+
+    /// [`Self::segment_is_clear`], counting as blocked every motion that
+    /// passes within `min_slack_m` of the margin. A larger `min_slack_m`
+    /// rejects grazing motions after a few steps instead of advancing ever
+    /// more slowly towards contact.
+    pub(crate) fn segment_keeps_slack(
+        &self,
+        a: &[f64],
+        b: &[f64],
+        margin_m: f64,
+        max_step_rad: f64,
+        min_slack_m: f64,
+    ) -> bool {
         if self.is_static_free() {
             return f64::INFINITY > margin_m;
         }
@@ -117,14 +131,14 @@ impl MotionProblem {
                 if slack < HULL_REFINE_M && self.refines_with_hulls() {
                     slack = slack.max(hulls.of(self, q, c, &mut warm) - margin_m);
                 }
-                if slack.is_nan() || slack <= MIN_SLACK_M {
+                if slack.is_nan() || slack <= min_slack_m {
                     return None;
                 }
                 du = du.min(slack / rate[c]);
             }
             for (gap, c1, c2) in self.chain.self_gaps_warm(q, &mut warm) {
                 let slack = gap - 2.0 * margin_m;
-                if slack.is_nan() || slack <= 2.0 * MIN_SLACK_M {
+                if slack.is_nan() || slack <= 2.0 * min_slack_m {
                     return None;
                 }
                 du = du.min(slack / pair_rate[c1.min(c2)][c1.max(c2)]);
