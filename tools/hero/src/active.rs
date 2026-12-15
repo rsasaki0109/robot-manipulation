@@ -21,7 +21,7 @@ use crate::hero::FPS;
 use crate::hud::{self, Fonts};
 use crate::montage::{aabb, chain, mount, pose, problem, v, HOME};
 use crate::render::{orbit, Renderer};
-use crate::scene::{self, HAND, LEARNED};
+use crate::scene::{self, LEARNED};
 
 const PREGRASP_M: f64 = 0.15;
 const LIFT_M: f64 = 0.12;
@@ -31,6 +31,10 @@ const TORQUE_NOISE_NM: f64 = 0.02;
 
 const POSE_DOTS: [f32; 3] = [0.35, 0.65, 1.0];
 const COM_DOTS: [f32; 3] = [1.0, 0.62, 0.15];
+/// A touch that met the bar.
+pub(crate) const HIT: [f32; 3] = [0.93, 0.18, 0.15];
+/// A touch that went past it.
+pub(crate) const MISS: [f32; 3] = [0.55, 0.58, 0.62];
 const WOOD: [f32; 3] = [0.72, 0.52, 0.30];
 const STEEL: [f32; 3] = [0.60, 0.63, 0.68];
 
@@ -75,10 +79,12 @@ struct Frame {
     opening: f64,
     bar: BarPose,
     belief: usize,
-    contacts: Vec<DVec3>,
+    contacts: Vec<(DVec3, [f32; 3])>,
     status: String,
     color: Rgb<u8>,
     attempt: usize,
+    /// Failed grasps and probes so far.
+    tally: (usize, usize),
 }
 
 struct Film {
@@ -86,7 +92,7 @@ struct Film {
     object: BarObject,
     frames: Vec<Frame>,
     snaps: Vec<Snapshot>,
-    contacts: Vec<DVec3>,
+    contacts: Vec<(DVec3, [f32; 3])>,
     attempt: usize,
     status: (String, Rgb<u8>),
     q: Vec<f64>,
@@ -94,6 +100,10 @@ struct Film {
     bar: BarPose,
     /// Which end of the bar (+1 or -1 along it) is the heavy one.
     heavy_side: f64,
+    /// Film time (s) at which the bar came up in the grip.
+    pub(crate) lifted_s: Option<f64>,
+    pub(crate) failed: usize,
+    pub(crate) probes: usize,
 }
 
 impl Film {
@@ -107,6 +117,7 @@ impl Film {
             status: self.status.0.clone(),
             color: self.status.1,
             attempt: self.attempt,
+            tally: (self.failed, self.probes),
         });
     }
 
@@ -294,7 +305,20 @@ fn cm(m: f64) -> String {
     format!("{:.1} cm", 100.0 * m)
 }
 
-pub(crate) fn run(out: &std::path::Path) {
+/// The shared scene: a bar the camera has misplaced, with a hidden heavy end.
+struct Setup {
+    pub(crate) arm: std::sync::Arc<SerialChain>,
+    pub(crate) object: BarObject,
+    pub(crate) gripper: ParallelGripper,
+    pub(crate) truth: ObjectState,
+    pub(crate) belief: ObjectBelief,
+    pub(crate) table: [robot_manipulation::Aabb; 2],
+    /// Tool (fingertip) height of a grasp: 3 cm into the bar's 8 cm.
+    pub(crate) zc: f64,
+    pub(crate) ready: Vec<f64>,
+}
+
+fn setup() -> Setup {
     let arm = chain();
     let object = BarObject {
         size_m: DVec3::new(0.05, 0.26, 0.08),
@@ -309,13 +333,13 @@ pub(crate) fn run(out: &std::path::Path) {
         yaw_rad: 0.0,
         com_m: 0.0,
     };
-    let mut truth = ObjectState {
+    let truth = ObjectState {
         x_m: 0.477,
         y_m: -0.23,
         yaw_rad: 0.08,
         com_m: -0.07,
     };
-    let mut belief = ObjectBelief::gaussian(
+    let belief = ObjectBelief::gaussian(
         object,
         gripper,
         estimate,
@@ -333,7 +357,6 @@ pub(crate) fn run(out: &std::path::Path) {
         aabb([0.30, -0.42, table_top - 0.03], [0.62, -0.02, table_top]),
         aabb([0.43, -0.25, -0.80], [0.49, -0.19, table_top - 0.03]),
     ];
-    // tool (fingertip) height of a grasp: 3 cm into the bar's 8 cm
     let zc = object.top_z_m() - 0.03;
     // ready pose: high over the camera's estimate
     let over = TopDownGrasp {
@@ -342,46 +365,49 @@ pub(crate) fn run(out: &std::path::Path) {
         yaw_rad: 0.0,
     };
     let ready = ik(&arm, &tool_pose(&over, zc + 0.32), &HOME);
-    let mut film = Film {
-        arm: arm.clone(),
+    Setup {
+        arm,
         object,
-        frames: Vec::new(),
-        snaps: Vec::new(),
-        contacts: Vec::new(),
-        attempt: 0,
-        status: (String::new(), hud::FG),
-        q: ready.clone(),
-        opening: gripper.opening_m,
-        bar: resting(&object, &truth),
-        heavy_side: truth.com_m.signum(),
-    };
-    film.snap(&belief);
-    film.say(
-        format!(
-            "camera estimate · position ±{} · weight distribution unknown",
-            cm(belief.position_spread_m())
-        ),
-        hud::FG,
-    );
-    film.hold(1.8);
+        gripper,
+        truth,
+        belief,
+        table,
+        zc,
+        ready,
+    }
+}
 
-    let mut rng = robot_foresight::SplitMix64::new(3);
-    for attempt in 1..=5 {
-        film.attempt = attempt;
-        film.contacts.clear();
-        let (g, p) = belief.best_grasp(0.005);
-        let why = match attempt {
-            1 => "grasp the camera's estimate",
-            _ if belief.std_dev().com_m > 0.03 => "pose pinned down · the weight is still a guess",
-            _ => "grasp over the centre of mass",
+impl Film {
+    pub(crate) fn new(setup: &Setup) -> Self {
+        let mut film = Self {
+            arm: setup.arm.clone(),
+            object: setup.object,
+            frames: Vec::new(),
+            snaps: Vec::new(),
+            contacts: Vec::new(),
+            attempt: 0,
+            status: (String::new(), hud::FG),
+            q: setup.ready.clone(),
+            opening: setup.gripper.opening_m,
+            bar: resting(&setup.object, &setup.truth),
+            heavy_side: setup.truth.com_m.signum(),
+            lifted_s: None,
+            failed: 0,
+            probes: 0,
         };
-        film.say(
-            format!("attempt {attempt} · P(success) {} · {why}", pct(p)),
-            hud::BLUE,
-        );
-        let q_pre = ik(&arm, &tool_pose(&g, zc + PREGRASP_M), &film.q);
+        film.snap(&setup.belief);
+        film
+    }
+
+    /// Obstacles of a transit: the mount, the table and the believed bar.
+    pub(crate) fn obstacles(
+        &self,
+        belief: &ObjectBelief,
+        table: &[robot_manipulation::Aabb],
+    ) -> Vec<robot_manipulation::Aabb> {
+        let object = self.object;
         let mut obstacles = mount();
-        obstacles.extend(table);
+        obstacles.extend_from_slice(table);
         let m = belief.mean();
         let half = DVec3::new(
             0.5 * object.size_m.x + 0.02,
@@ -390,135 +416,191 @@ pub(crate) fn run(out: &std::path::Path) {
         );
         let span = (m.across() * half.x).abs() + (m.along() * half.y).abs();
         obstacles.push(aabb(
-            [m.x_m - span.x, m.y_m - span.y, table_top],
+            [m.x_m - span.x, m.y_m - span.y, object.base_z_m],
             [m.x_m + span.x, m.y_m + span.y, object.top_z_m() + 0.01],
         ));
-        film.hold(0.4);
-        film.transit(&q_pre, &obstacles);
+        obstacles
+    }
+}
 
-        let outcome = grasp_outcome(&object, &gripper, &truth, &g);
-        eprintln!("attempt {attempt}: P {p:.2} {g:?} -> {outcome:?}");
-        film.say(
-            format!("attempt {attempt} · coming straight down"),
-            hud::BLUE,
-        );
-        match outcome {
-            GraspOutcome::LandsOnTop(i) => {
-                let tips = g.fingertips(&gripper, object.top_z_m());
-                // stop when the fingertip meets the top face
-                film.vertical(&g, zc + PREGRASP_M, zc, 1.1, |f, z| z > f.object.top_z_m());
-                film.contacts.push(tips[i]);
-                film.say(
-                    format!(
-                        "contact {} early · a finger landed on the top face",
-                        cm(object.top_z_m() - zc)
-                    ),
-                    hud::HAND,
-                );
-                film.hold(1.2);
-                let before = across_spread(&belief);
-                belief.observe_over(tips[i], 0.002);
-                belief.observe_clear(tips[1 - i], 0.002);
-                film.snap(&belief);
-                film.say(
-                    format!(
-                        "belief updated · across the bar ±{} → ±{}",
-                        cm(before),
-                        cm(across_spread(&belief))
-                    ),
-                    LEARNED_RGB,
-                );
-                film.hold(1.4);
-                film.vertical(&g, object.top_z_m(), zc + PREGRASP_M, 0.7, |_, _| true);
+/// Grasps at `g` and lifts the true bar if the grasp holds, feeding what
+/// the gripper feels into `belief`. Messages are prefixed by `label`.
+/// Returns whether the bar was lifted.
+#[allow(clippy::too_many_arguments)]
+fn grasp_attempt(
+    film: &mut Film,
+    setup: &Setup,
+    belief: &mut ObjectBelief,
+    truth: &mut ObjectState,
+    g: &TopDownGrasp,
+    rng: &mut robot_foresight::SplitMix64,
+    label: &str,
+) -> bool {
+    let (object, gripper, zc) = (setup.object, setup.gripper, setup.zc);
+    let q_pre = ik(&film.arm, &tool_pose(g, zc + PREGRASP_M), &film.q);
+    let obstacles = film.obstacles(belief, &setup.table);
+    film.transit(&q_pre, &obstacles);
+
+    let outcome = grasp_outcome(&object, &gripper, truth, g);
+    eprintln!("{label}: {g:?} -> {outcome:?}");
+    film.say(format!("{label} · coming down"), hud::BLUE);
+    match outcome {
+        GraspOutcome::LandsOnTop(i) => {
+            let tips = g.fingertips(&gripper, object.top_z_m());
+            // stop when the fingertip meets the top face
+            film.vertical(g, zc + PREGRASP_M, zc, 1.1, |f, z| z > f.object.top_z_m());
+            film.contacts.push((tips[i], HIT));
+            film.failed += 1;
+            film.say("failed · a finger landed on top", hud::HAND);
+            film.hold(1.2);
+            let before = across_spread(belief);
+            belief.observe_over(tips[i], 0.002);
+            belief.observe_clear(tips[1 - i], 0.002);
+            film.snap(belief);
+            film.say(
+                format!(
+                    "learned · across ±{} → ±{}",
+                    cm(before),
+                    cm(across_spread(belief))
+                ),
+                LEARNED_RGB,
+            );
+            film.hold(1.2);
+            film.vertical(g, object.top_z_m(), zc + PREGRASP_M, 0.7, |_, _| true);
+            false
+        }
+        GraspOutcome::Misses => {
+            film.vertical(g, zc + PREGRASP_M, zc, 1.1, |_, _| true);
+            film.jaws(0.02, 0.4, |_, _| {});
+            film.failed += 1;
+            film.say("failed · closed on air", hud::HAND);
+            film.hold(0.8);
+            for t in g.fingertips(&gripper, zc) {
+                belief.observe_clear(t, 0.002);
             }
-            GraspOutcome::Misses => {
-                film.vertical(&g, zc + PREGRASP_M, zc, 1.1, |_, _| true);
-                film.jaws(0.02, 0.4, |_, _| {});
-                film.say("closed on air", hud::HAND);
-                film.hold(0.8);
-                for t in g.fingertips(&gripper, zc) {
-                    belief.observe_clear(t, 0.002);
-                }
-                film.snap(&belief);
-                film.jaws(gripper.opening_m, 0.3, |_, _| {});
-                film.vertical(&g, zc, zc + PREGRASP_M, 0.7, |_, _| true);
-            }
-            GraspOutcome::Slips { torque_nm } | GraspOutcome::Holds { torque_nm } => {
-                film.vertical(&g, zc + PREGRASP_M, zc, 1.1, |_, _| true);
-                let width = object.size_m.x;
-                let (from, to) = (truth, aligned_by_jaws(&truth, &g));
-                film.say("jaws close · they square the bar up", hud::BLUE);
-                film.jaws(width, 0.5, |f, s| {
-                    let k = ((s - 0.4) / 0.6).clamp(0.0, 1.0);
-                    f.bar = resting(&f.object, &lerp_state(&from, &to, k));
-                });
-                truth = to;
-                belief.observe_jaws_aligned(&g);
-                film.snap(&belief);
-                film.hold(0.3);
-                let measured = torque_nm + TORQUE_NOISE_NM * (2.0 * rng.next_f64() - 1.0);
-                if outcome.holds() {
-                    film.say(
-                        format!("lifting · wrist torque {measured:.2} N·m"),
-                        hud::BLUE,
-                    );
-                    film.vertical(&g, zc, zc + LIFT_M, 1.2, |f, z| {
-                        f.bar = lifted(&f.object, &truth, z - zc);
-                        true
-                    });
-                    belief.observe_wrist_torque(&g, measured, TORQUE_NOISE_NM);
-                    film.snap(&belief);
-                    film.say(
-                        format!(
-                            "held · lifted on attempt {attempt} · it learned from each failure"
-                        ),
-                        LEARNED_RGB,
-                    );
-                    film.hold(2.4);
-                    break;
-                }
-                film.say(
-                    format!("lifting · wrist torque {measured:.2} N·m"),
-                    hud::BLUE,
-                );
-                let mut top = zc;
-                film.vertical(&g, zc, zc + LIFT_M, 1.4, |f, z| {
-                    let (bar, phi) = pivoting(&f.object, &truth, &g, zc, z - zc);
-                    f.bar = bar;
-                    top = z;
-                    phi < SLIP_NOTICED_RAD
-                });
-                film.say(
-                    "slipping · the heavy end stays down, the bar turns in the grip",
-                    hud::HAND,
-                );
-                film.hold(1.0);
-                belief.observe_wrist_torque(&g, measured, TORQUE_NOISE_NM);
-                film.snap(&belief);
-                let after = belief.mean_com_point(0.0);
-                let grasp_pt = DVec3::new(g.x_m, g.y_m, 0.0);
-                film.say(
-                    format!(
-                        "torque {measured:.2} N·m → centre of mass {} from the grip",
-                        cm(after.distance(grasp_pt))
-                    ),
-                    LEARNED_RGB,
-                );
-                film.vertical(&g, top, zc, 0.8, |f, z| {
-                    f.bar = pivoting(&f.object, &truth, &g, zc, z - zc).0;
+            film.snap(belief);
+            film.jaws(gripper.opening_m, 0.3, |_, _| {});
+            film.vertical(g, zc, zc + PREGRASP_M, 0.7, |_, _| true);
+            false
+        }
+        GraspOutcome::Slips { torque_nm } | GraspOutcome::Holds { torque_nm } => {
+            film.vertical(g, zc + PREGRASP_M, zc, 1.1, |_, _| true);
+            let width = object.size_m.x;
+            let (from, to) = (*truth, aligned_by_jaws(truth, g));
+            film.say("jaws close · squaring the bar up", hud::BLUE);
+            film.jaws(width, 0.5, |f, s| {
+                let k = ((s - 0.4) / 0.6).clamp(0.0, 1.0);
+                f.bar = resting(&f.object, &lerp_state(&from, &to, k));
+            });
+            *truth = to;
+            belief.observe_jaws_aligned(g);
+            film.snap(belief);
+            film.hold(0.3);
+            let measured = torque_nm + TORQUE_NOISE_NM * (2.0 * rng.next_f64() - 1.0);
+            film.say(
+                format!("lifting · wrist torque {measured:.2} N·m"),
+                hud::BLUE,
+            );
+            if outcome.holds() {
+                let t = *truth;
+                film.vertical(g, zc, zc + LIFT_M, 1.2, |f, z| {
+                    f.bar = lifted(&f.object, &t, z - zc);
                     true
                 });
-                film.bar = resting(&object, &truth);
-                film.hold(0.6);
-                film.jaws(gripper.opening_m, 0.3, |_, _| {});
-                film.vertical(&g, zc, zc + PREGRASP_M, 0.7, |_, _| true);
+                belief.observe_wrist_torque(g, measured, TORQUE_NOISE_NM);
+                film.snap(belief);
+                film.lifted_s = Some(film.frames.len() as f64 / FPS);
+                return true;
             }
+            let t = *truth;
+            let mut top = zc;
+            film.vertical(g, zc, zc + LIFT_M, 1.4, |f, z| {
+                let (bar, phi) = pivoting(&f.object, &t, g, zc, z - zc);
+                f.bar = bar;
+                top = z;
+                phi < SLIP_NOTICED_RAD
+            });
+            film.failed += 1;
+            film.say("failed · the heavy end stays down", hud::HAND);
+            film.hold(1.0);
+            belief.observe_wrist_torque(g, measured, TORQUE_NOISE_NM);
+            film.snap(belief);
+            let after = belief.mean_com_point(0.0);
+            let grasp_pt = DVec3::new(g.x_m, g.y_m, 0.0);
+            film.say(
+                format!(
+                    "learned · weight {} from the grip",
+                    cm(after.distance(grasp_pt))
+                ),
+                LEARNED_RGB,
+            );
+            film.vertical(g, top, zc, 0.8, |f, z| {
+                f.bar = pivoting(&f.object, &t, g, zc, z - zc).0;
+                true
+            });
+            film.bar = resting(&object, truth);
+            film.hold(0.6);
+            film.jaws(gripper.opening_m, 0.3, |_, _| {});
+            film.vertical(g, zc, zc + PREGRASP_M, 0.7, |_, _| true);
+            false
         }
     }
-    render(&film, &table, out);
+}
+
+/// The reactive policy: grasp where success is likeliest, learn from each
+/// failure, try again.
+fn reactive(setup: &Setup, intro: impl Fn(&mut Film)) -> Film {
+    let mut film = Film::new(setup);
+    intro(&mut film);
+    let (mut belief, mut truth) = (setup.belief.clone(), setup.truth);
+    let mut rng = robot_foresight::SplitMix64::new(3);
+    for attempt in 1..=6 {
+        film.attempt = attempt;
+        let (g, p) = belief.best_grasp(0.005);
+        film.say(
+            format!("grasp {attempt} · P(lift) {}", pct(p)),
+            hud::BLUE,
+        );
+        film.hold(0.4);
+        if grasp_attempt(
+            &mut film,
+            setup,
+            &mut belief,
+            &mut truth,
+            &g,
+            &mut rng,
+            &format!("grasp {attempt}"),
+        ) {
+            film.say(
+                format!("lifted · on grasp {attempt}, {} failed", film.failed),
+                LEARNED_RGB,
+            );
+            break;
+        }
+    }
+    film
+}
+
+pub(crate) fn run(out: &std::path::Path) {
+    let setup = setup();
+    let mut film = reactive(&setup, |film| {
+        film.say(
+            format!(
+                "camera estimate · position ±{} · weight distribution unknown",
+                cm(setup.belief.position_spread_m())
+            ),
+            hud::FG,
+        );
+        film.hold(1.8);
+    });
+    film.hold(2.4);
+    render(&film, &setup.table, out);
 }
 
 const LEARNED_RGB: Rgb<u8> = hud::LEARNED;
+
+mod probe;
+pub(crate) use probe::run as run_probe;
 
 fn render(film: &Film, table: &[robot_manipulation::Aabb], out: &std::path::Path) {
     let mut renderer = Renderer::new();
@@ -538,7 +620,6 @@ fn render(film: &Film, table: &[robot_manipulation::Aabb], out: &std::path::Path
         .collect();
     let cam = orbit(cam_v[0], cam_v[1], cam_v[2], [0.46, -0.20, -0.17]);
     let only: Option<usize> = std::env::var("HERO_ONLY").ok().and_then(|s| s.parse().ok());
-    let object = film.object;
     let mut last_belief = usize::MAX;
     // HERO_EVERY=n renders every n-th frame only (for iterating on the look).
     let every: usize = std::env::var("HERO_EVERY")
@@ -551,60 +632,7 @@ fn render(film: &Film, table: &[robot_manipulation::Aabb], out: &std::path::Path
         .enumerate()
         .filter(|(i, _)| i % every == 0 && only.is_none_or(|o| o == *i))
     {
-        let mut s = RenderScene::new();
-        scene::stage(&mut s);
-        for b in table {
-            scene::obstacle(&mut s, v(b.min_m), v(b.max_m), [0.30, 0.22, 0.16]);
-        }
-        // the true bar: wood with a steel head at its heavy end
-        let (sx, sy, sz) = (object.size_m.x, object.size_m.y, object.size_m.z);
-        let head = 0.07;
-        let wood_len = sy - head;
-        for (off, len, rgb, grow) in [
-            (
-                -film.heavy_side * (0.5 * sy - 0.5 * wood_len),
-                wood_len,
-                WOOD,
-                0.0,
-            ),
-            (
-                film.heavy_side * (0.5 * sy - 0.5 * head),
-                head,
-                STEEL,
-                0.004,
-            ),
-        ] {
-            let centre = f.bar.centre + f.bar.rot * DVec3::new(0.0, off, 0.0);
-            let r = f.bar.rot;
-            scene::oriented_box(
-                &mut s,
-                v(centre),
-                [sx + grow, len, sz + grow],
-                [r.x, r.y, r.z, r.w],
-                scene::mat(
-                    rgb,
-                    if grow > 0.0 { 0.35 } else { 0.7 },
-                    if grow > 0.0 { 0.3 } else { 0.0 },
-                    0.0,
-                ),
-            );
-        }
-        // the belief
-        let snap = &film.snaps[f.belief];
-        scene::dots(&mut s, &snap.centres, 0.0038, POSE_DOTS);
-        scene::dots(&mut s, &snap.coms, 0.0038, COM_DOTS);
-        outline(&mut s, &object, &snap.mean);
-        for c in &f.contacts {
-            scene::dots(&mut s, &[v(*c + DVec3::Z * 0.004)], 0.014, HAND);
-        }
-        let q = &f.q;
-        scene::arm(
-            &mut s,
-            &pose(&film.arm, q),
-            LEARNED,
-            f.opening,
-            Some(v(film.arm.end_effector(q).matrix3.x_axis)),
-        );
+        let s = scene_of(film, f, table);
         let img = renderer.render(&s, hud::W, hud::PANEL_H, &cam);
         let mut frame = hud::compose_single(
             &fonts,
@@ -626,6 +654,67 @@ fn render(film: &Film, table: &[robot_manipulation::Aabb], out: &std::path::Path
         }
     }
     crate::finish(out, &frames);
+}
+
+/// The 3-D scene of one frame: the table, the true bar, the belief, the
+/// contacts and the arm.
+fn scene_of(film: &Film, f: &Frame, table: &[robot_manipulation::Aabb]) -> RenderScene {
+    let object = film.object;
+    let mut s = RenderScene::new();
+    scene::stage(&mut s);
+    for b in table {
+        scene::obstacle(&mut s, v(b.min_m), v(b.max_m), [0.30, 0.22, 0.16]);
+    }
+    // the true bar: wood with a steel head at its heavy end
+    let (sx, sy, sz) = (object.size_m.x, object.size_m.y, object.size_m.z);
+    let head = 0.07;
+    let wood_len = sy - head;
+    for (off, len, rgb, grow) in [
+        (
+            -film.heavy_side * (0.5 * sy - 0.5 * wood_len),
+            wood_len,
+            WOOD,
+            0.0,
+        ),
+        (
+            film.heavy_side * (0.5 * sy - 0.5 * head),
+            head,
+            STEEL,
+            0.004,
+        ),
+    ] {
+        let centre = f.bar.centre + f.bar.rot * DVec3::new(0.0, off, 0.0);
+        let r = f.bar.rot;
+        scene::oriented_box(
+            &mut s,
+            v(centre),
+            [sx + grow, len, sz + grow],
+            [r.x, r.y, r.z, r.w],
+            scene::mat(
+                rgb,
+                if grow > 0.0 { 0.35 } else { 0.7 },
+                if grow > 0.0 { 0.3 } else { 0.0 },
+                0.0,
+            ),
+        );
+    }
+    // the belief
+    let snap = &film.snaps[f.belief];
+    scene::dots(&mut s, &snap.centres, 0.0038, POSE_DOTS);
+    scene::dots(&mut s, &snap.coms, 0.0038, COM_DOTS);
+    outline(&mut s, &object, &snap.mean);
+    for (c, rgb) in &f.contacts {
+        scene::dots(&mut s, &[v(*c + DVec3::Z * 0.004)], 0.014, *rgb);
+    }
+    let q = &f.q;
+    scene::arm(
+        &mut s,
+        &pose(&film.arm, q),
+        LEARNED,
+        f.opening,
+        Some(v(film.arm.end_effector(q).matrix3.x_axis)),
+    );
+    s
 }
 
 /// The belief's mean bar as a thin wireframe on the table.

@@ -1,8 +1,11 @@
-//! Serial revolute chains: kinematics and collision spheres.
+//! Serial chains of revolute and prismatic joints, given by DH parameters
+//! or URDF-style joint origins: kinematics, IK and collision spheres.
 
 use glam::{DAffine3, DMat3, DQuat, DVec3};
 use robot_foresight::ForesightError;
 use serde::{Deserialize, Serialize};
+
+use crate::Sphere;
 
 /// Length (m) that converts a rotation error (rad) into the units of a
 /// position error in [`SerialChain::solve_pose_ik`]: 1 rad of tool rotation
@@ -82,30 +85,6 @@ pub struct DhParams {
     pub theta_offset_rad: f64,
 }
 
-/// One revolute joint with limits.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RevoluteJoint {
-    /// Kinematic parameters.
-    pub dh: DhParams,
-    /// Lower position limit (rad).
-    pub lower_rad: f64,
-    /// Upper position limit (rad).
-    pub upper_rad: f64,
-    /// Velocity limit (rad/s).
-    pub max_velocity_radps: f64,
-}
-
-/// A serial chain of revolute joints on a fixed base.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SerialChain {
-    /// Base pose in the world.
-    pub base: DAffine3,
-    /// Joints from base to tip.
-    pub joints: Vec<RevoluteJoint>,
-    /// Radius (m) of the collision spheres placed along every link.
-    pub link_radius_m: f64,
-}
-
 fn dh_transform(dh: &DhParams, q: f64) -> DAffine3 {
     let theta = q + dh.theta_offset_rad;
     let (st, ct) = theta.sin_cos();
@@ -120,6 +99,209 @@ fn dh_transform(dh: &DhParams, q: f64) -> DAffine3 {
     }
 }
 
+/// How a joint moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JointKind {
+    /// Turns about its axis; position in rad.
+    Revolute,
+    /// Slides along its axis; position in m.
+    Prismatic,
+}
+
+/// Where a joint sits relative to the previous joint's frame (the base for
+/// the first joint).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum JointPlacement {
+    /// Standard DH: the joint moves about / along the previous frame's z,
+    /// `T = Rz(theta) Tz(d) Tx(a) Rx(alpha)` with `theta = q + theta_offset`
+    /// for a revolute joint and `d = d + q` for a prismatic one.
+    Dh(DhParams),
+    /// URDF: a fixed `origin` from the previous frame, then the motion about
+    /// / along the unit `axis`, given in the origin frame.
+    Origin {
+        /// The joint frame at `q = 0` in the previous frame.
+        origin: DAffine3,
+        /// Unit axis in the joint frame.
+        axis: DVec3,
+    },
+}
+
+/// One joint with limits.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Joint {
+    /// Name (the URDF joint name, or `joint1`, `joint2`, ...).
+    pub name: String,
+    /// Revolute or prismatic.
+    pub kind: JointKind,
+    /// Kinematic placement.
+    pub placement: JointPlacement,
+    /// Lower position limit (rad or m).
+    pub lower: f64,
+    /// Upper position limit (rad or m).
+    pub upper: f64,
+    /// Velocity limit (rad/s or m/s).
+    pub max_velocity: f64,
+}
+
+impl Joint {
+    /// The transform from the previous frame to this joint's frame at
+    /// position `q`.
+    #[must_use]
+    pub fn transform(&self, q: f64) -> DAffine3 {
+        match (self.kind, &self.placement) {
+            (JointKind::Revolute, JointPlacement::Dh(dh)) => dh_transform(dh, q),
+            (JointKind::Prismatic, JointPlacement::Dh(dh)) => dh_transform(
+                &DhParams {
+                    d_m: dh.d_m + q,
+                    ..*dh
+                },
+                0.0,
+            ),
+            (JointKind::Revolute, JointPlacement::Origin { origin, axis }) => {
+                *origin * DAffine3::from_axis_angle(*axis, q)
+            }
+            (JointKind::Prismatic, JointPlacement::Origin { origin, axis }) => {
+                *origin * DAffine3::from_translation(*axis * q)
+            }
+        }
+    }
+
+    /// The joint's axis in the world, given the previous frame: a point on
+    /// it and its unit direction.
+    #[must_use]
+    pub fn world_axis(&self, previous: &DAffine3) -> (DVec3, DVec3) {
+        match &self.placement {
+            JointPlacement::Dh(_) => (previous.translation, previous.matrix3.z_axis),
+            JointPlacement::Origin { origin, axis } => {
+                let a = *previous * *origin;
+                (a.translation, (a.matrix3 * *axis).normalize())
+            }
+        }
+    }
+
+    /// Largest distance (m) between the previous frame's origin and this
+    /// joint's frame origin over the joint's range.
+    fn max_offset_m(&self) -> f64 {
+        let travel = match self.kind {
+            JointKind::Revolute => 0.0,
+            JointKind::Prismatic => self.lower.abs().max(self.upper.abs()),
+        };
+        match &self.placement {
+            JointPlacement::Dh(dh) => dh.a_m.hypot(dh.d_m.abs() + travel),
+            JointPlacement::Origin { origin, .. } => origin.translation.length() + travel,
+        }
+    }
+}
+
+/// A serial chain of revolute and prismatic joints on a fixed base, with a
+/// fixed tool offset after the last joint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SerialChain {
+    /// Base pose in the world.
+    pub base: DAffine3,
+    /// Joints from base to tip.
+    pub joints: Vec<Joint>,
+    /// Tool frame in the last joint's frame.
+    pub tool: DAffine3,
+    /// Radius (m) of the collision spheres placed along every link when
+    /// [`Self::capsules`] is empty.
+    pub link_radius_m: f64,
+    /// Collision geometry: capsules fixed to the links. Empty: one capsule
+    /// of [`Self::link_radius_m`] along each segment between consecutive
+    /// frame origins.
+    #[serde(default)]
+    pub capsules: Vec<Capsule>,
+    /// Pairs of collision bodies checked against each other (see
+    /// [`SerialChain::self_clearance`]); empty: no self-collision checking.
+    /// A body is an entry of [`Self::capsules`] or, without capsules, the
+    /// segment from frame `k` to frame `k + 1` of [`SerialChain::frames`].
+    #[serde(default)]
+    pub self_collision_pairs: Vec<(usize, usize)>,
+    /// Exact convex geometry of the links (such as MoveIt's convex
+    /// collision meshes), refining self-collision checks: when two capsules
+    /// of a pair in [`Self::self_collision_pairs`] come within
+    /// [`HULL_REFINE_M`], the distance between the hulls of their URDF
+    /// links decides. Each link's hulls must contain the geometry its
+    /// capsules stand for. Used with capsules only; the scene is checked
+    /// against the capsules.
+    #[serde(default)]
+    pub hulls: Vec<crate::ConvexHull>,
+}
+
+/// Capsule gap (m) below which a self-collision pair is refined with
+/// [`SerialChain::hulls`].
+pub const HULL_REFINE_M: f64 = 0.05;
+
+/// A capsule fixed to one link: the points within `radius_m` of segment
+/// `a_m`-`b_m`, given in the link's frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Capsule {
+    /// Link: 0 is the base, `k` the link moved by joint `k - 1` (in the
+    /// frame after that joint, without the tool offset).
+    pub link: usize,
+    /// Name of the URDF link it came from (several URDF links joined by
+    /// fixed joints share one chain link); used to match SRDF entries.
+    #[serde(default)]
+    pub link_name: String,
+    /// One end of the axis (m).
+    pub a_m: DVec3,
+    /// The other end (m).
+    pub b_m: DVec3,
+    /// Radius (m).
+    pub radius_m: f64,
+}
+
+/// A collision body in the world: a segment and a radius.
+#[derive(Clone, Copy, Debug)]
+struct Body {
+    link: usize,
+    /// Column of [`SerialChain::reach_table`] bounding its motion.
+    carrier: usize,
+    a: DVec3,
+    b: DVec3,
+    r: f64,
+}
+
+impl Body {
+    fn gap(&self, other: &Self) -> f64 {
+        segment_distance(self.a, self.b, other.a, other.b) - self.r - other.r
+    }
+}
+
+/// Closest distance between segments `p0-p1` and `q0-q1`.
+fn segment_distance(p0: DVec3, p1: DVec3, q0: DVec3, q1: DVec3) -> f64 {
+    let (d1, d2, r) = (p1 - p0, q1 - q0, p0 - q0);
+    let (a, e, f) = (d1.length_squared(), d2.length_squared(), d2.dot(r));
+    let (s, t) = if a <= 1e-18 && e <= 1e-18 {
+        (0.0, 0.0)
+    } else if a <= 1e-18 {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+        if e <= 1e-18 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s = if denom > 1e-18 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    (p0 + d1 * s).distance(q0 + d2 * t)
+}
+
 impl SerialChain {
     /// A 6-DOF arm with a 0.9 m reach, roughly the geometry of common
     /// collaborative arms, based at `base_m`.
@@ -127,28 +309,34 @@ impl SerialChain {
     pub fn six_dof_arm(base_m: DVec3) -> Self {
         let pi2 = std::f64::consts::FRAC_PI_2;
         let lim = std::f64::consts::PI;
-        let j = |a_m, alpha_rad, d_m| RevoluteJoint {
-            dh: DhParams {
+        let j = |i: usize, a_m, alpha_rad, d_m| Joint {
+            name: format!("joint{i}"),
+            kind: JointKind::Revolute,
+            placement: JointPlacement::Dh(DhParams {
                 a_m,
                 alpha_rad,
                 d_m,
                 theta_offset_rad: 0.0,
-            },
-            lower_rad: -lim,
-            upper_rad: lim,
-            max_velocity_radps: 1.5,
+            }),
+            lower: -lim,
+            upper: lim,
+            max_velocity: 1.5,
         };
         Self {
             base: DAffine3::from_translation(base_m),
             joints: vec![
-                j(0.0, pi2, 0.16),
-                j(0.42, 0.0, 0.0),
-                j(0.39, 0.0, 0.0),
-                j(0.0, pi2, 0.11),
-                j(0.0, -pi2, 0.09),
-                j(0.0, 0.0, 0.08),
+                j(1, 0.0, pi2, 0.16),
+                j(2, 0.42, 0.0, 0.0),
+                j(3, 0.39, 0.0, 0.0),
+                j(4, 0.0, pi2, 0.11),
+                j(5, 0.0, -pi2, 0.09),
+                j(6, 0.0, 0.0, 0.08),
             ],
+            tool: DAffine3::IDENTITY,
             link_radius_m: 0.05,
+            capsules: Vec::new(),
+            self_collision_pairs: Vec::new(),
+            hulls: Vec::new(),
         }
     }
 
@@ -181,7 +369,7 @@ impl SerialChain {
                 .joints
                 .iter()
                 .zip(q)
-                .all(|(j, v)| *v >= j.lower_rad - 1e-9 && *v <= j.upper_rad + 1e-9)
+                .all(|(j, v)| *v >= j.lower - 1e-9 && *v <= j.upper + 1e-9)
     }
 
     /// Clamps `q` into the position limits.
@@ -190,19 +378,23 @@ impl SerialChain {
         self.joints
             .iter()
             .zip(q)
-            .map(|(j, v)| v.clamp(j.lower_rad, j.upper_rad))
+            .map(|(j, v)| v.clamp(j.lower, j.upper))
             .collect()
     }
 
-    /// World frames: the base followed by every joint's frame.
+    /// World frames: the base followed by every joint's frame; the last
+    /// one carries the tool offset, so it is the tool frame.
     #[must_use]
     pub fn frames(&self, q: &[f64]) -> Vec<DAffine3> {
         let mut out = Vec::with_capacity(self.dof() + 1);
         let mut t = self.base;
         out.push(t);
         for (joint, v) in self.joints.iter().zip(q) {
-            t *= dh_transform(&joint.dh, *v);
+            t *= joint.transform(*v);
             out.push(t);
+        }
+        if let Some(last) = out.last_mut() {
+            *last *= self.tool;
         }
         out
     }
@@ -213,46 +405,376 @@ impl SerialChain {
         self.joints
             .iter()
             .zip(q)
-            .fold(self.base, |t, (joint, v)| t * dh_transform(&joint.dh, *v))
+            .fold(self.base, |t, (joint, v)| t * joint.transform(*v))
+            * self.tool
     }
 
-    /// Collision spheres along every link segment between consecutive
-    /// frame origins, spaced at most one radius apart.
+    /// Every joint's world axis (a point on it and its direction) and the
+    /// tool frame.
     #[must_use]
-    pub fn collision_spheres(&self, q: &[f64]) -> Vec<DVec3> {
+    pub fn joint_axes(&self, q: &[f64]) -> (Vec<(DVec3, DVec3)>, DAffine3) {
+        let mut axes = Vec::with_capacity(self.dof());
+        let mut t = self.base;
+        for (joint, v) in self.joints.iter().zip(q) {
+            axes.push(joint.world_axis(&t));
+            t *= joint.transform(*v);
+        }
+        (axes, t * self.tool)
+    }
+
+    /// Collision spheres covering [`Self::capsules`], or without capsules
+    /// along every link segment between consecutive frame origins, spaced
+    /// at most one radius apart.
+    #[must_use]
+    pub fn collision_spheres(&self, q: &[f64]) -> Vec<Sphere> {
         let mut out = Vec::with_capacity(32);
         self.collision_spheres_into(q, &mut out);
         out
     }
 
-    /// For each joint, the total length of the links beyond it: no point of
-    /// the arm is farther than this from the joint's axis, so a joint step
-    /// `dq` moves every collision sphere by at most `sum |dq_i| * reach_i`.
-    pub(crate) fn joint_reach(&self) -> Vec<f64> {
-        let mut reach: Vec<f64> = self
+    /// Frames of the links that carry [`Self::capsules`]: the base and the
+    /// frame after every joint, without the tool offset.
+    pub(crate) fn link_frames(&self, q: &[f64]) -> Vec<DAffine3> {
+        let mut out = Vec::with_capacity(self.dof() + 1);
+        let mut t = self.base;
+        out.push(t);
+        for (joint, v) in self.joints.iter().zip(q) {
+            t *= joint.transform(*v);
+            out.push(t);
+        }
+        out
+    }
+
+    /// The collision bodies at `q` (see [`Self::self_collision_pairs`]).
+    fn bodies(&self, q: &[f64]) -> Vec<Body> {
+        if self.capsules.is_empty() {
+            let f = self.frames(q);
+            f.windows(2)
+                .enumerate()
+                .map(|(link, w)| Body {
+                    link,
+                    carrier: link + 1,
+                    a: w[0].translation,
+                    b: w[1].translation,
+                    r: self.link_radius_m,
+                })
+                .collect()
+        } else {
+            let f = self.link_frames(q);
+            self.capsules
+                .iter()
+                .map(|c| Body {
+                    link: c.link,
+                    carrier: c.link,
+                    a: f[c.link].transform_point3(c.a_m),
+                    b: f[c.link].transform_point3(c.b_m),
+                    r: c.radius_m,
+                })
+                .collect()
+        }
+    }
+
+    /// Self-collision clearance (m) at `q`: over
+    /// [`Self::self_collision_pairs`], half the gap between the two bodies.
+    /// Halved so that, like the scene clearance, it shrinks by at most `d`
+    /// when every point of the arm moves by `d`. Infinite with no pairs;
+    /// negative when two bodies overlap.
+    #[must_use]
+    pub fn self_clearance(&self, q: &[f64]) -> f64 {
+        if self.self_collision_pairs.is_empty() {
+            return f64::INFINITY;
+        }
+        self.self_gaps(q)
+            .into_iter()
+            .map(|(gap, ..)| 0.5 * gap)
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Chooses [`Self::self_collision_pairs`] the way MoveIt's setup
+    /// assistant builds an allowed-collision matrix: every pair of bodies
+    /// on links at least two apart, except pairs that cannot be told apart
+    /// from touching in this model — zero-length link segments (without
+    /// capsules), pairs that overlap at the joint-range midpoint, and pairs
+    /// that overlap in at least 95 % of `samples` uniform random
+    /// configurations.
+    #[must_use]
+    pub fn with_self_collision(mut self, samples: usize, seed: u64) -> Self {
+        let mut rng = robot_foresight::SplitMix64::new(seed);
+        let mid: Vec<f64> = self
             .joints
             .iter()
-            .map(|j| j.dh.a_m.hypot(j.dh.d_m))
+            .map(|j| 0.5 * (j.lower + j.upper))
             .collect();
-        for i in (0..reach.len().saturating_sub(1)).rev() {
-            reach[i] += reach[i + 1];
+        let at_mid = self.bodies(&mid);
+        let segments = self.capsules.is_empty();
+        let n = at_mid.len();
+        let mut pairs: Vec<(usize, usize)> = (0..n)
+            .flat_map(|i| (i + 1..n).map(move |j| (i, j)))
+            .filter(|&(i, j)| at_mid[i].link.abs_diff(at_mid[j].link) >= 2)
+            .filter(|&(i, j)| {
+                !segments
+                    || [i, j]
+                        .iter()
+                        .all(|&k| at_mid[k].a.distance(at_mid[k].b) >= 1e-6)
+            })
+            .filter(|&(i, j)| at_mid[i].gap(&at_mid[j]) > 0.0)
+            .collect();
+        let mut overlaps = vec![0usize; pairs.len()];
+        for _ in 0..samples {
+            let q: Vec<f64> = self
+                .joints
+                .iter()
+                .map(|j| rng.uniform(j.lower, j.upper))
+                .collect();
+            let bodies = self.bodies(&q);
+            for (k, &(i, j)) in pairs.iter().enumerate() {
+                if bodies[i].gap(&bodies[j]) <= 0.0 {
+                    overlaps[k] += 1;
+                }
+            }
         }
-        reach
+        let always = (0.95 * samples as f64).ceil() as usize;
+        let mut kept = overlaps.iter();
+        pairs.retain(|_| samples == 0 || *kept.next().unwrap() < always);
+        self.self_collision_pairs = pairs;
+        self
+    }
+
+    /// Bounds on how far a unit step of each joint moves collision
+    /// geometry: `table[i][c]` for joint `i` and carrier `c`, where carrier
+    /// `c` is link `c`'s capsules or, without capsules, the segment from
+    /// frame `c - 1` to frame `c` of [`Self::frames`]. For a revolute joint
+    /// it is the farthest that geometry can be from the joint's axis, for a
+    /// prismatic joint 1, and 0 where the joint does not move it. A joint
+    /// step `dq` therefore moves every point of carrier `c` by at most
+    /// `sum |dq_i| * table[i][c]`.
+    pub(crate) fn reach_table(&self) -> Vec<Vec<f64>> {
+        let n = self.dof();
+        let seg: Vec<f64> = self.joints.iter().map(Joint::max_offset_m).collect();
+        // farthest point of each carrier from its own frame (the far end of
+        // a segment is frame c, with the tool on the last one); None for
+        // carriers without geometry
+        let local: Vec<Option<f64>> = (0..=n)
+            .map(|c| {
+                if self.capsules.is_empty() {
+                    (c > 0).then(|| {
+                        if c == n {
+                            self.tool.translation.length()
+                        } else {
+                            0.0
+                        }
+                    })
+                } else {
+                    self.capsules
+                        .iter()
+                        .filter(|k| k.link == c)
+                        .map(|k| k.a_m.length().max(k.b_m.length()))
+                        .chain(
+                            self.hulls
+                                .iter()
+                                .filter(|h| h.link == c)
+                                .flat_map(|h| h.vertices_m.iter().map(|v| v.length())),
+                        )
+                        .reduce(f64::max)
+                }
+            })
+            .collect();
+        self.joints
+            .iter()
+            .enumerate()
+            .map(|(i, j)| {
+                // the joint's axis passes through the previous frame for DH
+                // and through its own frame for origin placements
+                let s0 = match j.placement {
+                    JointPlacement::Dh(_) => i,
+                    JointPlacement::Origin { .. } => i + 1,
+                };
+                (0..=n)
+                    .map(|c| match local[c] {
+                        Some(extra) if c > i => match j.kind {
+                            JointKind::Prismatic => 1.0,
+                            JointKind::Revolute => seg[s0.min(c)..c].iter().sum::<f64>() + extra,
+                        },
+                        _ => 0.0,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Gaps (m) of [`Self::self_collision_pairs`] at `q`, each with the two
+    /// bodies' carriers (see [`Self::reach_table`]). Lower bounds on the
+    /// distance between the geometry the two bodies stand for: the capsule
+    /// gap, or near contact the larger of it and the [`Self::hulls`]
+    /// distance of their URDF links.
+    pub(crate) fn self_gaps(&self, q: &[f64]) -> Vec<(f64, usize, usize)> {
+        self.self_gaps_warm(q, &mut crate::hull::WarmStarts::default())
+    }
+
+    /// [`Self::self_gaps`] with warm-started hull distances.
+    pub(crate) fn self_gaps_warm(
+        &self,
+        q: &[f64],
+        warm: &mut crate::hull::WarmStarts,
+    ) -> Vec<(f64, usize, usize)> {
+        if self.self_collision_pairs.is_empty() {
+            return Vec::new();
+        }
+        let bodies = self.bodies(q);
+        let refine = !self.hulls.is_empty() && !self.capsules.is_empty();
+        let frames = if refine {
+            self.link_frames(q)
+        } else {
+            Vec::new()
+        };
+        // URDF link pairs already measured
+        let mut measured: Vec<(&str, &str, f64)> = Vec::new();
+        self.self_collision_pairs
+            .iter()
+            .map(|&(i, j)| {
+                let mut gap = bodies[i].gap(&bodies[j]);
+                if refine && gap < HULL_REFINE_M {
+                    let (ni, nj) = (
+                        self.capsules[i].link_name.as_str(),
+                        self.capsules[j].link_name.as_str(),
+                    );
+                    let known = measured
+                        .iter()
+                        .find(|m| (m.0 == ni && m.1 == nj) || (m.0 == nj && m.1 == ni))
+                        .map(|m| m.2);
+                    let d = known.unwrap_or_else(|| {
+                        let d = self.link_hull_distance(ni, nj, &frames, warm);
+                        measured.push((ni, nj, d));
+                        d
+                    });
+                    gap = gap.max(d);
+                }
+                (gap, bodies[i].carrier, bodies[j].carrier)
+            })
+            .collect()
+    }
+
+    fn hulls_of<'s>(&'s self, name: &'s str) -> impl Iterator<Item = usize> + 's {
+        (0..self.hulls.len()).filter(move |&k| self.hulls[k].link_name == name)
+    }
+
+    /// Lower bound (m) on the distance between the hulls of URDF links `a`
+    /// and `b` (negative infinity when either has none), less 1 µm for the
+    /// rounding of stored vertices.
+    fn link_hull_distance(
+        &self,
+        a: &str,
+        b: &str,
+        frames: &[DAffine3],
+        warm: &mut crate::hull::WarmStarts,
+    ) -> f64 {
+        let of = |name| self.hulls_of(name);
+        if of(a).next().is_none() || of(b).next().is_none() {
+            return f64::NEG_INFINITY;
+        }
+        let mut best = f64::INFINITY;
+        let world = |k: usize| {
+            let (c, r) = self.hulls[k].bounding_sphere();
+            (frames[self.hulls[k].link].transform_point3(c), r)
+        };
+        for x in of(a) {
+            let (cx, rx) = world(x);
+            for y in of(b) {
+                let (cy, ry) = world(y);
+                // far apart: their bounding spheres bound the distance
+                let far = cx.distance(cy) - rx - ry;
+                if far >= HULL_REFINE_M || far >= best {
+                    best = best.min(far);
+                    continue;
+                }
+                let pa = warm.place(&self.hulls, x, frames[self.hulls[x].link]);
+                let pb = warm.place(&self.hulls, y, frames[self.hulls[y].link]);
+                let d = warm.distance((x, y), &pa, x, &pb, Some((y, &pb)));
+                best = best.min(d.max(far));
+            }
+        }
+        best - 1e-6
     }
 
     /// [`Self::collision_spheres`] into a reused buffer (cleared first).
-    pub(crate) fn collision_spheres_into(&self, q: &[f64], out: &mut Vec<DVec3>) {
+    pub(crate) fn collision_spheres_into(&self, q: &[f64], out: &mut Vec<Sphere>) {
+        self.spheres_into(q, out, None);
+    }
+
+    /// [`Self::collision_spheres_into`], also giving the carrier of each
+    /// sphere (see [`Self::reach_table`]).
+    pub(crate) fn collision_spheres_with_carriers_into(
+        &self,
+        q: &[f64],
+        out: &mut Vec<Sphere>,
+        carriers: &mut Vec<usize>,
+    ) {
+        carriers.clear();
+        self.spheres_into(q, out, Some(carriers));
+    }
+
+    fn spheres_into(
+        &self,
+        q: &[f64],
+        out: &mut Vec<Sphere>,
+        mut carriers: Option<&mut Vec<usize>>,
+    ) {
         out.clear();
+        if !self.capsules.is_empty() {
+            let f = self.link_frames(q);
+            for c in &self.capsules {
+                let (a, b) = (
+                    f[c.link].transform_point3(c.a_m),
+                    f[c.link].transform_point3(c.b_m),
+                );
+                // spheres spaced at most 0.6 radius apart, grown just enough
+                // to cover the capsule between them
+                let len = a.distance(b);
+                let k = (len / (0.6 * c.radius_m.max(1e-3))).ceil() as usize;
+                if k == 0 {
+                    out.push(Sphere {
+                        center_m: a,
+                        radius_m: c.radius_m,
+                    });
+                    if let Some(cs) = carriers.as_deref_mut() {
+                        cs.push(c.link);
+                    }
+                    continue;
+                }
+                let half = 0.5 * len / k as f64;
+                let radius_m = c.radius_m.hypot(half);
+                for m in 0..=k {
+                    out.push(Sphere {
+                        center_m: a.lerp(b, m as f64 / k as f64),
+                        radius_m,
+                    });
+                    if let Some(cs) = carriers.as_deref_mut() {
+                        cs.push(c.link);
+                    }
+                }
+            }
+            return;
+        }
+        let n = self.dof();
         let mut t = self.base;
         let mut a = t.translation;
-        for (joint, v) in self.joints.iter().zip(q) {
-            t *= dh_transform(&joint.dh, *v);
+        for (i, (joint, v)) in self.joints.iter().zip(q).enumerate() {
+            t *= joint.transform(*v);
+            if i + 1 == n {
+                t *= self.tool;
+            }
             let b = t.translation;
-            let n = (a.distance(b) / self.link_radius_m.max(1e-3))
+            let k_max = (a.distance(b) / self.link_radius_m.max(1e-3))
                 .ceil()
                 .max(1.0) as usize;
-            for k in 1..=n {
-                out.push(a.lerp(b, k as f64 / n as f64));
+            for k in 1..=k_max {
+                out.push(Sphere {
+                    center_m: a.lerp(b, k as f64 / k_max as f64),
+                    radius_m: self.link_radius_m,
+                });
+                if let Some(cs) = carriers.as_deref_mut() {
+                    cs.push(i + 1);
+                }
             }
             a = b;
         }
@@ -309,7 +831,7 @@ impl SerialChain {
 
 impl SerialChain {
     /// Full-pose IK by damped least squares on the analytic Jacobian: the
-    /// tool frame (the last DH frame) is driven to `target`'s position and
+    /// tool frame is driven to `target`'s position and
     /// orientation. Rotation errors are weighted by
     /// [`ORIENTATION_LENGTH_M`] against position errors.
     ///
@@ -326,7 +848,6 @@ impl SerialChain {
         iterations: usize,
     ) -> Result<PoseIk, ForesightError> {
         self.check_q(seed)?;
-        let n = self.dof();
         let l = ORIENTATION_LENGTH_M;
         let damping2 = 1e-6;
         let mut q = self.clamp(seed);
@@ -341,8 +862,7 @@ impl SerialChain {
         // the solver is stuck at a joint limit or a singular branch.
         let (mut best, mut since_best) = (f64::INFINITY, 0);
         for _ in 0..iterations {
-            let frames = self.frames(&q);
-            let tool = frames[n];
+            let (axes, tool) = self.joint_axes(&q);
             let ep = target.translation - tool.translation;
             let ew = rotation_error(tool.matrix3, target.matrix3);
             if ep.length() < 1e-7 && ew.length() < 1e-7 {
@@ -360,13 +880,16 @@ impl SerialChain {
             let ep = ep.clamp_length_max(0.1);
             let ew = ew.clamp_length_max(0.5);
             let e = [ep.x, ep.y, ep.z, l * ew.x, l * ew.y, l * ew.z];
-            // columns: [z_i x (p_tool - p_i); l * z_i]
-            let cols: Vec<[f64; 6]> = frames[..n]
+            // revolute columns [w_i x (p_tool - p_i); l * w_i], prismatic [w_i; 0]
+            let cols: Vec<[f64; 6]> = axes
                 .iter()
-                .map(|f| {
-                    let z = f.matrix3.z_axis;
-                    let v = z.cross(tool.translation - f.translation);
-                    [v.x, v.y, v.z, l * z.x, l * z.y, l * z.z]
+                .zip(&self.joints)
+                .map(|((p, w), j)| match j.kind {
+                    JointKind::Revolute => {
+                        let v = w.cross(tool.translation - *p);
+                        [v.x, v.y, v.z, l * w.x, l * w.y, l * w.z]
+                    }
+                    JointKind::Prismatic => [w.x, w.y, w.z, 0.0, 0.0, 0.0],
                 })
                 .collect();
             // dq = J^T (J J^T + damping I)^-1 e
@@ -401,6 +924,79 @@ impl SerialChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn capsule_arm() -> SerialChain {
+        let mut arm = SerialChain::six_dof_arm(DVec3::ZERO);
+        arm.capsules = (0..=6)
+            .map(|link| Capsule {
+                link,
+                link_name: String::new(),
+                a_m: DVec3::new(0.03, -0.05, 0.02 * link as f64),
+                b_m: DVec3::new(-0.12, 0.04, 0.1),
+                radius_m: 0.03 + 0.01 * link as f64,
+            })
+            .collect();
+        arm
+    }
+
+    #[test]
+    fn spheres_cover_the_capsules() {
+        let arm = capsule_arm();
+        let mut rng = robot_foresight::SplitMix64::new(3);
+        for _ in 0..50 {
+            let q: Vec<f64> = arm
+                .joints
+                .iter()
+                .map(|j| rng.uniform(j.lower, j.upper))
+                .collect();
+            let spheres = arm.collision_spheres(&q);
+            for b in arm.bodies(&q) {
+                // points on the capsule surface lie inside some sphere
+                for _ in 0..40 {
+                    let axis = b.a.lerp(b.b, rng.uniform(0.0, 1.0));
+                    let dir = DVec3::new(
+                        rng.uniform(-1.0, 1.0),
+                        rng.uniform(-1.0, 1.0),
+                        rng.uniform(-1.0, 1.0),
+                    )
+                    .normalize();
+                    let p = axis + dir * b.r;
+                    let inside = spheres
+                        .iter()
+                        .map(|s| s.center_m.distance(p) - s.radius_m)
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(inside <= 1e-9, "{inside}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reach_table_bounds_capsule_motion() {
+        for arm in [capsule_arm(), crate::tuning::panda()] {
+            let table = arm.reach_table();
+            let mut rng = robot_foresight::SplitMix64::new(4);
+            for _ in 0..2000 {
+                let a: Vec<f64> = arm
+                    .joints
+                    .iter()
+                    .map(|j| rng.uniform(j.lower, j.upper))
+                    .collect();
+                let b: Vec<f64> = a.iter().map(|x| x + rng.uniform(-0.2, 0.2)).collect();
+                let bound = |c: usize| -> f64 {
+                    table
+                        .iter()
+                        .zip(a.iter().zip(&b))
+                        .map(|(row, (x, y))| row[c] * (y - x).abs())
+                        .sum()
+                };
+                for (x, y) in arm.bodies(&a).iter().zip(arm.bodies(&b)) {
+                    assert!(x.a.distance(y.a) <= bound(x.carrier) + 1e-12);
+                    assert!(x.b.distance(y.b) <= bound(x.carrier) + 1e-12);
+                }
+            }
+        }
+    }
 
     #[test]
     fn zero_configuration_reach() {
@@ -469,7 +1065,8 @@ mod tests {
         assert!(s.len() >= 18);
         for w in s.windows(2) {
             assert!(
-                w[0].distance(w[1]) <= arm.link_radius_m + 1e-9 || w[1].distance(DVec3::ZERO) > 0.0
+                w[0].center_m.distance(w[1].center_m) <= arm.link_radius_m + 1e-9
+                    || w[1].center_m.distance(DVec3::ZERO) > 0.0
             );
         }
     }

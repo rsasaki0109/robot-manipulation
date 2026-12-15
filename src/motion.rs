@@ -37,8 +37,8 @@ impl Proposer<MotionProblem, JointTrajectory> for DirectJointProposer {
     }
 }
 
-/// Classical proposer: RRT-Connect around the static scene, randomly
-/// shortcut, then retimed around the forecast.
+/// Classical proposer: RRT-Connect around the static scene, shortcut
+/// between random points of the path, then retimed around the forecast.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RrtConnectProposer {
     /// Largest joint-space step (rad, Euclidean).
@@ -47,7 +47,9 @@ pub struct RrtConnectProposer {
     pub max_iterations: usize,
     /// Shortcut attempts.
     pub shortcut_iterations: usize,
-    /// Edge checking resolution (rad).
+    /// Largest step (rad) of the edge collision check. Edges are checked
+    /// along their whole length whatever the value (see
+    /// [`MotionProblem::segment_is_clear`]); smaller steps only add checks.
     pub check_resolution_rad: f64,
     /// Retiming settings.
     pub scaling: TimeScaling,
@@ -56,14 +58,25 @@ pub struct RrtConnectProposer {
 impl Default for RrtConnectProposer {
     fn default() -> Self {
         Self {
-            step_rad: 0.3,
+            step_rad: 1.5,
             max_iterations: 5000,
-            shortcut_iterations: 100,
+            shortcut_iterations: 40,
             check_resolution_rad: 0.05,
             scaling: TimeScaling::default(),
         }
     }
 }
+
+/// Edges that pass within this distance (m) of the static margin count as
+/// blocked in the search and the shortcuts. Proving that a grazing edge is
+/// clear takes the continuous check ever smaller steps; giving up on it
+/// costs a little path length and buys time, and leaves the planned path
+/// some room.
+const EDGE_SLACK_M: f64 = 0.002;
+/// Shortcuts that save less joint motion (rad) are not worth checking.
+const MIN_SAVING_RAD: f64 = 0.02;
+/// Shortcut ends this close (rad) to a vertex move onto it.
+const SNAP_RAD: f64 = 0.1;
 
 fn dist(a: &[f64], b: &[f64]) -> f64 {
     a.iter()
@@ -85,54 +98,32 @@ fn steer(from: &[f64], to: &[f64], step: f64) -> Vec<f64> {
 }
 
 impl RrtConnectProposer {
-    /// Whether every sample of the edge, `check_resolution_rad` apart, keeps
-    /// more than the static margin.
-    ///
-    /// Samples are skipped only where the clearance at an earlier sample
-    /// proves them clear: along the edge a sphere moves at most
-    /// `sum |b_i - a_i| * reach_i` per unit of the edge parameter
-    /// (`SerialChain::joint_reach`), so the answer is the same as checking
-    /// every sample.
+    /// Whether the whole edge keeps more than the static margin, with
+    /// `slack_m` to spare (see [`MotionProblem::segment_is_clear`]).
+    fn edge_free_with(&self, p: &MotionProblem, a: &[f64], b: &[f64], slack_m: f64) -> bool {
+        p.segment_keeps_slack(
+            a,
+            b,
+            self.scaling.static_margin_m,
+            self.check_resolution_rad,
+            slack_m,
+        )
+    }
+
+    #[cfg(test)]
     fn edge_free(&self, p: &MotionProblem, a: &[f64], b: &[f64]) -> bool {
-        let margin = self.scaling.static_margin_m;
-        if p.scene.spheres.is_empty() && p.scene.boxes.is_empty() {
-            // static clearance is infinite everywhere
-            return f64::INFINITY > margin;
-        }
-        let n = (dist(a, b) / self.check_resolution_rad).ceil().max(1.0) as usize;
-        // Bound on sphere motion between consecutive samples (m), padded
-        // against rounding.
-        let per_sample = p
-            .chain
-            .joint_reach()
-            .iter()
-            .zip(a.iter().zip(b))
-            .map(|(r, (x, y))| r * (y - x).abs())
-            .sum::<f64>()
-            / n as f64
-            * (1.0 + 1e-9)
-            + 1e-12;
-        let (mut q, mut spheres) = (a.to_vec(), Vec::with_capacity(32));
-        let mut k = 0;
-        while k <= n {
-            let u = k as f64 / n as f64;
-            for ((qi, x), y) in q.iter_mut().zip(a).zip(b) {
-                *qi = x + (y - x) * u;
-            }
-            p.chain.collision_spheres_into(&q, &mut spheres);
-            let slack = p.static_clearance_of(&spheres) - margin;
-            if slack.is_nan() || slack <= 0.0 {
-                return false;
-            }
-            // Samples k + j with j * per_sample < slack are clear too.
-            let skip = (slack / per_sample).ceil();
-            k += if skip.is_finite() && skip >= 1.0 {
-                skip.min((n + 1) as f64) as usize
-            } else {
-                1
-            };
-        }
-        true
+        self.edge_free_with(p, a, b, EDGE_SLACK_M)
+    }
+
+    /// The slack edges of `p` keep: [`EDGE_SLACK_M`], less where the start
+    /// or the goal is itself closer to contact (their own edges could not
+    /// keep it).
+    fn slack_for(&self, p: &MotionProblem) -> f64 {
+        let room = |q: &[f64]| 0.25 * (p.static_clearance(q) - self.scaling.static_margin_m);
+        EDGE_SLACK_M
+            .min(room(&p.start_q))
+            .min(room(&p.goal_q))
+            .max(1e-5)
     }
 
     /// Extends `tree` towards `target`; returns the new node index.
@@ -141,11 +132,12 @@ impl RrtConnectProposer {
         p: &MotionProblem,
         tree: &mut Vec<(Vec<f64>, usize)>,
         target: &[f64],
+        slack_m: f64,
     ) -> Option<usize> {
         let near = (0..tree.len())
             .min_by(|&i, &j| dist(&tree[i].0, target).total_cmp(&dist(&tree[j].0, target)))?;
         let q = steer(&tree[near].0, target, self.step_rad);
-        if !self.edge_free(p, &tree[near].0, &q) {
+        if !self.edge_free_with(p, &tree[near].0, &q, slack_m) {
             return None;
         }
         tree.push((q, near));
@@ -171,7 +163,8 @@ impl RrtConnectProposer {
         p: &MotionProblem,
         rng: &mut SplitMix64,
     ) -> Result<Vec<Vec<f64>>, ForesightError> {
-        if self.edge_free(p, &p.start_q, &p.goal_q) {
+        let slack = self.slack_for(p);
+        if self.edge_free_with(p, &p.start_q, &p.goal_q, slack) {
             return Ok(vec![p.start_q.clone(), p.goal_q.clone()]);
         }
         let mut a = vec![(p.start_q.clone(), 0usize)];
@@ -182,12 +175,12 @@ impl RrtConnectProposer {
                 .chain
                 .joints
                 .iter()
-                .map(|j| rng.uniform(j.lower_rad, j.upper_rad))
+                .map(|j| rng.uniform(j.lower, j.upper))
                 .collect();
-            if let Some(new) = self.extend(p, &mut a, &sample) {
+            if let Some(new) = self.extend(p, &mut a, &sample, slack) {
                 let target = a[new].0.clone();
                 // Connect: grow the other tree towards the new node.
-                while let Some(i) = self.extend(p, &mut b, &target) {
+                while let Some(i) = self.extend(p, &mut b, &target, slack) {
                     if dist(&b[i].0, &target) < 1e-9 {
                         let mut path = Self::branch(&a, new);
                         path.reverse();
@@ -195,7 +188,7 @@ impl RrtConnectProposer {
                         if !a_is_start {
                             path.reverse();
                         }
-                        return Ok(self.shortcut(p, path, rng));
+                        return Ok(self.shortcut(p, path, rng, slack));
                     }
                 }
             }
@@ -207,20 +200,74 @@ impl RrtConnectProposer {
         ))
     }
 
+    /// Random shortcuts between points anywhere on the path (not only its
+    /// vertices, which RRT-Connect leaves few of), kept when they are shorter
+    /// and clear, then a pass dropping every vertex whose neighbours see each
+    /// other.
     fn shortcut(
         &self,
         p: &MotionProblem,
         mut path: Vec<Vec<f64>>,
         rng: &mut SplitMix64,
+        slack_m: f64,
     ) -> Vec<Vec<f64>> {
         for _ in 0..self.shortcut_iterations {
             if path.len() < 3 {
                 break;
             }
-            let i = rng.index(path.len() - 2);
-            let j = i + 2 + rng.index(path.len() - i - 2);
-            if self.edge_free(p, &path[i], &path[j]) {
-                path.drain(i + 1..j);
+            // arc length at each vertex
+            let mut at = vec![0.0];
+            for w in path.windows(2) {
+                at.push(at.last().unwrap() + dist(&w[0], &w[1]));
+            }
+            let total = *at.last().unwrap();
+            let (mut t1, mut t2) = (rng.next_f64() * total, rng.next_f64() * total);
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            let seg = |t: f64| at.partition_point(|&x| x <= t).clamp(1, path.len() - 1) - 1;
+            let (i1, i2) = (seg(t1), seg(t2));
+            if i1 == i2 {
+                continue;
+            }
+            let point = |i: usize, t: f64| -> Vec<f64> {
+                let len = at[i + 1] - at[i];
+                let s = if len > 0.0 { (t - at[i]) / len } else { 0.0 };
+                path[i]
+                    .iter()
+                    .zip(&path[i + 1])
+                    .map(|(x, y)| x + (y - x) * s)
+                    .collect()
+            };
+            // snap to a vertex nearby: fewer vertices to retime and check
+            let t1 = if t1 - at[i1] < SNAP_RAD { at[i1] } else { t1 };
+            let t2 = if at[i2 + 1] - t2 < SNAP_RAD {
+                at[i2 + 1]
+            } else {
+                t2
+            };
+            let (a, b) = (point(i1, t1), point(i2, t2));
+            if dist(&a, &b) > (t2 - t1) - MIN_SAVING_RAD {
+                continue;
+            }
+            if self.edge_free_with(p, &a, &b, slack_m) {
+                let mut next = path[..=i1].to_vec();
+                if dist(&a, &path[i1]) > 1e-9 {
+                    next.push(a);
+                }
+                if dist(&b, &path[i2 + 1]) > 1e-9 {
+                    next.push(b);
+                }
+                next.extend_from_slice(&path[i2 + 1..]);
+                path = next;
+            }
+        }
+        let mut i = 1;
+        while i + 1 < path.len() {
+            if self.edge_free_with(p, &path[i - 1], &path[i + 1], slack_m) {
+                path.remove(i);
+            } else {
+                i += 1;
             }
         }
         path
@@ -380,7 +427,7 @@ impl Certifier<MotionProblem, JointTrajectory> for MotionCertifier {
             let t = (first.t_s + k as f64 * self.sample_dt_s).min(t_end);
             let Some(q) = s.q_at(t) else { break };
             p.chain.collision_spheres_into(&q, &mut spheres);
-            let clear = p.static_clearance_of(&spheres);
+            let clear = p.static_clearance_of(&q, &spheres);
             if clear <= 0.0 {
                 return reject("static collision", t);
             }
@@ -505,29 +552,30 @@ mod tests {
         p.chain
             .joints
             .iter()
-            .map(|j| rng.uniform(j.lower_rad, j.upper_rad))
+            .map(|j| rng.uniform(j.lower, j.upper))
             .collect()
     }
 
-    /// The reference: check every sample.
-    fn edge_free_exhaustive(
-        rrt: &RrtConnectProposer,
+    /// The reference: check samples `step_rad` apart.
+    fn edge_free_sampled(
         p: &MotionProblem,
         a: &[f64],
         b: &[f64],
+        margin: f64,
+        step_rad: f64,
     ) -> bool {
-        let n = (dist(a, b) / rrt.check_resolution_rad).ceil().max(1.0) as usize;
+        let n = (dist(a, b) / step_rad).ceil().max(1.0) as usize;
         (0..=n).all(|k| {
             let u = k as f64 / n as f64;
             let q: Vec<f64> = a.iter().zip(b).map(|(x, y)| x + (y - x) * u).collect();
-            p.static_clearance(&q) > rrt.scaling.static_margin_m
+            p.static_clearance(&q) > margin
         })
     }
 
     #[test]
-    fn skipping_edge_check_agrees_with_checking_every_sample() {
+    fn continuous_edge_check_is_sound_and_tight() {
         let mut rng = SplitMix64::new(7);
-        let (mut free, mut blocked) = (0, 0);
+        let (mut free, mut blocked, mut only_continuous_blocks, mut grid_misses) = (0, 0, 0, 0);
         for margin in [0.0, 0.03] {
             let rrt = RrtConnectProposer {
                 scaling: TimeScaling {
@@ -536,7 +584,7 @@ mod tests {
                 },
                 ..RrtConnectProposer::default()
             };
-            for _ in 0..40 {
+            for _ in 0..24 {
                 let p = cluttered(&mut rng);
                 for _ in 0..25 {
                     let a = random_q(&p, &mut rng);
@@ -546,13 +594,19 @@ mod tests {
                     } else {
                         a.iter().map(|x| x + rng.uniform(-0.3, 0.3)).collect()
                     };
-                    let expected = edge_free_exhaustive(&rrt, &p, &a, &b);
-                    assert_eq!(rrt.edge_free(&p, &a, &b), expected, "{a:?} -> {b:?}");
-                    if expected {
+                    let dense = edge_free_sampled(&p, &a, &b, margin, 0.004);
+                    let clear = rrt.edge_free(&p, &a, &b);
+                    // never clear where a dense sample collides
+                    assert!(!clear || dense, "{a:?} -> {b:?}");
+                    if clear {
                         free += 1;
                     } else {
                         blocked += 1;
+                        only_continuous_blocks += usize::from(dense);
                     }
+                    // what a 0.05 rad grid alone would have let through
+                    grid_misses +=
+                        usize::from(!dense && edge_free_sampled(&p, &a, &b, margin, 0.05));
                 }
             }
         }
@@ -560,29 +614,231 @@ mod tests {
             free > 200 && blocked > 200,
             "free {free}, blocked {blocked}"
         );
+        // blocked only by the 0.01 mm slack or between dense samples: rare
+        assert!(
+            only_continuous_blocks * 50 < blocked,
+            "{only_continuous_blocks} of {blocked}"
+        );
+        assert!(
+            grid_misses > 0,
+            "the sampled check this replaces missed nothing here"
+        );
     }
 
     #[test]
-    fn joint_reach_bounds_sphere_motion() {
+    fn continuous_edge_check_is_sound_with_capsules_and_self_collision() {
+        // the bundled Panda: capsules on origin-placed joints, SRDF pairs
+        let arm = Arc::new(crate::tuning::panda());
+        let scenes = crate::tuning::panda_scenes();
+        let mut rng = SplitMix64::new(9);
+        let (mut free, mut blocked, mut self_blocked) = (0, 0, 0);
+        for (k, (_, boxes)) in scenes.iter().enumerate() {
+            // with the scene and with self-collision alone
+            for boxes in [&boxes[..], &[]] {
+                for margin in [0.0, 0.01] {
+                    for _ in 0..60 {
+                        let random = |rng: &mut SplitMix64| -> Vec<f64> {
+                            arm.joints
+                                .iter()
+                                .map(|j| rng.uniform(j.lower, j.upper))
+                                .collect()
+                        };
+                        let a = random(&mut rng);
+                        let b: Vec<f64> = if rng.uniform(0.0, 1.0) < 0.5 {
+                            random(&mut rng)
+                        } else {
+                            a.iter().map(|x| x + rng.uniform(-0.4, 0.4)).collect()
+                        };
+                        let p = crate::tuning::static_problem(&arm, boxes, a.clone(), b.clone());
+                        // no step cap: only the clearance bounds decide the steps
+                        let clear = p.segment_is_clear(&a, &b, margin, 1e3);
+                        assert!(
+                            !clear || edge_free_sampled(&p, &a, &b, margin, 0.002),
+                            "scene {k}: {a:?} -> {b:?}"
+                        );
+                        if clear {
+                            free += 1;
+                        } else {
+                            blocked += 1;
+                            self_blocked += usize::from(boxes.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            free > 100 && blocked > 100 && self_blocked > 20,
+            "free {free}, blocked {blocked} (self {self_blocked})"
+        );
+    }
+
+    #[test]
+    fn motion_rates_bound_sphere_and_self_gap_motion() {
+        let arm = crate::tuning::panda();
+        let capsules_only = SerialChain {
+            hulls: Vec::new(),
+            ..arm.clone()
+        };
+        let table = arm.reach_table();
+        let mut rng = SplitMix64::new(12);
+        let (mut sa, mut ca, mut sb, mut cb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut tightest, mut hull_pairs): (f64, usize) = (0.0, 0);
+        // exact distance between the hulls of two URDF links
+        let exact = |frames: &[glam::DAffine3], (a, b): (&String, &String)| {
+            let placed = |name: &String| -> Vec<Vec<DVec3>> {
+                arm.hulls
+                    .iter()
+                    .filter(|h| &h.link_name == name)
+                    .map(|h| {
+                        h.vertices_m
+                            .iter()
+                            .map(|v| frames[h.link].transform_point3(*v))
+                            .collect()
+                    })
+                    .collect()
+            };
+            let (pa, pb) = (placed(a), placed(b));
+            let mut d = f64::INFINITY;
+            for x in &pa {
+                for y in &pb {
+                    d = d.min(crate::hull::hull_distance(x, y));
+                }
+            }
+            d
+        };
+        for _ in 0..3000 {
+            let a: Vec<f64> = arm
+                .joints
+                .iter()
+                .map(|j| rng.uniform(j.lower, j.upper))
+                .collect();
+            let b: Vec<f64> = a.iter().map(|x| x + rng.uniform(-0.1, 0.1)).collect();
+            let (rate, pair_rate) = crate::problem::motion_rates(&table, &a, &b);
+            arm.collision_spheres_with_carriers_into(&a, &mut sa, &mut ca);
+            arm.collision_spheres_with_carriers_into(&b, &mut sb, &mut cb);
+            for ((x, y), &c) in sa.iter().zip(&sb).zip(&ca) {
+                let moved = x.center_m.distance(y.center_m);
+                assert!(moved <= rate[c], "{moved} > {}", rate[c]);
+            }
+            // hull vertices move within their link's rate
+            let (fa, fb) = (arm.link_frames(&a), arm.link_frames(&b));
+            for h in &arm.hulls {
+                for v in &h.vertices_m {
+                    let moved = fa[h.link]
+                        .transform_point3(*v)
+                        .distance(fb[h.link].transform_point3(*v));
+                    assert!(moved <= rate[h.link], "{moved} > {}", rate[h.link]);
+                }
+            }
+            // capsule gaps, and hull distances where both ends use them,
+            // shrink within the pair rate
+            let (ca_gaps, cb_gaps) = (capsules_only.self_gaps(&a), capsules_only.self_gaps(&b));
+            let (ha, hb) = (arm.self_gaps(&a), arm.self_gaps(&b));
+            for k in 0..ca_gaps.len() {
+                let (ga, c1, c2) = ca_gaps[k];
+                let bound = pair_rate[c1.min(c2)][c1.max(c2)];
+                let shrunk = ga - cb_gaps[k].0;
+                assert!(shrunk <= bound, "{shrunk} > {bound} ({c1}, {c2})");
+                tightest = tightest.max(shrunk / bound);
+                // refined gaps are lower bounds of the exact hull distance
+                // of the two URDF links (or of the capsule gap), and the
+                // exact distance shrinks within the pair rate
+                let (i, j) = arm.self_collision_pairs[k];
+                let names = (&arm.capsules[i].link_name, &arm.capsules[j].link_name);
+                let (ea, eb) = (exact(&fa, names), exact(&fb, names));
+                assert!(ha[k].0 >= ga && hb[k].0 >= cb_gaps[k].0);
+                assert!(ha[k].0 <= ga.max(ea) + 1e-9, "{} > {ea}", ha[k].0);
+                assert!(hb[k].0 <= cb_gaps[k].0.max(eb) + 1e-9, "{} > {eb}", hb[k].0);
+                if ea.is_finite() && ga < crate::HULL_REFINE_M {
+                    hull_pairs += 1;
+                    let shrunk = ea - eb;
+                    assert!(shrunk <= bound, "hulls: {shrunk} > {bound} ({c1}, {c2})");
+                }
+            }
+        }
+        // the pair bound is not loose by an order of magnitude
+        assert!(tightest > 0.3, "{tightest}");
+        assert!(hull_pairs > 100, "{hull_pairs}");
+    }
+
+    #[test]
+    fn hull_refined_clearance_is_a_lower_bound() {
+        let arm = Arc::new(crate::tuning::panda());
+        let mut rng = SplitMix64::new(21);
+        let mut refined = 0;
+        for (_, boxes) in crate::tuning::panda_scenes() {
+            for _ in 0..1500 {
+                let q: Vec<f64> = arm
+                    .joints
+                    .iter()
+                    .map(|j| rng.uniform(j.lower, j.upper))
+                    .collect();
+                let p = crate::tuning::static_problem(&arm, &boxes, q.clone(), q.clone());
+                let frames = arm.link_frames(&q);
+                // exact distance from the hulls (the meshes) to the boxes
+                let mut exact = f64::INFINITY;
+                for h in &arm.hulls {
+                    let v: Vec<DVec3> = h
+                        .vertices_m
+                        .iter()
+                        .map(|x| frames[h.link].transform_point3(*x))
+                        .collect();
+                    for b in &boxes {
+                        let corners: Vec<DVec3> = (0..8)
+                            .map(|k| {
+                                DVec3::new(
+                                    if k & 1 == 0 { b.min_m.x } else { b.max_m.x },
+                                    if k & 2 == 0 { b.min_m.y } else { b.max_m.y },
+                                    if k & 4 == 0 { b.min_m.z } else { b.max_m.z },
+                                )
+                            })
+                            .collect();
+                        exact = exact.min(crate::hull::hull_distance(&v, &corners));
+                    }
+                }
+                let spheres = arm.collision_spheres(&q);
+                let capsules = spheres
+                    .iter()
+                    .map(|s| p.scene.clearance(s.center_m, s.radius_m))
+                    .fold(f64::INFINITY, f64::min);
+                // every sphere's refined clearance is at most the larger of
+                // its own and its link's exact clearance, so their minimum
+                // is at most the exact clearance of the arm
+                let clear = p.static_clearance(&q);
+                assert!(clear <= exact + 1e-9, "{clear} > {exact}");
+                if capsules <= 0.0 && clear > 0.0 {
+                    refined += 1;
+                    // freed by the hulls: they really are clear of the boxes
+                    assert!(exact > 0.0, "{clear} but the meshes touch a box");
+                }
+            }
+        }
+        assert!(refined > 20, "{refined}");
+    }
+
+    #[test]
+    fn reach_table_bounds_sphere_motion() {
         let mut rng = SplitMix64::new(11);
         let p = cluttered(&mut rng);
-        let reach = p.chain.joint_reach();
+        let table = p.chain.reach_table();
+        let (mut sa, mut ca, mut sb, mut cb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for _ in 0..2000 {
             let a = random_q(&p, &mut rng);
             let b: Vec<f64> = a.iter().map(|x| x + rng.uniform(-0.2, 0.2)).collect();
-            let bound: f64 = reach
-                .iter()
-                .zip(a.iter().zip(&b))
-                .map(|(r, (x, y))| r * (y - x).abs())
-                .sum();
-            let sa = p.chain.collision_spheres(&a);
-            let sb = p.chain.collision_spheres(&b);
-            for (x, y) in sa.iter().zip(&sb) {
-                assert!(
-                    x.distance(*y) <= bound + 1e-12,
-                    "{} > {bound}",
-                    x.distance(*y)
-                );
+            p.chain
+                .collision_spheres_with_carriers_into(&a, &mut sa, &mut ca);
+            p.chain
+                .collision_spheres_with_carriers_into(&b, &mut sb, &mut cb);
+            assert_eq!(ca, cb);
+            assert_eq!(sa, p.chain.collision_spheres(&a));
+            for ((x, y), &c) in sa.iter().zip(&sb).zip(&ca) {
+                let bound: f64 = table
+                    .iter()
+                    .zip(a.iter().zip(&b))
+                    .map(|(row, (x, y))| row[c] * (y - x).abs())
+                    .sum();
+                let moved = x.center_m.distance(y.center_m);
+                assert!(moved <= bound + 1e-12, "{moved} > {bound}");
             }
         }
     }

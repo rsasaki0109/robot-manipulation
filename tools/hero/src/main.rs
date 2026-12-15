@@ -12,6 +12,8 @@
 //! cargo run --release --manifest-path tools/hero/Cargo.toml -- montage docs/montage.gif
 //! # docs/active.gif, planned and simulated here
 //! cargo run --release --manifest-path tools/hero/Cargo.toml -- active docs/active.gif
+//! # docs/probe.gif, reactive against active grasping
+//! cargo run --release --manifest-path tools/hero/Cargo.toml -- probe docs/probe.gif
 //! # docs/conveyor.gif, simulated here with robot_manipulation::run_episode
 //! cargo run --release --manifest-path tools/hero/Cargo.toml -- conveyor docs/conveyor.gif
 //! ```
@@ -44,9 +46,10 @@ fn finish(out: &Path, frames: &[RgbImage]) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: hero TRACE OUT.gif | hero montage OUT.gif | hero active OUT.gif | hero conveyor OUT.gif";
+    let usage = "usage: hero TRACE OUT.gif | hero montage OUT.gif | hero active OUT.gif | hero probe OUT.gif | hero conveyor OUT.gif";
     match args.get(1).map(String::as_str) {
         Some("conveyor") => conveyor::run(&PathBuf::from(args.get(2).expect(usage))),
+        Some("probe") => active::run_probe(&PathBuf::from(args.get(2).expect(usage))),
         Some("active") => active::run(&PathBuf::from(args.get(2).expect(usage))),
         Some("montage") => montage::run(&PathBuf::from(args.get(2).expect(usage))),
         Some(trace) => hero::run(Path::new(trace), &PathBuf::from(args.get(2).expect(usage))),

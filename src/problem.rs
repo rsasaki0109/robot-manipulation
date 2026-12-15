@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 
-use glam::DVec3;
 use robot_foresight::{ForecastSet, ForesightError, WorldForecast};
 
-use crate::{ManipScene, SerialChain};
+use glam::{DAffine3, DVec3};
+
+use crate::hull::{Points, WarmStarts};
+use crate::{ManipScene, SerialChain, Sphere, HULL_REFINE_M};
 
 /// Plan a timed joint trajectory from `start_q` to `goal_q`.
 #[derive(Clone, Debug)]
@@ -54,13 +56,119 @@ impl MotionProblem {
         self.forecast.validate()
     }
 
-    /// Smallest static clearance (m) of the arm at `q`.
+    /// Smallest static clearance (m) of the arm at `q`: to the scene, and
+    /// to itself ([`SerialChain::self_clearance`]) when the chain has
+    /// self-collision pairs.
     #[must_use]
     pub fn static_clearance(&self, q: &[f64]) -> f64 {
-        if self.scene.spheres.is_empty() && self.scene.boxes.is_empty() {
+        if self.is_static_free() {
             return f64::INFINITY;
         }
-        self.static_clearance_of(&self.chain.collision_spheres(q))
+        self.static_clearance_of(q, &self.chain.collision_spheres(q))
+    }
+
+    /// Whether the straight joint motion `a -> b` keeps more than
+    /// `margin_m` of static clearance (scene and self) along all of it, not
+    /// only at samples.
+    ///
+    /// Conservative advancement: along the motion no point of carrier `c`
+    /// (a link's collision geometry) moves faster than
+    /// `rate_c = sum |b_i - a_i| * reach[i][c]` per unit of the motion
+    /// parameter (`SerialChain::reach_table`). A sphere `margin + s` clear of
+    /// the scene therefore stays clear for the next `s / rate_c` of the
+    /// motion. Joints before both carriers of a self-collision pair move
+    /// it rigidly, so a pair with gap `2 margin + g` stays clear for the
+    /// next `g / rate`, its `rate` summing only the joints `c1..c2` between
+    /// its carriers (the higher carrier's speed in the lower one's frame).
+    /// The check jumps by the smallest of these. Steps are at most `max_step_rad` of joint motion. Motions that
+    /// pass within 0.01 mm of the margin count as blocked.
+    #[must_use]
+    pub fn segment_is_clear(&self, a: &[f64], b: &[f64], margin_m: f64, max_step_rad: f64) -> bool {
+        self.segment_keeps_slack(a, b, margin_m, max_step_rad, 1e-5)
+    }
+
+    /// [`Self::segment_is_clear`], counting as blocked every motion that
+    /// passes within `min_slack_m` of the margin. A larger `min_slack_m`
+    /// rejects grazing motions after a few steps instead of advancing ever
+    /// more slowly towards contact.
+    pub(crate) fn segment_keeps_slack(
+        &self,
+        a: &[f64],
+        b: &[f64],
+        margin_m: f64,
+        max_step_rad: f64,
+        min_slack_m: f64,
+    ) -> bool {
+        if self.is_static_free() {
+            return f64::INFINITY > margin_m;
+        }
+        let length = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (y - x) * (y - x))
+            .sum::<f64>()
+            .sqrt();
+        let (rate, pair_rate) = motion_rates(&self.chain.reach_table(), a, b);
+        let max_du = if length > 0.0 {
+            (max_step_rad / length).max(1e-9)
+        } else {
+            1.0
+        };
+        let (mut q, mut spheres, mut on) =
+            (a.to_vec(), Vec::with_capacity(64), Vec::with_capacity(64));
+        let mut warm = WarmStarts::default();
+        // the largest safe step from u, or None when u itself is too close
+        let mut step_at = |u: f64, q: &mut Vec<f64>| -> Option<f64> {
+            for ((qi, x), y) in q.iter_mut().zip(a).zip(b) {
+                *qi = x + (y - x) * u;
+            }
+            self.chain
+                .collision_spheres_with_carriers_into(q, &mut spheres, &mut on);
+            let mut du = max_du;
+            let mut hulls = HullClearance::default();
+            for (s, &c) in spheres.iter().zip(&on) {
+                let mut slack = self.scene.clearance(s.center_m, s.radius_m) - margin_m;
+                if slack < HULL_REFINE_M && self.refines_with_hulls() {
+                    slack = slack.max(hulls.of(self, q, c, &mut warm) - margin_m);
+                }
+                if slack.is_nan() || slack <= min_slack_m {
+                    return None;
+                }
+                du = du.min(slack / rate[c]);
+            }
+            for (gap, c1, c2) in self.chain.self_gaps_warm(q, &mut warm) {
+                let slack = gap - 2.0 * margin_m;
+                if slack.is_nan() || slack <= 2.0 * min_slack_m {
+                    return None;
+                }
+                du = du.min(slack / pair_rate[c1.min(c2)][c1.max(c2)]);
+            }
+            Some(du)
+        };
+        // A blocked motion is usually blocked in the middle: look there
+        // first (any point that collides decides the answer).
+        for u in [0.5, 0.25, 0.75] {
+            if step_at(u, &mut q).is_none() {
+                return false;
+            }
+        }
+        let mut u = 0.0;
+        loop {
+            let Some(du) = step_at(u, &mut q) else {
+                return false;
+            };
+            if u >= 1.0 {
+                return true;
+            }
+            u = (u + du).min(1.0);
+        }
+    }
+
+    /// Nothing static to hit: no scene and no self-collision pairs.
+    pub(crate) fn is_static_free(&self) -> bool {
+        self.scene.spheres.is_empty()
+            && self.scene.boxes.is_empty()
+            && self.chain.self_collision_pairs.is_empty()
     }
 
     /// Largest per-sphere collision probability of the arm at `q`, `t_s`.
@@ -81,33 +189,109 @@ impl MotionProblem {
         self.agent_clearance_of(&self.chain.collision_spheres(q), t_s)
     }
 
-    /// [`Self::static_clearance`] of precomputed collision spheres.
-    pub(crate) fn static_clearance_of(&self, spheres: &[DVec3]) -> f64 {
-        spheres
+    /// [`Self::static_clearance`] at `q` with its collision spheres
+    /// precomputed.
+    pub(crate) fn static_clearance_of(&self, q: &[f64], spheres: &[Sphere]) -> f64 {
+        let scene = spheres
             .iter()
-            .map(|p| self.scene.clearance(*p, self.chain.link_radius_m))
-            .fold(f64::INFINITY, f64::min)
+            .map(|s| self.scene.clearance(s.center_m, s.radius_m))
+            .fold(f64::INFINITY, f64::min);
+        let scene = if scene < HULL_REFINE_M && self.refines_with_hulls() {
+            // each sphere's clearance, or its link's hull clearance if larger
+            let (mut spheres, mut on) = (Vec::new(), Vec::new());
+            self.chain
+                .collision_spheres_with_carriers_into(q, &mut spheres, &mut on);
+            let (mut hulls, mut warm) = (HullClearance::default(), WarmStarts::default());
+            spheres
+                .iter()
+                .zip(&on)
+                .map(|(s, &c)| {
+                    let clear = self.scene.clearance(s.center_m, s.radius_m);
+                    if clear < HULL_REFINE_M {
+                        clear.max(hulls.of(self, q, c, &mut warm))
+                    } else {
+                        clear
+                    }
+                })
+                .fold(f64::INFINITY, f64::min)
+        } else {
+            scene
+        };
+        scene.min(self.chain.self_clearance(q))
+    }
+
+    /// Whether [`SerialChain::hulls`] refine the capsules' checks.
+    fn refines_with_hulls(&self) -> bool {
+        !self.chain.hulls.is_empty() && !self.chain.capsules.is_empty()
+    }
+
+    /// A lower bound on the distance (m) from the [`SerialChain::hulls`] of
+    /// carrier `link` (see `SerialChain::reach_table`) to the scene, with
+    /// the links placed by `frames`: negative infinity for a link without
+    /// hulls, zero on contact. Less 1 µm for the rounding of stored
+    /// vertices. Obstacles beyond the hull's bounding sphere by
+    /// [`HULL_REFINE_M`] are bounded through that sphere.
+    fn link_scene_clearance(&self, frames: &[DAffine3], link: usize, warm: &mut WarmStarts) -> f64 {
+        // warm-start keys of obstacles: past every hull index
+        const OBSTACLE: usize = 1 << 32;
+        let hulls = &self.chain.hulls;
+        let mut out = f64::NEG_INFINITY;
+        for k in (0..hulls.len()).filter(|&k| hulls[k].link == link) {
+            let (c, r) = hulls[k].bounding_sphere();
+            let c = frames[link].transform_point3(c);
+            let placed = warm.place(hulls, k, frames[link]);
+            let mut exact = |far: f64, obstacle: usize, target: &[DVec3]| {
+                if far >= HULL_REFINE_M {
+                    return far;
+                }
+                warm.distance((k, OBSTACLE + obstacle), &placed, k, &Points(target), None)
+                    .max(far)
+            };
+            let mut d = f64::INFINITY;
+            for (i, b) in self.scene.boxes.iter().enumerate() {
+                let corners: [DVec3; 8] = std::array::from_fn(|k| {
+                    DVec3::new(
+                        if k & 1 == 0 { b.min_m.x } else { b.max_m.x },
+                        if k & 2 == 0 { b.min_m.y } else { b.max_m.y },
+                        if k & 4 == 0 { b.min_m.z } else { b.max_m.z },
+                    )
+                });
+                d = d.min(exact(b.distance(c) - r, i, &corners));
+            }
+            let first_sphere = self.scene.boxes.len();
+            for (i, s) in self.scene.spheres.iter().enumerate() {
+                let far = s.center_m.distance(c) - r - s.radius_m;
+                d = d.min(exact(far + s.radius_m, first_sphere + i, &[s.center_m]) - s.radius_m);
+            }
+            // the link's clearance is its closest hull's
+            out = if out == f64::NEG_INFINITY {
+                d - 1e-6
+            } else {
+                out.min(d - 1e-6)
+            };
+        }
+        out
     }
 
     /// [`Self::risk`] of precomputed collision spheres.
-    pub(crate) fn risk_of(&self, spheres: &[DVec3], t_s: f64) -> f64 {
+    pub(crate) fn risk_of(&self, spheres: &[Sphere], t_s: f64) -> f64 {
         if self.forecast.agents.is_empty() {
             return 0.0;
         }
         spheres
             .iter()
-            .map(|p| {
+            .map(|s| {
                 self.forecast
-                    .collision_probability(*p, self.chain.link_radius_m, t_s)
+                    .collision_probability(s.center_m, s.radius_m, t_s)
             })
             .fold(0.0, f64::max)
     }
 
     /// [`Self::agent_clearance`] of precomputed collision spheres.
-    pub(crate) fn agent_clearance_of(&self, spheres: &[DVec3], t_s: f64) -> f64 {
+    pub(crate) fn agent_clearance_of(&self, spheres: &[Sphere], t_s: f64) -> f64 {
         spheres
             .iter()
-            .map(|p| self.forecast.clearance(*p, self.chain.link_radius_m, t_s))
+            .map(|s| self.forecast.clearance(s.center_m, s.radius_m, t_s))
             .fold(f64::INFINITY, f64::min)
     }
 
@@ -118,7 +302,52 @@ impl MotionProblem {
             .joints
             .iter()
             .zip(from.iter().zip(to))
-            .map(|(j, (a, b))| (b - a).abs() / j.max_velocity_radps)
+            .map(|(j, (a, b))| (b - a).abs() / j.max_velocity)
             .fold(0.0, f64::max)
+    }
+}
+
+/// Bounds for the straight joint motion `a -> b` over a unit of its
+/// parameter, from [`SerialChain::reach_table`]: how far any point of each
+/// carrier moves, and for carriers `lo < hi` how far any point of `hi` moves
+/// in the frame of `lo` (joints before both move them rigidly together).
+pub(crate) fn motion_rates(table: &[Vec<f64>], a: &[f64], b: &[f64]) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let carriers = table.first().map_or(0, Vec::len);
+    let sum = |c: usize, joints: std::ops::Range<usize>| {
+        table[joints.clone()]
+            .iter()
+            .zip(&a[joints.clone()])
+            .zip(&b[joints])
+            .map(|((row, x), y)| row[c] * (y - x).abs())
+            .sum::<f64>()
+            * (1.0 + 1e-9)
+            + 1e-12
+    };
+    let rate = (0..carriers).map(|c| sum(c, 0..table.len())).collect();
+    let pair_rate = (0..carriers)
+        .map(|lo| {
+            (0..carriers)
+                .map(|hi| sum(hi, lo.min(hi)..hi.min(table.len())))
+                .collect()
+        })
+        .collect();
+    (rate, pair_rate)
+}
+
+/// [`MotionProblem::link_scene_clearance`] at one configuration, computed
+/// per link on demand.
+#[derive(Default)]
+struct HullClearance {
+    frames: Option<Vec<DAffine3>>,
+    links: Vec<Option<f64>>,
+}
+
+impl HullClearance {
+    fn of(&mut self, p: &MotionProblem, q: &[f64], link: usize, warm: &mut WarmStarts) -> f64 {
+        let frames = self.frames.get_or_insert_with(|| p.chain.link_frames(q));
+        if self.links.len() < frames.len() {
+            self.links.resize(frames.len(), None);
+        }
+        *self.links[link].get_or_insert_with(|| p.link_scene_clearance(frames, link, warm))
     }
 }

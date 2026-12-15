@@ -16,10 +16,23 @@ A motion planner that treats the workspace as static has two options when a
 person reaches into it: stop, or replan from scratch. `robot_manipulation`
 plans against the person's forecast instead:
 
-- `SerialChain`: a DH revolute arm with forward kinematics, link collision
-  spheres and damped-least-squares position and full-pose IK.
+- `SerialChain`: a serial arm of revolute and prismatic joints, from DH
+  parameters or URDF (`SerialChain::from_urdf`), with forward kinematics,
+  capsule collision geometry (from URDF collision primitives, or a sphere
+  chain along the links), optional exact convex hulls that decide near
+  contact (`SerialChain::from_urdf_with_hulls`; GJK lower bounds against
+  the arm itself and the scene), self-collision checking (pairs from an
+  SRDF, as MoveIt does, or sampled) and damped-least-squares position and
+  full-pose IK. `assets/panda_arm.urdf` is a Franka Panda whose capsules
+  contain MoveIt's collision meshes, and `assets/panda_hulls.txt` those
+  meshes themselves (they are convex); `tests/urdf.rs` checks its
+  kinematics against Franka's published DH parameters (to 1e-12) and plans
+  around a self-collision.
 - `MotionProblem`: a static `ManipScene` plus a `robot_foresight::ForecastSet`
-  of predicted agents (hands, people, other arms).
+  of predicted agents (hands, people, other arms). `segment_is_clear` checks
+  a straight joint motion against the scene and the arm itself along its
+  whole length, not at samples (conservative advancement with per-link
+  motion bounds); planner edges and retimed paths go through it.
 - `time_scale_path`: path-velocity decomposition. Any geometric joint path is
   retimed by a search over (path position, time), so the arm slows, waits and
   resumes around the predicted motion. Every motion proposer reuses it.
@@ -34,7 +47,10 @@ plans against the person's forecast instead:
   to lift it; `grasp_outcome` is the quasi-static contact model (a finger
   lands on the top face, the jaws close on air, the bar slips or holds), and
   each outcome is an observation (`observe_over`, `observe_clear`,
-  `observe_jaws_aligned`, `observe_wrist_torque`).
+  `observe_jaws_aligned`, `observe_wrist_torque`). `choose_action` probes
+  before it grasps: it touches the bar or hefts it (`ManipAction`), picking
+  the probe expected to raise the best grasp's success probability most,
+  and grasps once that probability is high.
 - Moving while perceiving: `run_episode` picks a box off a conveyor with a
   wrist camera (`WristCamera`: rate, latency, range-dependent noise), a
   Kalman filter that fuses delayed frames at their capture time and predicts
@@ -44,6 +60,9 @@ plans against the person's forecast instead:
   look, then running one open-loop plan (`StopAndGo`).
 - `default_motion_pipeline` and `default_grasp_pipeline` assemble the
   classical stages of a `robot_foresight::HybridPipeline`.
+- `tuning` and the `robot-manipulation-mcp` server (feature `mcp`): tunable
+  parameters and deterministic train/test benchmark suites, for an AI agent
+  to tune (see [Tuning with an agent](#tuning-with-an-agent)).
 
 ## Showcase
 
@@ -55,15 +74,30 @@ plans against the person's forecast instead:
   <br><sub>Every pose is planner output, rendered with the Robot Native Engine. Scenes 1, 3 and 4 plan against the floor, the mount and the table drawn with them. In scene 4 only the final approach, where the gripper meets the object, ignores the object.</sub>
 </p>
 
-### Active grasping
+### Active manipulation
 
 <p align="center">
   <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/active.png">
-    <img src="docs/active.gif" alt="The camera's estimate of a bar is about 3 cm off and its steel-headed end is heavy. Attempt 1 (P 18%) lands a finger on the top face; the touch narrows the belief across the bar from 2.2 to 1.0 cm. Attempt 2 (P 30%) closes on the bar, which squares it up, but the bar turns in the grip when lifted; the wrist torque puts the centre of mass 7.8 cm from the grip. Attempt 3 grasps over it and lifts the bar" width="900">
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/probe.png">
+    <img src="docs/probe.gif" alt="Split view of the same bar, whose camera estimate is about 3 cm off and whose steel-headed end is heavy, from the same starting belief. Left, reactive: grasp 1 lands a finger on the top face, grasp 2 closes on the bar but it turns in the grip, grasp 3 lifts it: two failed grasps. Right, active: it touches beside the believed bar and finds nothing, touches again, hefts the bar 2 cm to read the wrist torque and sets it down, then grasps over the centre of mass once and lifts it: no failed grasp, but it finishes about 2 s later. A closing card gives the 200-bar statistics" width="900">
   </picture>
-  <br><sub>The camera's estimate is off and the weight is hidden. Each grasp is the belief's most likely to succeed; what it does comes from the contact model applied to the hidden true state, and the belief learns only what the gripper would feel. Blue dots: possible bar centres; orange: possible centres of mass.</sub>
+  <br><sub>Both panels start from the same belief over the bar's pose and centre of mass. Left grasps where success is likeliest and learns only from its failures. Right runs <code>ObjectBelief::choose_action</code>: each touch or heft is the probe expected to raise the chance of a good grasp most, and it grasps once that chance is 90 %. Every reading is <code>action_reading</code> on the hidden true state. Red dot: a touch that met the bar; grey: one that went past it. Blue dots: possible bar centres; orange: possible centres of mass.</sub>
 </p>
+
+`cargo run --release --example active_probe` over 200 random bars (position
+±2.2 × 1.5 cm, yaw ±0.12 rad, centre of mass ±6 cm, at most 12 actions):
+
+| policy | lifted | lifted on the 1st grasp | failed grasps per bar | probes per bar | actions per bar |
+|---|---|---|---|---|---|
+| one-shot | 18.0 % | 18.0 % | 0.82 | 0 | 1.00 |
+| reactive | 100 % | 18.0 % | 1.19 | 0 | 2.19 |
+| active | 99.5 % | 94.5 % | 0.12 | 3.25 | 4.36 |
+
+Probing first trades failed grasps for more, gentler actions: the active
+policy takes twice as many actions, and in the video it lifts the bar about
+2 s later than the reactive one. It pays off where a failed grasp costs
+more than a touch (a bar that is dropped, knocked over or damaged), which
+this model does not price.
 
 The world here is the same simplified model the planner scores with, not
 a physics engine: the video shows the belief loop, not sim-to-real
@@ -123,12 +157,12 @@ same trace, and encodes the GIF and a still poster:
 cargo run --example arm_shared_workspace -- --trace > target/hero-trace.jsonl
 cargo run --release --manifest-path tools/hero/Cargo.toml -- target/hero-trace.jsonl docs/hero.gif
 cargo run --release --manifest-path tools/hero/Cargo.toml -- montage docs/montage.gif
-cargo run --release --manifest-path tools/hero/Cargo.toml -- active docs/active.gif
+cargo run --release --manifest-path tools/hero/Cargo.toml -- probe docs/probe.gif
 cargo run --release --manifest-path tools/hero/Cargo.toml -- conveyor docs/conveyor.gif
 ```
 
-The montage and the active-grasping video plan and simulate their scenes in
-the tool itself (`tools/hero/src/montage.rs`, `tools/hero/src/active.rs`);
+The montage and the active-manipulation video plan and simulate their scenes in
+the tool itself (`tools/hero/src/montage.rs`, `tools/hero/src/active.rs`, `tools/hero/src/active/probe.rs`);
 the conveyor video renders two `run_episode` runs (`tools/hero/src/conveyor.rs`).
 
 No GPU is needed: Mesa's lavapipe Vulkan driver (`mesa-vulkan-drivers`)
@@ -149,15 +183,136 @@ cargo bench --bench planning
 `benches/planning.rs` times the example's swing past a resting hand
 (`shared_workspace`, where retiming around the forecast dominates) and a post
 that forces RRT-Connect to search (`post`). On one cloud CPU core the full
-motion pipeline takes about 2.5 ms and 0.56 ms respectively; the grasp
+motion pipeline takes about 2.5 ms and 0.3 ms respectively; the grasp
 pipeline, which solves full-pose IK for each candidate, about 0.8 ms.
 
-Dependencies: `robot_foresight`, `glam`, `serde`.
+Dependencies: `robot_foresight`, `glam`, `serde`, `roxmltree`.
+
+## Against MoveIt 2
+
+`bench/moveit` plans the same Franka Panda queries with this crate and with
+MoveIt 2 (ROS 2 Jazzy, OMPL RRTConnect, `moveit_resources_panda`), in three
+scenes (no obstacles, a table with a post, a bookcase), and checks every
+returned path with MoveIt's own collision checker on the Panda's meshes
+(waypoints interpolated at 0.01 rad). One machine, single-threaded, one run.
+
+The collision models agree: on 3000 random configurations (1000 per scene)
+this crate and MoveIt give the same verdict on every one. Capsules are the
+quick first test and the Panda's convex collision meshes decide near
+contact, so nothing MoveIt calls colliding is free here and nothing it
+calls free is lost.
+
+Queries sampled free in MoveIt's model (300):
+
+| | solved | median | p95 | median path | collision-free paths |
+|---|---|---|---|---|---|
+| robot_manipulation | 300/300 | 2.6 ms | 21 ms | 5.30 rad | 300/300 |
+| MoveIt 2 | 286/300 | 14.5 ms (own `planning_time` 11.7 ms) | 24 ms | 5.37 rad | 277/286 |
+
+Queries sampled free in an earlier, capsule-only version of this crate's
+model (300, all free for MoveIt):
+
+| | solved | median | p95 | median path | collision-free paths |
+|---|---|---|---|---|---|
+| robot_manipulation | 300/300 | 2.2 ms | 19 ms | 5.09 rad | 300/300 |
+| MoveIt 2 | 292/300 | 11.3 ms (own `planning_time` 6.9 ms) | 23 ms | 5.09 rad | 286/292 |
+
+MoveIt's failures are trajectories its own `ValidateSolution` rejected, and
+its colliding paths are ones that check passed: both come from collisions
+between the discretely checked states of OMPL and the time-parameterized
+trajectory. Every path this crate returned was free in MoveIt's own check,
+because edges and retimed paths are checked continuously, not at samples.
+
+The queries the straight joint path cannot solve are where the planners
+differ. Compared on the ones both solved (three runs of this crate, against
+MoveIt's one):
+
+| blocked queries | both solved | median | p95 | median path |
+|---|---|---|---|---|
+| first set: robot_manipulation | 47 | 11.4–12.8 ms | 26–29 ms | 6.40 rad |
+| first set: MoveIt 2 | 47 | 18.7 ms | 30 ms | 6.49 rad |
+| MoveIt-free set: robot_manipulation | 66 | 14.3–14.7 ms | 27 ms | 6.64 rad |
+| MoveIt-free set: MoveIt 2 | 66 | 20.1 ms | 29 ms | 6.73 rad |
+
+On all 55 and 80 blocked queries, including the 8 and 14 MoveIt does not
+solve, this crate solves every one, with a p95 of 30–34 ms and 28 ms. The
+paths are short because shortcuts run between random points anywhere on
+the path, not only between its vertices (RRT-Connect with a 1.5 rad step
+leaves three or four), and they are quick to find because edges that pass
+within 2 mm of an obstacle count as blocked instead of being chased to
+contact (less where the start or goal is closer than that).
+
+The margins on the blocked queries are small: about 1.5 % shorter paths and
+1–4 ms lower p95, from one machine. Durations are not compared (velocity
+limits only here, velocity and acceleration in MoveIt). Setup and caveats:
+`bench/moveit/README.md`.
+
+## Tuning with an agent
+
+`robot-manipulation-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server over stdio. An agent such as Claude Code reads the parameters, sets
+them, scores them on a benchmark suite and keeps the history:
+
+```bash
+cargo build --release --features mcp
+claude mcp add robot-manipulation -- target/release/robot-manipulation-mcp --log tuning.jsonl
+```
+
+| tool | does |
+|---|---|
+| `list_suites` | the suites and what their metrics mean |
+| `get_parameters` | name, description, bounds, default and current value of each |
+| `set_parameters` / `reset_parameters` | change them (bounds enforced, integers rounded) |
+| `evaluate` | score the current values on the `train` or `test` split |
+| `get_history` | every evaluation with its parameters and metrics |
+
+Two suites, deterministic except for timings:
+
+- `panda_planning`: the Panda in the three scenes above, random collision-free
+  queries; planner, retiming and certifier parameters. Metrics: solved rate,
+  median and p95 planning time, path length, duration, and paths that
+  collide when re-checked every 0.005 rad and 2 ms (must stay 0).
+- `conveyor`: the conveyor pick of the showcase with a wobbling belt; filter,
+  MPC, servo and grasp parameters. Metrics: success rate, time to grasp,
+  failed grasps, and RMS and peak joint acceleration (so a faster setting
+  cannot hide that it drives the arm harder).
+
+The agent tunes on `train` and confirms on `test`. One session (Claude Code
+as the agent, 150 queries per scene, 200 episodes; the planning rows predate
+the convex hulls and the point-to-point shortcuts):
+
+| suite | setting | split | result |
+|---|---|---|---|
+| `panda_planning` | defaults | test | solved 99.6 %, median 1.5 ms, p95 23.5 ms, 0 colliding |
+| | `rrt.step_rad` 0.3 → 1.5 | test | solved 99.8 %, median 1.5 ms, p95 8.7 ms, 0 colliding, path +2.4 %, duration 1.5 → 1.6 s |
+| `conveyor` | defaults | test | 200/200, grasp 1.69 s, joint accel RMS 8.7 / peak 18.4 rad/s² |
+| | `mpc.effort_weight` 1e-4 → 0, `servo.control_hz` 500 → 1000 | test | 200/200, grasp 1.45 s, RMS 5.1 / peak 15.2 rad/s² |
+
+Settings that only helped on `train` (a 0.05 s retiming step, more shortcut
+attempts) were dropped. Dropping the MPC effort weight alone is 10 % faster
+but drives the arm harder (peak 24 rad/s²); with the faster servo it is both
+faster and gentler. 750 Hz scores the same as 1000 Hz because the servo runs
+on the simulation's 1 ms tick.
+
+The held-out split also found a bug, not just a setting: with the defaults,
+2 of 450 test paths collided when re-checked densely. Planner edges had been
+checked at samples 0.05 rad apart, and the retimed path only at its samples.
+Both now use `MotionProblem::segment_is_clear`, which bounds how fast each
+link (and, for a self-collision pair, each link relative to the other) can
+move and certifies the whole motion; the first version cost over 10x in planning
+time, the per-link bounds brought it back to about where it was.
 
 ## Limits
 
 - IK is local (damped least squares from a seed, with seeded restarts in
-  `ReachabilityCertifier`); no self-collision checking.
+  `ReachabilityCertifier`).
+- Collision geometry is capsules (or a sphere chain along the links) and
+  convex hulls; URDF `<collision>` meshes are not read: capsules are fitted
+  around them and hulls taken of them offline (`bench/moveit/fit_capsules.py`,
+  `fit_hulls.py`). Non-convex meshes would need a convex decomposition.
+  Agents (forecast hands and people) are checked against the capsules only.
+- URDF: one serial base-to-tip path; mimic, floating and planar joints are
+  rejected; joints off that path (such as the Panda's fingers) are fixed.
 - The collision-probability model assumes isotropic Gaussian error and
   independent agents.
 

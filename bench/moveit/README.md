@@ -1,0 +1,86 @@
+# Panda benchmark against MoveIt 2
+
+Plans the same Franka Panda queries with `robot_manipulation` and with
+MoveIt 2 (ROS 2 Jazzy, OMPL RRTConnect, the `moveit_resources_panda`
+configuration), then checks every returned path with MoveIt's own collision
+checker on the Panda's collision meshes.
+
+## Setup
+
+Ubuntu 24.04 with ROS 2 Jazzy:
+
+```bash
+sudo apt install ros-jazzy-moveit-py ros-jazzy-moveit-resources-panda-moveit-config \
+  ros-jazzy-moveit-planners-ompl ros-jazzy-moveit-configs-utils
+source /opt/ros/jazzy/setup.bash
+```
+
+## Run
+
+```bash
+mkdir -p target/bench
+cargo run --release --example panda_bench -- queries target/bench/queries.json 100
+python3.12 bench/moveit/moveit_bench.py filter target/bench/queries.json
+cargo run --release --example panda_bench -- plan target/bench/queries.json target/bench/ours.json
+python3.12 bench/moveit/moveit_bench.py plan target/bench/queries.json target/bench/moveit.json
+python3.12 bench/moveit/moveit_bench.py validate target/bench/queries.json target/bench/ours.json
+python3.12 bench/moveit/moveit_bench.py validate target/bench/queries.json target/bench/moveit.json
+python3 bench/moveit/summary.py target/bench/queries.json target/bench/ours.json target/bench/moveit.json
+```
+
+Free-space agreement of the two collision models, and a second query set
+sampled free in MoveIt's model (plan, validate and summarize it as above,
+with `--no-blocked` for `summary.py`):
+
+```bash
+cargo run --release --example panda_bench -- states target/bench/states.json 1000
+python3.12 bench/moveit/moveit_bench.py states target/bench/states.json target/bench/queries.json
+python3.12 bench/moveit/moveit_bench.py moveit-queries target/bench/states.json \
+  target/bench/queries.json target/bench/mq.json
+```
+
+Refit the capsules (prints URDF `<collision>` elements; a few minutes) and
+retake the hulls (needs scipy, e.g. in a virtualenv with system packages):
+
+```bash
+python3.12 bench/moveit/fit_capsules.py
+cd bench/moveit && python3.12 fit_hulls.py > ../../assets/panda_hulls.txt
+```
+
+## What is compared
+
+- Scenes (`examples/panda_bench.rs`): no obstacles; a table with a post in
+  front of the arm; a three-shelf bookcase on the table.
+- Queries: 100 random start/goal pairs per scene, collision-free in this
+  crate's model, minus the few MoveIt reports in collision (`filter`).
+- `robot_manipulation`: `default_motion_pipeline` (straight joint path and
+  RRT-Connect with shortcutting, retimed at the velocity limits and checked
+  by `MotionCertifier`). Collision model: the capsules in
+  `assets/panda_arm.urdf`, fitted around MoveIt's collision meshes by
+  `fit_capsules.py` (every mesh triangle lies inside one capsule), the
+  convex hulls of those meshes in `assets/panda_hulls.txt` (`fit_hulls.py`;
+  the meshes are convex, so the hulls are the meshes), which decide near
+  contact, and the self-collision exceptions of MoveIt's SRDF
+  (`assets/panda.srdf`).
+- MoveIt 2: `MoveItPy` `plan()` with `RRTConnectkConfigDefault`, 5 s
+  timeout, one attempt, the configuration's default request and response
+  adapters (time-optimal parameterization, solution validation). Collision
+  model: FCL on the collision meshes.
+- Time: wall time of one planning call, both in the same process-local,
+  single-threaded setting on one machine. MoveIt's own `planning_time` is
+  reported too.
+- Validity: every returned path, linearly interpolated between its
+  waypoints at 0.01 rad, checked with MoveIt's `is_state_colliding`.
+
+## Caveats
+
+- The collision models agree on all 3000 random states of `states`
+  (the hulls are MoveIt's meshes), but they are not identical: this crate
+  keeps 10 µm of slack and rounds hull vertices to 1 µm, so states closer
+  than that to contact can differ. The first query set was sampled free in
+  an earlier capsule-only model (so it avoids states near the wrist); the
+  second (`moveit-queries`) is sampled free in MoveIt's.
+- The trajectories are timed differently (velocity limits only here;
+  velocity and acceleration limits in MoveIt), so durations are not
+  compared; path lengths are.
+- One run of a randomized planner on one machine.

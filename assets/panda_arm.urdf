@@ -1,0 +1,97 @@
+<?xml version="1.0"?>
+<!--
+  Kinematics of the Franka Emika Panda arm and hand: joint origins, axes
+  and limits as given in Franka's documentation and franka_description
+  (Apache-2.0). Collision geometry: capsules (written as cylinders, which
+  robot_manipulation reads as the capsule around the axis) such that every
+  triangle of the collision meshes of moveit_resources_panda_description lies
+  inside one of them, the hand with both fingers closed; fitted by
+  bench/moveit/fit_capsules.py.
+-->
+<robot name="panda">
+  <link name="panda_link0">
+    <collision><origin xyz="-0.0285 0.0002 0.0331" rpy="0 2.1450 3.1125"/><geometry><cylinder radius="0.1045" length="0.0691"/></geometry></collision>
+  </link>
+  <link name="panda_link1">
+    <collision><origin xyz="0.0003 -0.0285 -0.0691" rpy="0 2.8038 1.5626"/><geometry><cylinder radius="0.0760" length="0.1562"/></geometry></collision>
+  </link>
+  <link name="panda_link2">
+    <collision><origin xyz="0.0013 -0.0795 0.0217" rpy="0 1.6759 -1.5789"/><geometry><cylinder radius="0.0716" length="0.1818"/></geometry></collision>
+    <collision><origin xyz="-0.0013 -0.0807 0.0545" rpy="0 1.2628 1.5578"/><geometry><cylinder radius="0.0541" length="0.1759"/></geometry></collision>
+  </link>
+  <link name="panda_link3">
+    <collision><origin xyz="0.0413 0.0226 -0.0412" rpy="0 2.2869 -2.7067"/><geometry><cylinder radius="0.0701" length="0.1264"/></geometry></collision>
+  </link>
+  <link name="panda_link4">
+    <collision><origin xyz="-0.0677 0.0657 0.0097" rpy="0 2.0337 2.4528"/><geometry><cylinder radius="0.0720" length="0.0508"/></geometry></collision>
+    <collision><origin xyz="-0.0164 0.0173 0.0343" rpy="0 2.0604 2.3340"/><geometry><cylinder radius="0.0723" length="0.0589"/></geometry></collision>
+  </link>
+  <link name="panda_link5">
+    <collision><origin xyz="0.0010 0.0237 -0.1624" rpy="0 0.3898 1.6092"/><geometry><cylinder radius="0.0721" length="0.1158"/></geometry></collision>
+    <collision><origin xyz="0.0015 0.0699 -0.0910" rpy="0 2.4262 -1.6746"/><geometry><cylinder radius="0.0565" length="0.0570"/></geometry></collision>
+    <collision><origin xyz="-0.0005 0.0482 -0.0329" rpy="0 2.6166 -1.5242"/><geometry><cylinder radius="0.0712" length="0.0768"/></geometry></collision>
+  </link>
+  <link name="panda_link6">
+    <collision><origin xyz="0.0144 0.0015 0.0074" rpy="0 1.6607 0.6350"/><geometry><cylinder radius="0.0607" length="0.0208"/></geometry></collision>
+    <collision><origin xyz="0.0723 0.0038 0.0007" rpy="0 0.0000 0.0000"/><geometry><cylinder radius="0.0814" length="0.0000"/></geometry></collision>
+  </link>
+  <link name="panda_link7">
+    <collision><origin xyz="0.0086 0.0092 0.0751" rpy="0 1.5054 0.8200"/><geometry><cylinder radius="0.0494" length="0.0394"/></geometry></collision>
+    <collision><origin xyz="0.0491 0.0411 0.0810" rpy="0 1.6281 2.2210"/><geometry><cylinder radius="0.0262" length="0.0429"/></geometry></collision>
+  </link>
+  <link name="panda_link8"/>
+  <link name="panda_hand">
+    <collision><origin xyz="-0.0022 -0.0304 0.0808" rpy="0 1.7540 -1.5561"/><geometry><cylinder radius="0.0292" length="0.0819"/></geometry></collision>
+    <collision><origin xyz="-0.0010 0.0074 0.0167" rpy="0 1.4922 1.5511"/><geometry><cylinder radius="0.0384" length="0.1712"/></geometry></collision>
+    <collision><origin xyz="-0.0018 -0.0030 0.0487" rpy="0 1.6530 -1.5351"/><geometry><cylinder radius="0.0287" length="0.1684"/></geometry></collision>
+  </link>
+  <link name="panda_hand_tcp"/>
+
+  <joint name="panda_joint1" type="revolute">
+    <parent link="panda_link0"/><child link="panda_link1"/>
+    <origin xyz="0 0 0.333" rpy="0 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.8973" upper="2.8973" velocity="2.1750" effort="87"/>
+  </joint>
+  <joint name="panda_joint2" type="revolute">
+    <parent link="panda_link1"/><child link="panda_link2"/>
+    <origin xyz="0 0 0" rpy="-1.5707963267948966 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-1.7628" upper="1.7628" velocity="2.1750" effort="87"/>
+  </joint>
+  <joint name="panda_joint3" type="revolute">
+    <parent link="panda_link2"/><child link="panda_link3"/>
+    <origin xyz="0 -0.316 0" rpy="1.5707963267948966 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.8973" upper="2.8973" velocity="2.1750" effort="87"/>
+  </joint>
+  <joint name="panda_joint4" type="revolute">
+    <parent link="panda_link3"/><child link="panda_link4"/>
+    <origin xyz="0.0825 0 0" rpy="1.5707963267948966 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-3.0718" upper="-0.0698" velocity="2.1750" effort="87"/>
+  </joint>
+  <joint name="panda_joint5" type="revolute">
+    <parent link="panda_link4"/><child link="panda_link5"/>
+    <origin xyz="-0.0825 0.384 0" rpy="-1.5707963267948966 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.8973" upper="2.8973" velocity="2.6100" effort="12"/>
+  </joint>
+  <joint name="panda_joint6" type="revolute">
+    <parent link="panda_link5"/><child link="panda_link6"/>
+    <origin xyz="0 0 0" rpy="1.5707963267948966 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-0.0175" upper="3.7525" velocity="2.6100" effort="12"/>
+  </joint>
+  <joint name="panda_joint7" type="revolute">
+    <parent link="panda_link6"/><child link="panda_link7"/>
+    <origin xyz="0.088 0 0" rpy="1.5707963267948966 0 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.8973" upper="2.8973" velocity="2.6100" effort="12"/>
+  </joint>
+  <joint name="panda_joint8" type="fixed">
+    <parent link="panda_link7"/><child link="panda_link8"/>
+    <origin xyz="0 0 0.107" rpy="0 0 0"/>
+  </joint>
+  <joint name="panda_hand_joint" type="fixed">
+    <parent link="panda_link8"/><child link="panda_hand"/>
+    <origin xyz="0 0 0" rpy="0 0 -0.7853981633974483"/>
+  </joint>
+  <joint name="panda_hand_tcp_joint" type="fixed">
+    <parent link="panda_hand"/><child link="panda_hand_tcp"/>
+    <origin xyz="0 0 0.1034" rpy="0 0 0"/>
+  </joint>
+</robot>

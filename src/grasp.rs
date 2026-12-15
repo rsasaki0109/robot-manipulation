@@ -376,7 +376,7 @@ impl ReachabilityCertifier {
                 p.chain
                     .joints
                     .iter()
-                    .map(|j| rng.uniform(j.lower_rad, j.upper_rad))
+                    .map(|j| rng.uniform(j.lower, j.upper))
                     .collect(),
             );
         }

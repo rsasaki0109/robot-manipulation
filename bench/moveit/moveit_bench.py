@@ -1,0 +1,208 @@
+"""MoveIt 2 side of the Panda benchmark (see README.md).
+
+python3.12 moveit_bench.py filter QUERIES.json      # mark moveit_valid in place
+python3.12 moveit_bench.py plan QUERIES.json OUT.json [planner_id] [timeout_s]
+python3.12 moveit_bench.py validate QUERIES.json RESULTS.json  # mesh-check paths
+python3.12 moveit_bench.py states STATES.json QUERIES.json     # free-space agreement
+python3.12 moveit_bench.py moveit-queries STATES.json QUERIES.json OUT.json  # MoveIt-free pairs
+"""
+import json
+import math
+import os
+import sys
+import time
+
+from geometry_msgs.msg import Pose
+from moveit.core.robot_state import RobotState
+from moveit.planning import MoveItPy
+from moveit_configs_utils import MoveItConfigsBuilder
+from moveit_msgs.msg import CollisionObject
+from shape_msgs.msg import SolidPrimitive
+
+GROUP = "panda_arm"
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def start():
+    cfg = (
+        MoveItConfigsBuilder("moveit_resources_panda")
+        .moveit_cpp(file_path=os.path.join(HERE, "moveit_cpp.yaml"))
+        .to_moveit_configs()
+    ).to_dict()
+    m = MoveItPy(node_name="panda_bench", config_dict=cfg)
+    return m, m.get_robot_model(), m.get_planning_scene_monitor()
+
+
+def set_scene(psm, scene):
+    with psm.read_write() as ps:
+        ps.remove_all_collision_objects()
+        for k, b in enumerate(scene["boxes"]):
+            co = CollisionObject()
+            co.header.frame_id = "panda_link0"
+            co.id = f"box{k}"
+            prim = SolidPrimitive()
+            prim.type = SolidPrimitive.BOX
+            prim.dimensions = [hi - lo for lo, hi in zip(b["min"], b["max"])]
+            pose = Pose()
+            c = [(lo + hi) / 2 for lo, hi in zip(b["min"], b["max"])]
+            pose.position.x, pose.position.y, pose.position.z = c
+            pose.orientation.w = 1.0
+            co.primitives.append(prim)
+            co.primitive_poses.append(pose)
+            co.operation = CollisionObject.ADD
+            ps.apply_collision_object(co)
+        ps.current_state.update()
+
+
+def state(model, q):
+    s = RobotState(model)
+    s.set_to_default_values()
+    s.set_joint_group_positions(GROUP, q)
+    s.update()
+    return s
+
+
+def colliding(psm, model, q):
+    with psm.read_only() as ps:
+        return ps.is_state_colliding(state(model, q), GROUP, False)
+
+
+def by_scene(doc):
+    return {s["name"]: s for s in doc["scenes"]}
+
+
+def states(path, queries_path):
+    """MoveIt's verdict on the random states, and the free-space agreement."""
+    doc = json.load(open(path))
+    scenes = by_scene(json.load(open(queries_path)))
+    m, model, psm = start()
+    current = None
+    for r in sorted(doc["states"], key=lambda r: r["scene"]):
+        if r["scene"] != current:
+            current = r["scene"]
+            set_scene(psm, scenes[current])
+        r["moveit_free"] = not colliding(psm, model, r["q"])
+    json.dump(doc, open(path, "w"))
+    for name in scenes:
+        rs = [r for r in doc["states"] if r["scene"] == name]
+        mf = [r for r in rs if r["moveit_free"]]
+        both = sum(r["ours_free"] for r in mf)
+        extra = sum(r["ours_free"] and not r["moveit_free"] for r in rs)
+        print(f"{name}: MoveIt free {len(mf)}/{len(rs)}, of which free here {both} "
+              f"({100 * both / max(len(mf), 1):.0f} %); free here but not in MoveIt: {extra}")
+    os._exit(0)
+
+
+def moveit_queries(states_path, queries_path, out, n=100):
+    """Queries from states MoveIt finds free (consecutive pairs per scene),
+    to measure what the conservative capsules cost."""
+    states = json.load(open(states_path))["states"]
+    doc = json.load(open(queries_path))
+    qs = []
+    for s in doc["scenes"]:
+        free = [r["q"] for r in states if r["scene"] == s["name"] and r["moveit_free"]]
+        qs += [{"scene": s["name"], "start": a, "goal": b, "moveit_valid": True}
+               for a, b in list(zip(free[::2], free[1::2]))[:n]]
+    json.dump({"scenes": doc["scenes"], "queries": qs}, open(out, "w"), indent=1)
+
+
+def filter_queries(path):
+    doc = json.load(open(path))
+    m, model, psm = start()
+    scenes = by_scene(doc)
+    current = None
+    for q in doc["queries"]:
+        if q["scene"] != current:
+            current = q["scene"]
+            set_scene(psm, scenes[current])
+        q["moveit_valid"] = not (
+            colliding(psm, model, q["start"]) or colliding(psm, model, q["goal"])
+        )
+    json.dump(doc, open(path, "w"), indent=1)
+    ok = sum(q["moveit_valid"] for q in doc["queries"])
+    print(f"{ok}/{len(doc['queries'])} queries are free in MoveIt's mesh model too")
+    os._exit(0)
+
+
+def plan(path, out, planner_id="RRTConnectkConfigDefault", timeout_s=5.0):
+    from moveit.planning import PlanRequestParameters
+
+    doc = json.load(open(path))
+    m, model, psm = start()
+    arm = m.get_planning_component(GROUP)
+    params = PlanRequestParameters(m, "")
+    params.planning_pipeline = "ompl"
+    params.planner_id = planner_id
+    params.planning_time = timeout_s
+    params.planning_attempts = 1
+    params.max_velocity_scaling_factor = 1.0
+    params.max_acceleration_scaling_factor = 1.0
+    scenes = by_scene(doc)
+    current = None
+    results = []
+    for i, q in enumerate(doc["queries"]):
+        if not q.get("moveit_valid", True):
+            continue
+        if q["scene"] != current:
+            current = q["scene"]
+            set_scene(psm, scenes[current])
+        arm.set_start_state(robot_state=state(model, q["start"]))
+        arm.set_goal_state(robot_state=state(model, q["goal"]))
+        t = time.perf_counter()
+        r = arm.plan(single_plan_parameters=params)
+        dt = time.perf_counter() - t
+        wps, dur = None, None
+        if r:
+            msg = r.trajectory.get_robot_trajectory_msg().joint_trajectory
+            idx = [msg.joint_names.index(f"panda_joint{k}") for k in range(1, 8)]
+            wps = [[p.positions[k] for k in idx] for p in msg.points]
+            dur = r.trajectory.duration
+        results.append(
+            {"index": i, "scene": current, "success": bool(r), "time_s": dt,
+             "moveit_planning_time_s": r.planning_time, "duration_s": dur, "waypoints": wps}
+        )
+    json.dump({"planner": planner_id, "timeout_s": timeout_s, "results": results}, open(out, "w"))
+    os._exit(0)  # skip rclcpp teardown, which can crash after the work is done
+
+
+def validate(path, res_path, step=0.01):
+    doc = json.load(open(path))
+    res = json.load(open(res_path))
+    m, model, psm = start()
+    scenes = by_scene(doc)
+    current = None
+    for r in sorted(res["results"], key=lambda r: r["scene"]):
+        r.pop("mesh_free", None)
+        if not r["success"]:
+            continue
+        if r["scene"] != current:
+            current = r["scene"]
+            set_scene(psm, scenes[current])
+        hits, total = 0, 0
+        w = r["waypoints"]
+        for a, b in zip(w, w[1:]):
+            n = max(1, math.ceil(max(abs(x - y) for x, y in zip(a, b)) / step))
+            for k in range(n + 1):
+                q = [x + (y - x) * k / n for x, y in zip(a, b)]
+                total += 1
+                hits += colliding(psm, model, q)
+        r["mesh_free"] = hits == 0
+        r["colliding_states"] = [hits, total]
+    json.dump(res, open(res_path, "w"))
+    ok = [r for r in res["results"] if r["success"]]
+    print(f"{sum(r['mesh_free'] for r in ok)}/{len(ok)} paths free in MoveIt's mesh model")
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    cmd, *a = sys.argv[1:]
+    if cmd == "filter":
+        filter_queries(*a)
+    elif cmd == "plan":
+        plan(a[0], a[1], *(a[2:3]), *(float(x) for x in a[3:4]))
+    elif cmd == "moveit-queries":
+        moveit_queries(*a)
+    elif cmd == "states":
+        states(*a)
+    elif cmd == "validate":
+        validate(*a)
