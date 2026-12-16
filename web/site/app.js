@@ -820,12 +820,191 @@ const modes = {};
   };
 }
 
+// ---- Cloth
+{
+  const group = new THREE.Group();
+  scene.add(group);
+  group.visible = false;
+  const table = boxMesh(TABLE, tableMat, false);
+  group.add(table, tableLegs());
+
+  // a towel: white terry with blue bands
+  const towelMap = (() => {
+    const c = document.createElement('canvas');
+    c.width = c.height = 256;
+    const g = c.getContext('2d');
+    g.fillStyle = '#e8edf1';
+    g.fillRect(0, 0, 256, 256);
+    g.fillStyle = '#3f74ad';
+    g.fillRect(0, 20, 256, 16);
+    g.fillRect(0, 220, 256, 16);
+    g.fillStyle = '#93b8de';
+    g.fillRect(0, 42, 256, 4);
+    g.fillRect(0, 210, 256, 4);
+    const img = g.getImageData(0, 0, 256, 256);
+    for (let i = 0; i < img.data.length; i += 4) {
+      const n = (Math.random() - 0.5) * 22;
+      img.data[i] += n;
+      img.data[i + 1] += n;
+      img.data[i + 2] += n;
+    }
+    g.putImageData(img, 0, 0);
+    const t = new THREE.CanvasTexture(c);
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 4;
+    return t;
+  })();
+  const towelMat = new THREE.MeshStandardMaterial({ map: towelMap, roughness: 0.95, side: THREE.DoubleSide });
+  let towel = null;
+
+  const pickDot = new THREE.Mesh(new THREE.SphereGeometry(0.008, 16, 10), new THREE.MeshBasicMaterial({ color: 0xf0883e }));
+  const placeRing = new THREE.Mesh(new THREE.RingGeometry(0.012, 0.02, 32),
+    new THREE.MeshBasicMaterial({ color: 0x58a6ff, side: THREE.DoubleSide }));
+  pickDot.visible = placeRing.visible = false;
+  group.add(pickDot, placeRing);
+  let pickAt = null;
+  let pinchedOnce = false;
+
+  /** Steps the towel `dt` seconds with the fingertips where the arm has them. */
+  function pull(dt) {
+    const t = new THREE.Vector3().setFromMatrixPosition(arm.tool);
+    const p = wasm.cloth_step(t.x, t.y, t.z, arm.opening < 0.012 ? 1 : 0, dt);
+    if (p >= 0) pinchedOnce = true;
+    const src = new Float32Array(wasm.memory.buffer, wasm.cloth_ptr(), wasm.cloth_len());
+    const pos = towel.geometry.attributes.position;
+    pos.array.set(src);
+    pos.needsUpdate = true;
+    towel.geometry.computeVertexNormals();
+    towel.geometry.computeBoundingSphere();
+  }
+
+  function newTowel() {
+    const info = call({ cmd: 'cloth_reset' });
+    if (towel) {
+      group.remove(towel);
+      towel.geometry.dispose();
+    }
+    const n = info.nx * info.ny;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3 * n), 3));
+    const uv = new Float32Array(2 * n);
+    for (let j = 0; j < info.ny; j++)
+      for (let i = 0; i < info.nx; i++) {
+        const k = j * info.nx + i;
+        uv[2 * k] = i / (info.nx - 1);
+        uv[2 * k + 1] = j / (info.ny - 1);
+      }
+    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    geo.setIndex(info.triangles);
+    towel = new THREE.Mesh(geo, towelMat);
+    towel.castShadow = true;
+    group.add(towel);
+    pull(0);
+    pickAt = null;
+    pickDot.visible = placeRing.visible = false;
+    stats([
+      ['towel', `${(info.spacing * (info.nx - 1) * 100).toFixed(0)} × ${(info.spacing * (info.ny - 1) * 100).toFixed(0)} cm, ${info.nx} × ${info.ny} particles`],
+      ['', 'Fold it with a button, or click it where to pinch.'],
+    ]);
+  }
+
+  /** Waits (at most 3 s) for the towel to come to rest. */
+  async function settle() {
+    const t0 = performance.now();
+    while (performance.now() - t0 < 3000) {
+      await nextFrame();
+      if (call({ cmd: 'cloth_state' }).settled) break;
+    }
+  }
+
+  async function run(req) {
+    setBusy(true);
+    statusEl.textContent = 'planning…';
+    await nextFrame();
+    try {
+      const t0 = performance.now();
+      const r = call({ cmd: 'cloth_plan', q: arm.q, ...req });
+      const ms = performance.now() - t0;
+      pickDot.position.set(...r.pick);
+      pickDot.visible = true;
+      if (r.place) {
+        placeRing.position.set(r.place[0], r.place[1], r.place[2] + 0.002);
+        placeRing.visible = true;
+      }
+      log(`${r.label}: planned in ${ms.toFixed(1)} ms`, 'ok');
+      const before = call({ cmd: 'cloth_state' }).coverage;
+      pinchedOnce = false;
+      await play(r.segments);
+      pickDot.visible = placeRing.visible = false;
+      if (!pinchedOnce) log('the fingertips closed on nothing: no particle within 2.5 cm', 'bad');
+      statusEl.textContent = 'settling…';
+      await settle();
+      statusEl.textContent = '';
+      const s = call({ cmd: 'cloth_state' });
+      stats([
+        ['action', r.label],
+        ['planning time', `${ms.toFixed(1)} ms (pinch, arc and IK at every sample)`],
+        ['towel covers', `${pct(before)} → ${pct(s.coverage)} of its flat area`],
+        ['stretch', `${(100 * (s.max_stretch - 1)).toFixed(1)}% at most`],
+        ['simulation', 'XPBD, 625 particles, 15 substeps × 2 passes per 1/60 s'],
+      ]);
+    } catch (err) {
+      log(err.message, 'bad');
+      statusEl.textContent = err.message;
+      pickDot.visible = placeRing.visible = false;
+    }
+    setBusy(false);
+  }
+
+  $('cdiag').onclick = () => run({ kind: 'diagonal' });
+  $('chalf').onclick = () => run({ kind: 'half' });
+  $('ccorner').onclick = () => run({ kind: 'corner' });
+  $('ccrumple').onclick = () => run({ kind: 'crumple' });
+  $('creset').onclick = () => {
+    if (!busy) newTowel();
+  };
+
+  modes.cloth = {
+    enter() {
+      group.visible = true;
+      select(null);
+      if (!towel) newTowel();
+    },
+    leave() {
+      group.visible = false;
+      pickAt = null;
+      pickDot.visible = placeRing.visible = false;
+    },
+    click(ray) {
+      if (busy) return;
+      if (!pickAt) {
+        const hit = ray.intersectObject(towel)[0];
+        if (!hit) return;
+        pickAt = hit.point;
+        pickDot.position.copy(hit.point);
+        pickDot.visible = true;
+        statusEl.textContent = 'now click where to lay it';
+        return;
+      }
+      const hit = ray.intersectObjects([towel, table])[0];
+      if (!hit) return;
+      const from = pickAt;
+      pickAt = null;
+      run({ kind: 'custom', pick: [from.x, from.y], place: [hit.point.x, hit.point.y] });
+    },
+    tick(dt) {
+      if (towel) pull(dt * speed);
+    },
+  };
+}
+
 // ------------------------------------------------------------------ tabs, loop
 
 const VIEWS = {
   plan: { pos: [1.75, -1.45, 1.15], target: [0.4, 0, 0.25] },
   pick: { pos: [1.5, -1.2, 0.95], target: [0.5, 0, 0.12] },
   active: { pos: [1.3, 0.62, 0.72], target: [0.48, 0, 0.04] },
+  cloth: { pos: [1.45, -0.95, 0.95], target: [0.42, 0, 0.12] },
 };
 function setView(m) {
   camera.position.set(...VIEWS[m].pos);
@@ -859,7 +1038,9 @@ resize();
 
 const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
-  stepPlayback(Math.min(clock.getDelta(), 0.1));
+  const dt = Math.min(clock.getDelta(), 0.1);
+  stepPlayback(dt);
+  modes[mode].tick?.(dt);
   orbit.update();
   renderer.render(scene, camera);
 });

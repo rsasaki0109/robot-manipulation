@@ -312,6 +312,11 @@ impl Cloth {
         let start = self.pinch.map(|p| p.at);
         let mut grid = SpatialHash::new(self.positions.len());
         let mut pairs = Vec::new();
+        // Pairs within 1.5 thicknesses, rebuilt once some particle has
+        // moved a quarter thickness (a Verlet list): no pair can close
+        // to within a thickness without a rebuild first.
+        let reach = 1.5 * self.thickness_m;
+        let mut built_at: Vec<DVec3> = Vec::new();
         let mut prev = vec![DVec3::ZERO; self.positions.len()];
         let drag = (1.0 - self.damping * h).clamp(0.0, 1.0);
         // No particle moves more than a fifth of the thickness in a
@@ -331,7 +336,15 @@ impl Cloth {
                 self.positions[p.particle] = from.lerp(fingertips, s) + p.offset;
                 p.particle
             });
-            self.contact_pairs(&mut grid, &mut pairs);
+            let moved = built_at
+                .iter()
+                .zip(&self.positions)
+                .map(|(a, b)| a.distance_squared(*b))
+                .fold(0.0, f64::max);
+            if built_at.is_empty() || moved > (0.25 * self.thickness_m).powi(2) {
+                self.contact_pairs(&mut grid, &mut pairs, reach);
+                built_at.clone_from(&self.positions);
+            }
             for _ in 0..self.iterations.max(1) {
                 self.solve_links(h, pinned);
                 self.solve_self_contact(&pairs, &mut prev, pinned);
@@ -402,26 +415,32 @@ impl Cloth {
         }
     }
 
-    /// Pairs of particles closer than they may be: a thickness apart, or
-    /// their rest distance if that is smaller. Found once a substep.
-    fn contact_pairs(&self, grid: &mut SpatialHash, pairs: &mut Vec<(u32, u32, f64)>) {
+    /// Pairs of particles within `reach` that may come closer than they
+    /// should: a thickness apart, or their rest distance if smaller.
+    fn contact_pairs(&self, grid: &mut SpatialHash, pairs: &mut Vec<(u32, u32, f64)>, reach: f64) {
         let t = self.thickness_m;
         pairs.clear();
-        grid.build(&self.positions, t);
+        grid.build(&self.positions, reach);
         let mut near = Vec::new();
         for a in 0..self.positions.len() {
-            grid.query(self.positions[a], t, &mut near);
+            grid.query(self.positions[a], reach, &mut near);
             for &b in &near {
                 if b <= a {
                     continue;
                 }
-                let (ia, ja) = (a % self.nx, a / self.nx);
-                let (ib, jb) = (b % self.nx, b / self.nx);
-                let rest = self.spacing * (ia as f64 - ib as f64).hypot(ja as f64 - jb as f64);
-                let min = t.min(rest);
-                if self.positions[a].distance_squared(self.positions[b]) < min * min {
-                    pairs.push((a as u32, b as u32, min));
+                if self.positions[a].distance_squared(self.positions[b]) >= reach * reach {
+                    continue;
                 }
+                let (di, dj) = (
+                    (a % self.nx).abs_diff(b % self.nx),
+                    (a / self.nx).abs_diff(b / self.nx),
+                );
+                // next-door neighbours are held apart by their stretch link
+                if di + dj <= 1 {
+                    continue;
+                }
+                let rest = self.spacing * (di as f64).hypot(dj as f64);
+                pairs.push((a as u32, b as u32, t.min(rest)));
             }
         }
     }
@@ -616,27 +635,19 @@ impl SpatialHash {
     }
 
     /// Particles in the cells within `radius` of `p` (a superset of those
-    /// within `radius`; hash collisions add more).
+    /// within `radius`; hash collisions add more, and can list a particle
+    /// twice).
     fn query(&self, p: DVec3, radius: f64, out: &mut Vec<usize>) {
         out.clear();
         let lo = self.cell_of(p - DVec3::splat(radius));
         let hi = self.cell_of(p + DVec3::splat(radius));
-        let mut keys = [0usize; 27];
-        let mut count = 0;
         for x in lo[0]..=hi[0] {
             for y in lo[1]..=hi[1] {
                 for z in lo[2]..=hi[2] {
                     let k = self.key([x, y, z]);
-                    // Distinct cells can hash alike: visit each bucket once.
-                    if count < keys.len() && !keys[..count].contains(&k) {
-                        keys[count] = k;
-                        count += 1;
-                    }
+                    out.extend_from_slice(&self.entries[self.start[k]..self.start[k + 1]]);
                 }
             }
-        }
-        for &k in &keys[..count] {
-            out.extend_from_slice(&self.entries[self.start[k]..self.start[k + 1]]);
         }
     }
 }
