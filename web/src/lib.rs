@@ -11,7 +11,9 @@
 //! `default_motion_pipeline` (RRT-Connect, retimed and certified), grasps by
 //! `default_grasp_pipeline` and the reachability certifier, poses by the
 //! Panda's pose IK, and the active-grasping actions by
-//! `ObjectBelief::choose_action` against a hidden true state.
+//! `ObjectBelief::choose_action` against a hidden true state. The towel in
+//! the Cloth tab is the library's `Cloth`, stepped every frame by the page
+//! through [`cloth_step`] with the fingertips wherever the arm has them.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use robot_foresight::{HybridPipeline, SplitMix64};
 use robot_manipulation::tuning::{panda, panda_scenes, static_problem};
 use robot_manipulation::{
     action_reading, aligned_by_jaws, default_motion_pipeline, Aabb, ActivePolicy,
-    AntipodalGraspSampler, AntipodalQualityCritic, BarObject, GraspOutcome, GraspProblem,
+    AntipodalGraspSampler, AntipodalQualityCritic, BarObject, Cloth, GraspOutcome, GraspProblem,
     ManipAction, ObjectBelief, ObjectState, ParallelGripper, PointCloud, ReachabilityCertifier,
     Reading, SerialChain,
 };
@@ -49,6 +51,7 @@ thread_local! {
     static ARM: Arc<SerialChain> = Arc::new(jaw_chain());
     static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
+    static CLOTH: RefCell<ClothSim> = RefCell::new(ClothSim::new());
 }
 
 fn arm() -> Arc<SerialChain> {
@@ -109,6 +112,9 @@ pub fn handle(request: &str) -> String {
                 "active_state" => with_active(|a| Ok(a.state())),
                 "active_choose" => with_active(|a| Ok(a.choose())),
                 "active_do" => active_do(&req),
+                "cloth_reset" => Ok(cloth_reset()),
+                "cloth_state" => Ok(CLOTH.with(|c| c.borrow().state())),
+                "cloth_plan" => cloth_plan(&req),
                 _ => Err(format!("unknown command {cmd:?}")),
             }
         });
@@ -279,15 +285,27 @@ fn tool_line(arm: &SerialChain, q: &[f64], to: DAffine3, secs: f64) -> Res<Vec<V
         DQuat::from_mat3(&to.matrix3),
     );
     let n = (secs / DT).ceil().max(1.0) as usize;
-    let mut out = Vec::with_capacity(n);
-    let mut seed = q.to_vec();
-    for i in 1..=n {
+    let poses = (1..=n).map(|i| {
         let s = i as f64 / n as f64;
         let s = 0.5 - 0.5 * (std::f64::consts::PI * s).cos();
-        let pose = DAffine3 {
+        DAffine3 {
             matrix3: DMat3::from_quat(r0.slerp(r1, s)),
             translation: from.translation.lerp(to.translation, s),
-        };
+        }
+    });
+    tool_path(arm, q, poses)
+}
+
+/// Joint samples that put the tool at each of `poses` in turn, by IK
+/// seeded with the last.
+fn tool_path(
+    arm: &SerialChain,
+    q: &[f64],
+    poses: impl IntoIterator<Item = DAffine3>,
+) -> Res<Vec<Vec<f64>>> {
+    let mut out = Vec::new();
+    let mut seed = q.to_vec();
+    for pose in poses {
         let r = arm
             .solve_pose_ik(pose, &seed, 100)
             .map_err(|e| e.to_string())?;
@@ -1167,6 +1185,285 @@ fn active_do(req: &Value) -> Res<Value> {
     with_active(|a| a.act(action, &q))
 }
 
+// ---------------------------------------------------------------- cloth
+
+/// Towel: particles per side, their spacing (m), centre (m), mass (kg).
+const TOWEL_N: usize = 25;
+const TOWEL_SPACING_M: f64 = 0.0125;
+const TOWEL_CENTRE: [f64; 2] = [0.5, 0.0];
+const TOWEL_KG: f64 = 0.08;
+/// Fingertips closing within this of a particle pinch it (m).
+const PINCH_RADIUS_M: f64 = 0.025;
+/// Cloth time step (s); a page frame runs as many as fit, at most four.
+const CLOTH_DT: f64 = 1.0 / 60.0;
+/// Jaw opening (m) for pinching cloth.
+const PINCH_OPEN_M: f64 = 0.03;
+
+/// The towel on the table, stepped by the page every frame.
+struct ClothSim {
+    cloth: Cloth,
+    /// Particle positions as f32 x, y, z for the page to read.
+    buf: Vec<f32>,
+    /// Seconds of simulation owed to the page.
+    owed: f64,
+    /// Steps in a row the towel has been still.
+    still: u32,
+}
+
+impl ClothSim {
+    fn new() -> Self {
+        let cloth = Cloth::new(
+            TOWEL_N,
+            TOWEL_N,
+            TOWEL_SPACING_M,
+            DVec3::new(TOWEL_CENTRE[0], TOWEL_CENTRE[1], 0.0),
+            0.0,
+            TOWEL_KG,
+        );
+        let mut sim = Self {
+            buf: Vec::new(),
+            cloth,
+            owed: 0.0,
+            still: 0,
+        };
+        sim.copy_out();
+        sim
+    }
+
+    fn copy_out(&mut self) {
+        self.buf.clear();
+        for p in self.cloth.positions() {
+            self.buf.extend([p.x as f32, p.y as f32, p.z as f32]);
+        }
+    }
+
+    /// Fingertips at `tip`, closed or not, `dt` seconds on.
+    fn step(&mut self, tip: DVec3, closed: bool, dt: f64) -> i32 {
+        match (closed, self.cloth.pinched()) {
+            (true, None) => {
+                if self.cloth.grasp(tip, PINCH_RADIUS_M).is_some() {
+                    self.still = 0;
+                }
+            }
+            (false, Some(_)) => {
+                self.cloth.release();
+                self.still = 0;
+            }
+            _ => {}
+        }
+        self.owed = (self.owed + dt.clamp(0.0, 0.25)).min(4.0 * CLOTH_DT);
+        while self.owed >= CLOTH_DT {
+            self.owed -= CLOTH_DT;
+            // a towel lying still stays still: skip it
+            if self.cloth.pinched().is_none() && self.still > 30 {
+                continue;
+            }
+            self.cloth.step(CLOTH_DT, tip);
+            if self.cloth.mean_speed() < 2e-3 {
+                self.still += 1;
+            } else {
+                self.still = 0;
+            }
+        }
+        self.copy_out();
+        self.cloth.pinched().map_or(-1, |i| i as i32)
+    }
+
+    fn state(&self) -> Value {
+        let c = &self.cloth;
+        json!({
+            "coverage": c.coverage(),
+            "max_stretch": c.max_stretch(),
+            "mean_speed": c.mean_speed(),
+            "settled": self.still > 30,
+            "pinched": c.pinched(),
+        })
+    }
+
+    /// The top of the cloth at `xy`, or the table: where a pinch there
+    /// closes, and where something laid there lands.
+    fn surface(&self, xy: DVec3, radius: f64) -> f64 {
+        let c = &self.cloth;
+        c.positions()
+            .iter()
+            .filter(|p| (**p - xy).truncate().length() < radius)
+            .map(|p| p.z)
+            .fold(0.5 * c.thickness_m, f64::max)
+    }
+}
+
+fn cloth_reset() -> Value {
+    CLOTH.with(|c| {
+        let mut c = c.borrow_mut();
+        *c = ClothSim::new();
+        let t = &c.cloth;
+        json!({
+            "nx": t.nx(),
+            "ny": t.ny(),
+            "spacing": t.spacing(),
+            "thickness": t.thickness_m,
+            "triangles": t.triangles().concat(),
+        })
+    })
+}
+
+/// Raw per-frame step: fingertips at `(x, y, z)`, `closed` non-zero when
+/// the jaws are shut, `dt` seconds of page time. Returns the pinched
+/// particle or -1; the positions are then at [`cloth_ptr`].
+#[no_mangle]
+pub extern "C" fn cloth_step(x: f64, y: f64, z: f64, closed: i32, dt: f64) -> i32 {
+    CLOTH.with(|c| c.borrow_mut().step(DVec3::new(x, y, z), closed != 0, dt))
+}
+
+/// The particle positions (f32 x, y, z) after the last [`cloth_step`].
+#[no_mangle]
+pub extern "C" fn cloth_ptr() -> *const f32 {
+    CLOTH.with(|c| c.borrow().buf.as_ptr())
+}
+
+/// Number of floats at [`cloth_ptr`].
+#[no_mangle]
+pub extern "C" fn cloth_len() -> usize {
+    CLOTH.with(|c| c.borrow().buf.len())
+}
+
+/// Jaws across the direction of travel, turned into (-90°, 90°].
+fn pinch_yaw(from: DVec3, to: DVec3) -> f64 {
+    let d = to - from;
+    if d.truncate().length() < 1e-6 {
+        return 0.0;
+    }
+    let mut yaw = d.y.atan2(d.x) + std::f64::consts::FRAC_PI_2;
+    while yaw > std::f64::consts::FRAC_PI_2 {
+        yaw -= std::f64::consts::PI;
+    }
+    while yaw <= -std::f64::consts::FRAC_PI_2 {
+        yaw += std::f64::consts::PI;
+    }
+    yaw
+}
+
+/// Plans one cloth manipulation: pinch at a point, carry it over an arc
+/// and lay it at another (a fold), or lift it and let go (a crumple).
+fn cloth_plan(req: &Value) -> Res<Value> {
+    let arm = arm();
+    let q = joints(&req["q"], &arm)?;
+    let kind = req["kind"].as_str().unwrap_or("custom");
+    CLOTH.with(|c| {
+        let sim = c.borrow();
+        let cl = &sim.cloth;
+        let at = |i: usize, j: usize| cl.positions()[cl.index(i, j)];
+        let n = TOWEL_N - 1;
+        let mid = n / 2;
+        let xy = |v: &Value| -> Res<DVec3> {
+            let f = floats(v)?;
+            if f.len() < 2 {
+                return Err("expected [x, y]".into());
+            }
+            Ok(DVec3::new(f[0], f[1], 0.0))
+        };
+        let centroid = cl.positions().iter().copied().sum::<DVec3>() / cl.positions().len() as f64;
+        let (pick, place, label) = match kind {
+            "diagonal" => (at(0, 0), Some(at(n, n)), "fold corner to corner"),
+            "corner" => (at(0, 0), Some(centroid), "fold a corner to the middle"),
+            "half" => (at(mid, 0), Some(at(mid, n)), "fold in half"),
+            "crumple" => (at(mid, mid), None, "lift by the middle and drop"),
+            "custom" => (xy(&req["pick"])?, Some(xy(&req["place"])?), "fold"),
+            other => return Err(format!("unknown cloth action {other:?}")),
+        };
+        // pinch the top layer where asked
+        let top = DVec3::new(pick.x, pick.y, sim.surface(pick, 0.012));
+        let particle = cl
+            .pinchable(top, PINCH_RADIUS_M)
+            .ok_or("there is no cloth there to pinch")?;
+        let pick = cl.positions()[particle] + DVec3::Z * 0.002;
+        let place = place.map(|p| {
+            let p = DVec3::new(p.x, p.y, 0.0);
+            // land on whatever is there, a layer up
+            DVec3::new(p.x, p.y, sim.surface(p, 0.012) + cl.thickness_m + 0.002)
+        });
+        let yaw = pinch_yaw(pick, place.unwrap_or(pick + DVec3::X));
+        let hover = pick + DVec3::Z * 0.12;
+
+        let mut segs = Vec::new();
+        let q_hover = ik(&arm, top_down(hover, yaw), &q)?;
+        let d = dist(&q, &q_hover);
+        segs.push(Segment {
+            label: "move above the pinch point".into(),
+            q: lerp_q(&q, &q_hover, (d / 1.2).max(0.8)),
+            opening: [OPEN_M, PINCH_OPEN_M],
+            object: None,
+        });
+        let down = tool_line(&arm, &q_hover, top_down(pick, yaw), 0.8)?;
+        let q_pick = down.last().cloned().unwrap_or(q_hover.clone());
+        segs.push(Segment {
+            label: "lower the fingertips to the cloth".into(),
+            q: down,
+            opening: [PINCH_OPEN_M, PINCH_OPEN_M],
+            object: None,
+        });
+        segs.push(Segment {
+            label: "pinch".into(),
+            q: vec![q_pick.clone(); (0.4 / DT) as usize],
+            opening: [PINCH_OPEN_M, 0.0],
+            object: None,
+        });
+        let carry = match place {
+            Some(place) => {
+                let span = (place - pick).truncate().length();
+                let lift = (0.5 * span).max(0.06);
+                let secs = (span / 0.15).max(1.5);
+                let n = (secs / DT).ceil() as usize;
+                let poses = (1..=n).map(|i| {
+                    let s = i as f64 / n as f64;
+                    let s = 0.5 - 0.5 * (std::f64::consts::PI * s).cos();
+                    let p =
+                        pick.lerp(place, s) + DVec3::Z * lift * (std::f64::consts::PI * s).sin();
+                    top_down(p, yaw)
+                });
+                tool_path(&arm, &q_pick, poses)?
+            }
+            None => tool_line(&arm, &q_pick, top_down(pick + DVec3::Z * 0.35, yaw), 1.6)?,
+        };
+        let q_end = carry.last().cloned().unwrap_or(q_pick.clone());
+        segs.push(Segment {
+            label: if place.is_some() {
+                "lift and carry it over".into()
+            } else {
+                "lift it".into()
+            },
+            q: carry,
+            opening: [0.0, 0.0],
+            object: None,
+        });
+        segs.push(Segment {
+            label: if place.is_some() {
+                "let go".into()
+            } else {
+                "let it drop".into()
+            },
+            q: vec![q_end.clone(); (0.3 / DT) as usize],
+            opening: [0.0, PINCH_OPEN_M],
+            object: None,
+        });
+        let end = arm.end_effector(&q_end).translation;
+        let up = DVec3::new(end.x, end.y, end.z.max(0.12) + 0.08);
+        let rise = tool_line(&arm, &q_end, top_down(up, yaw), 0.7)?;
+        segs.push(Segment {
+            label: "move away".into(),
+            q: rise,
+            opening: [PINCH_OPEN_M, OPEN_M],
+            object: None,
+        });
+        Ok(json!({
+            "label": label,
+            "pick": pick.to_array(),
+            "place": place.map(|p| p.to_array()),
+            "segments": segments_json(&segs),
+        }))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1240,6 +1537,76 @@ mod tests {
             "place": [0.5, 0.25],
         }));
         assert!(r["error"].as_str().unwrap().contains("wider"), "{r}");
+    }
+
+    /// Plays a cloth plan through the simulator as the page does: the
+    /// fingertips at the tool, closed below 12 mm.
+    fn play_cloth(plan: &Value) -> bool {
+        let arm = arm();
+        let mut pinched = false;
+        for seg in plan["segments"].as_array().unwrap() {
+            let qs = seg["q"].as_array().unwrap();
+            let o = floats(&seg["opening"]).unwrap();
+            for (i, q) in qs.iter().enumerate() {
+                let k = (i + 1) as f64 / qs.len() as f64;
+                let opening = o[0] + (o[1] - o[0]) * k;
+                let tip = arm.end_effector(&floats(q).unwrap()).translation;
+                let p = cloth_step(tip.x, tip.y, tip.z, i32::from(opening < 0.012), DT);
+                pinched |= p >= 0;
+            }
+        }
+        for _ in 0..90 {
+            cloth_step(0.0, 0.0, 1.0, 0, DT);
+        }
+        pinched
+    }
+
+    #[test]
+    fn cloth_actions_fold_and_crumple() {
+        let call = |r: Value| -> Value {
+            let v: Value = serde_json::from_str(&handle(&r.to_string())).unwrap();
+            assert!(v.get("error").is_none(), "{r}: {v}");
+            v
+        };
+        let coverage = || {
+            call(json!({"cmd": "cloth_state"}))["coverage"]
+                .as_f64()
+                .unwrap()
+        };
+        for (kind, lo, hi) in [
+            ("diagonal", 0.4, 0.65),
+            ("corner", 0.75, 0.95),
+            ("half", 0.45, 0.75),
+            ("crumple", 0.0, 0.85),
+        ] {
+            call(json!({"cmd": "cloth_reset"}));
+            let plan = call(json!({"cmd": "cloth_plan", "kind": kind, "q": HOME}));
+            assert!(play_cloth(&plan), "{kind}: never pinched the cloth");
+            let c = coverage();
+            assert!((lo..hi).contains(&c), "{kind}: coverage {c}");
+            let s = call(json!({"cmd": "cloth_state"}));
+            // a pile still settling stretches a little more than a fold
+            assert!(s["max_stretch"].as_f64().unwrap() < 1.15, "{kind}: {s}");
+        }
+        // a click-chosen fold, then a second fold on top of the first
+        call(json!({"cmd": "cloth_reset"}));
+        let plan = call(json!({"cmd": "cloth_plan", "kind": "custom",
+            "pick": [0.36, 0.0], "place": [0.62, 0.0], "q": HOME}));
+        assert!(play_cloth(&plan));
+        let once = coverage();
+        let plan = call(json!({"cmd": "cloth_plan", "kind": "custom",
+            "pick": [0.5, -0.14], "place": [0.5, 0.12], "q": HOME}));
+        assert!(play_cloth(&plan));
+        let twice = coverage();
+        assert!(twice < once && once < 0.8, "coverage {once} then {twice}");
+        // nothing to pinch off the towel
+        let r: Value = serde_json::from_str(&handle(
+            &json!({"cmd": "cloth_plan", "kind": "custom",
+                "pick": [0.9, 0.4], "place": [0.5, 0.0], "q": HOME})
+            .to_string(),
+        ))
+        .unwrap();
+        assert!(r["error"].as_str().unwrap().contains("no cloth"));
     }
 
     #[test]

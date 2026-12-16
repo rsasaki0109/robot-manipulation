@@ -86,6 +86,17 @@ server behind it.
 - **Active grasp**: a bar whose pose is uncertain and whose heavy end is
   hidden. Step through `ObjectBelief::choose_action`, grasp reactively, or
   click the table to touch it yourself, and watch the belief shrink.
+- **Cloth**: a 30 cm towel simulated live by `Cloth` (XPBD: stiff
+  stretch, soft bending and shear that set so folds stay folded, table
+  friction, self-contact). Fold it corner to corner, in half or a corner
+  to the middle, lift it and drop it, or click where to pinch and where to
+  lay it; the arm follows the pinch point over an arc by IK. Only the
+  pinch touches the towel: the rest of the gripper and the arm pass
+  through it.
+
+<p align="center">
+  <img src="docs/web-cloth.png" alt="The Cloth tab: the Panda has pinched a corner of a white towel with blue bands and is lifting it to fold it onto the opposite corner, marked by a blue ring" width="900">
+</p>
 
 The arm is drawn from the same convex hulls it is collision-checked with.
 The page is `web/site`, the module `web/src/lib.rs`; build it with
