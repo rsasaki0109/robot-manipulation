@@ -500,11 +500,62 @@ const modes = {};
   const post = boxMesh(POST, obstacleMat, false);
   post.visible = false;
   group.add(table, post, tableLegs());
-  let size = 0.05;
-  const obj = new THREE.Mesh(unitBox, new THREE.MeshStandardMaterial({ color: 0xa371f7, roughness: 0.5 }));
-  obj.castShadow = obj.receiveShadow = true;
-  obj.position.set(0.55, -0.25, size / 2);
-  obj.scale.setScalar(size);
+  // objects to choose from: shape, edges or diameter x height (m), colour
+  const OBJECTS = [
+    { name: 'Cube', shape: 'box', size: [0.05, 0.05, 0.05], color: 0xa371f7 },
+    { name: 'Tea box', shape: 'box', size: [0.04, 0.12, 0.07], color: 0x2ea043 },
+    { name: 'Can', shape: 'cylinder', size: [0.066, 0.066, 0.1], color: 0xd73a49 },
+    { name: 'Bottle', shape: 'cylinder', size: [0.06, 0.06, 0.2], color: 0x58a6ff },
+    { name: 'Ball', shape: 'sphere', size: [0.06, 0.06, 0.06], color: 0xf0883e },
+    { name: 'Domino', shape: 'box', size: [0.08, 0.03, 0.02], color: 0xe6edf3 },
+    { name: 'Big box (wider than the jaws)', shape: 'box', size: [0.1, 0.1, 0.1], color: 0x8b949e },
+  ];
+  const sel = $('objsel');
+  OBJECTS.forEach((o, i) => sel.add(new Option(o.name, i)));
+  let kind = OBJECTS[0];
+  let size = kind.size.slice();
+  let yaw = 0;
+  const obj = new THREE.Group();
+  const objMat = new THREE.MeshStandardMaterial({ color: kind.color, roughness: 0.45 });
+  let objMesh = null;
+  function shapeObject() {
+    const k = +$('objscale').value / 100;
+    size = kind.size.map((x) => x * k);
+    if (objMesh) obj.remove(objMesh);
+    let g;
+    if (kind.shape === 'box') g = new THREE.BoxGeometry(...size);
+    else if (kind.shape === 'cylinder') {
+      g = new THREE.CylinderGeometry(size[0] / 2, size[0] / 2, size[2], 40);
+      g.rotateX(Math.PI / 2);
+    } else g = new THREE.SphereGeometry(size[0] / 2, 32, 20);
+    objMat.color.set(kind.color);
+    objMesh = new THREE.Mesh(g, objMat);
+    objMesh.castShadow = objMesh.receiveShadow = true;
+    obj.add(objMesh);
+    obj.position.z = size[2] / 2;
+    obj.quaternion.setFromAxisAngle(new THREE.Vector3(0, 0, 1), yaw);
+  }
+  obj.position.set(0.55, -0.25, 0);
+  shapeObject();
+  sel.onchange = () => {
+    kind = OBJECTS[+sel.value];
+    shapeObject();
+  };
+  $('objscale').oninput = (e) => {
+    $('objscalev').textContent = `${e.target.value}%`;
+    shapeObject();
+  };
+  $('objyaw').oninput = (e) => {
+    yaw = (+e.target.value * Math.PI) / 180;
+    $('objyawv').textContent = `${e.target.value}°`;
+    shapeObject();
+  };
+  const objectReq = () => ({ shape: kind.shape, center: obj.position.toArray(), size, yaw });
+  const objectBox = () => {
+    // the box around it, as the planner sees it during the reach
+    const b = new THREE.Box3().setFromObject(objMesh);
+    return { min: b.min.toArray(), max: b.max.toArray() };
+  };
   const place = new THREE.Mesh(new THREE.RingGeometry(0.035, 0.05, 40),
     new THREE.MeshBasicMaterial({ color: 0x58a6ff, side: THREE.DoubleSide }));
   place.position.set(0.5, 0.25, 0.002);
@@ -521,21 +572,15 @@ const modes = {};
     if (mode !== 'pick') return;
     clampOnTable(obj);
     clampOnTable(place);
-    obj.position.z = size / 2;
+    obj.position.z = size[2] / 2;
     place.position.z = 0.002;
   });
-  $('boxsize').oninput = (e) => {
-    size = +e.target.value / 100;
-    $('boxsizev').textContent = e.target.value;
-    obj.scale.setScalar(size);
-    obj.position.z = size / 2;
-  };
   $('post').onchange = (e) => { post.visible = e.target.checked; };
 
   async function home() {
     setBusy(true);
     try {
-      const r = call({ cmd: 'plan', start: arm.q, goal: HOME, boxes: [...boxes(), boxOf(obj)], seed: seed++ });
+      const r = call({ cmd: 'plan', start: arm.q, goal: HOME, boxes: [...boxes(), objectBox()], seed: seed++ });
       await play([{ label: 'home', q: r.q, opening: [OPEN, OPEN], object: null }]);
     } catch (err) {
       log(err.message, 'bad');
@@ -550,10 +595,8 @@ const modes = {};
     await nextFrame();
     const t0 = performance.now();
     try {
-      obj.quaternion.identity();
       const r = call({
-        cmd: 'pick_place', q: arm.q, boxes: boxes(),
-        object: { center: obj.position.toArray(), size: [size, size, size] },
+        cmd: 'pick_place', q: arm.q, boxes: boxes(), object: objectReq(),
         place: [place.position.x, place.position.y], seed: seed++,
       });
       const ms = performance.now() - t0;
@@ -566,15 +609,22 @@ const modes = {};
       group.add(graspLine);
       stats([
         ['planning time', `${ms.toFixed(1)} ms for the grasp and every motion`],
-        ['grasp', `${r.candidates} certified antipodal grasps · jaws ${cm(g.width)}`],
+        ['object', `${kind.name.split(' (')[0]} · ${size.map((x) => (100 * x).toFixed(1)).join(' × ')} cm`],
+        ['grasps', `${r.sampled} antipodal · ${r.certified} reachable · ${r.candidates} the hand fits`],
+        ['jaws', cm(g.width)],
         ['approach', Math.abs(g.approach[2]) > 0.9 ? 'from above' : 'from the side'],
         ['motions', r.segments.map((s) => s.label.split(' (')[0]).join(' → ')],
       ]);
       log(`pick & place planned in ${ms.toFixed(1)} ms`, 'ok');
       await play(r.segments, obj);
       graspLine.visible = false;
-      obj.position.set(r.object_end[0], r.object_end[1], size / 2);
-      obj.quaternion.identity();
+      const e = r.object_end;
+      obj.position.set(e[0], e[1], size[2] / 2);
+      obj.quaternion.set(e[3], e[4], e[5], e[6]);
+      // keep the turn it was set down with
+      yaw = new THREE.Euler().setFromQuaternion(obj.quaternion, 'ZYX').z;
+      $('objyaw').value = Math.round((yaw * 180) / Math.PI);
+      $('objyawv').textContent = `${$('objyaw').value}°`;
       // next time: bring it back
       place.position.set(c.x, c.y, 0.002);
     } catch (err) {
@@ -591,7 +641,7 @@ const modes = {};
       transform.setMode('translate');
       transform.showZ = false;
       select(obj);
-      stats([['', 'Drag the box and the blue marker, then pick.']]);
+      stats([['', 'Choose an object, drag it and the blue marker, then pick.']]);
     },
     leave() {
       group.visible = false;
@@ -600,8 +650,8 @@ const modes = {};
     },
     click(ray) {
       if (busy) return;
-      const hit = ray.intersectObjects([obj, place])[0];
-      if (hit) select(hit.object);
+      const hit = ray.intersectObjects([objMesh, place])[0];
+      if (hit) select(hit.object === objMesh ? obj : place);
     },
   };
 }

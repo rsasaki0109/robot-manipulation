@@ -77,10 +77,12 @@ server behind it.
 - **Plan**: drag the goal gripper and the obstacles; the ghost arm is the
   pose IK solution (red when it collides), and *Plan & move* runs
   `default_motion_pipeline` in the page.
-- **Pick & place**: drag a box and a place marker; the grasp comes from
-  `default_grasp_pipeline` and the reachability certifier, the reach is
-  planned around the table and the box (the held box is not
-  collision-checked while carried).
+- **Pick & place**: choose a cube, a tea box, a can, a bottle, a ball, a
+  domino or a box too wide for the jaws, scale and turn it, and drag it and
+  a place marker. Grasps are antipodal pairs sampled on the object's
+  surface, certified by IK, and kept where the palm clears the object (a
+  bottle is held near its top); the reach is planned around the table and
+  the object (the held object is not collision-checked while carried).
 - **Active grasp**: a bar whose pose is uncertain and whose heavy end is
   hidden. Step through `ObjectBelief::choose_action`, grasp reactively, or
   click the table to touch it yourself, and watch the belief shrink.
