@@ -17,12 +17,13 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use glam::{DAffine3, DMat3, DQuat, DVec3};
-use robot_foresight::SplitMix64;
+use robot_foresight::{HybridPipeline, SplitMix64};
 use robot_manipulation::tuning::{panda, panda_scenes, static_problem};
 use robot_manipulation::{
-    action_reading, aligned_by_jaws, default_grasp_pipeline, default_motion_pipeline, Aabb,
-    ActivePolicy, BarObject, GraspOutcome, GraspProblem, ManipAction, ObjectBelief, ObjectState,
-    ParallelGripper, PointCloud, ReachabilityCertifier, Reading, SerialChain,
+    action_reading, aligned_by_jaws, default_motion_pipeline, Aabb, ActivePolicy,
+    AntipodalGraspSampler, AntipodalQualityCritic, BarObject, GraspOutcome, GraspProblem,
+    ManipAction, ObjectBelief, ObjectState, ParallelGripper, PointCloud, ReachabilityCertifier,
+    Reading, SerialChain,
 };
 use serde_json::{json, Value};
 
@@ -436,29 +437,33 @@ fn pick_place(req: &Value) -> Res<Value> {
     let arm = arm();
     let q0 = joints(&req["q"], &arm)?;
     let scene = boxes(&req["boxes"])?;
-    let centre = vec3(&req["object"]["center"])?;
-    let size = vec3(&req["object"]["size"])?;
+    let shape = Shape::from_json(&req["object"])?;
     let place = floats(&req["place"])?;
     if place.len() != 2 {
         return Err("place: expected [x, y]".into());
     }
     let seed = req["seed"].as_u64().unwrap_or(1);
-    let object = Aabb {
-        min_m: centre - 0.5 * size,
-        max_m: centre + 0.5 * size,
-    };
     let mut with_object = scene.clone();
-    with_object.push(object);
+    with_object.push(shape.aabb());
 
     let gp = GraspProblem {
-        cloud: Arc::new(PointCloud::sample_box(centre, size, 0.01)),
+        cloud: Arc::new(shape.cloud(0.01)),
         chain: arm.clone(),
         seed_q: q0.clone(),
         max_width_m: OPEN_M - 0.005,
         friction_coefficient: 0.4,
         pregrasp_offset_m: 0.12,
     };
-    let decision = default_grasp_pipeline(seed).decide(&gp);
+    let pipeline = HybridPipeline::new(seed)
+        .with_proposer(AntipodalGraspSampler {
+            attempts: 400,
+            max_candidates: 40,
+            ..AntipodalGraspSampler::default()
+        })
+        .with_critic(1.0, AntipodalQualityCritic)
+        .with_certifier(ReachabilityCertifier::default());
+    let decision = pipeline.decide(&gp);
+    let sampled = decision.evaluated.len();
     let mut candidates: Vec<_> = decision
         .evaluated
         .iter()
@@ -468,8 +473,20 @@ fn pick_place(req: &Value) -> Res<Value> {
     if let Some(s) = decision.selected() {
         candidates.insert(0, s.candidate.solution);
     }
+    let certified = candidates.len();
+    if certified == 0 {
+        return Err(if sampled == 0 {
+            "no antipodal grasp: the object is wider than the jaws open".into()
+        } else {
+            "no grasp the arm can reach".into()
+        });
+    }
+    // the palm must clear the object and the fingers the table
+    candidates.retain(|g| shape.hand_clears(&gp.cloud, g));
     if candidates.is_empty() {
-        return Err("no certified grasp on this box (too wide for the jaws?)".into());
+        return Err(format!(
+            "{certified} reachable grasps, but in each the palm would hit the object or the fingers the table"
+        ));
     }
     let certifier = ReachabilityCertifier::default();
     let mut last_err = String::new();
@@ -484,7 +501,7 @@ fn pick_place(req: &Value) -> Res<Value> {
             &q0,
             g,
             &cfg,
-            centre,
+            shape.frame(),
             place[0],
             place[1],
             seed,
@@ -499,7 +516,9 @@ fn pick_place(req: &Value) -> Res<Value> {
                         "width": g.width_m,
                     },
                     "candidates": candidates.len(),
-                    "object_end": end.to_array(),
+                    "certified": certified,
+                    "sampled": sampled,
+                    "object_end": pose7(&end),
                 }));
             }
             Err(e) => last_err = e,
@@ -516,17 +535,18 @@ fn pick_with(
     q0: &[f64],
     g: &robot_manipulation::GraspCandidate,
     cfg: &robot_manipulation::GraspConfigurations,
-    centre: DVec3,
+    obj: DAffine3,
     px: f64,
     py: f64,
     seed: u64,
-) -> Res<(Vec<Segment>, DVec3)> {
+) -> Res<(Vec<Segment>, DAffine3)> {
+    let centre = obj.translation;
     let mut segs = Vec::new();
     let (q_pre, q_grasp) = (cfg.pregrasp_q.clone(), cfg.grasp_q.clone());
     let (reach, _) =
         transit(arm, with_object, q0, &q_pre, seed).map_err(|e| format!("reach: {e}"))?;
     segs.push(Segment {
-        label: "reach the pre-grasp (planned around the box too)".into(),
+        label: "reach the pre-grasp (planned around the object too)".into(),
         q: reach,
         opening: [OPEN_M, OPEN_M],
         object: None,
@@ -545,7 +565,6 @@ fn pick_with(
         object: None,
     });
     let tool_grasp = arm.end_effector(&q_grasp);
-    let obj = DAffine3::from_translation(centre);
     let held = tool_grasp.inverse() * obj;
     let carried = |qs: &[Vec<f64>]| -> Vec<[f64; 7]> {
         qs.iter()
@@ -569,7 +588,7 @@ fn pick_with(
     let (carry, _) =
         transit(arm, scene, &q_lift, &q_above, seed + 1).map_err(|e| format!("carry: {e}"))?;
     segs.push(Segment {
-        label: "carry (the held box is not collision-checked)".into(),
+        label: "carry (the held object is not collision-checked)".into(),
         object: Some(carried(&carry)),
         q: carry,
         opening: [width, width],
@@ -596,8 +615,158 @@ fn pick_with(
         opening: [OPEN_M, OPEN_M],
         object: None,
     });
-    let end = (arm.end_effector(&q_down) * held).translation;
+    let end = arm.end_effector(&q_down) * held;
     Ok((segs, end))
+}
+
+// ---------------------------------------------------------- objects
+
+/// Depth (m) of the Panda's fingers from the palm to the tool point, less a
+/// little margin: object surface farther back than this along the approach
+/// would be inside the hand.
+const FINGER_DEPTH_M: f64 = 0.04;
+/// Lowest grasp centre (m) above the table: the fingers' own width.
+const MIN_GRASP_Z_M: f64 = 0.008;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Box,
+    Cylinder,
+    Sphere,
+}
+
+/// An object on the table: a box (`size` its edges), an upright cylinder
+/// (`size.x` its diameter, `size.z` its height) or a sphere (`size.x` its
+/// diameter), turned by `yaw` about the vertical.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    kind: Kind,
+    size: DVec3,
+    centre: DVec3,
+    yaw: f64,
+}
+
+impl Shape {
+    fn from_json(v: &Value) -> Res<Self> {
+        let kind = match v["shape"].as_str().unwrap_or("box") {
+            "box" => Kind::Box,
+            "cylinder" => Kind::Cylinder,
+            "sphere" => Kind::Sphere,
+            other => return Err(format!("unknown shape {other:?}")),
+        };
+        let mut size = vec3(&v["size"])?;
+        match kind {
+            Kind::Cylinder => size.y = size.x,
+            Kind::Sphere => size = DVec3::splat(size.x),
+            Kind::Box => {}
+        }
+        if size.min_element() <= 0.005 || size.max_element() > 0.4 {
+            return Err("object sizes must be between 0.5 and 40 cm".into());
+        }
+        Ok(Self {
+            kind,
+            size,
+            centre: vec3(&v["center"])?,
+            yaw: v["yaw"].as_f64().unwrap_or(0.0),
+        })
+    }
+
+    fn frame(&self) -> DAffine3 {
+        DAffine3::from_rotation_translation(DQuat::from_rotation_z(self.yaw), self.centre)
+    }
+
+    /// The axis-aligned box around it, an obstacle for the reach.
+    fn aabb(&self) -> Aabb {
+        let r = DMat3::from_rotation_z(self.yaw);
+        let h = 0.5 * self.size;
+        let half = match self.kind {
+            Kind::Box => DVec3::new(
+                r.x_axis.x.abs() * h.x + r.y_axis.x.abs() * h.y,
+                r.x_axis.y.abs() * h.x + r.y_axis.y.abs() * h.y,
+                h.z,
+            ),
+            Kind::Cylinder | Kind::Sphere => h,
+        };
+        Aabb {
+            min_m: self.centre - half,
+            max_m: self.centre + half,
+        }
+    }
+
+    /// Surface points with outward normals, about `spacing` apart.
+    fn cloud(&self, spacing: f64) -> PointCloud {
+        let mut local = match self.kind {
+            Kind::Box => PointCloud::sample_box(DVec3::ZERO, self.size, spacing),
+            Kind::Cylinder => {
+                let (r, h) = (0.5 * self.size.x, self.size.z);
+                let mut c = PointCloud::default();
+                let around = ((std::f64::consts::TAU * r / spacing).ceil() as usize).max(12);
+                let up = ((h / spacing).ceil() as usize).max(2);
+                for i in 0..around {
+                    let a = std::f64::consts::TAU * i as f64 / around as f64;
+                    let n = DVec3::new(a.cos(), a.sin(), 0.0);
+                    for j in 0..=up {
+                        c.points
+                            .push(n * r + DVec3::Z * (-0.5 * h + h * j as f64 / up as f64));
+                        c.normals.push(n);
+                    }
+                }
+                let rings = ((r / spacing).ceil() as usize).max(1);
+                for k in 0..=rings {
+                    let rr = r * k as f64 / rings as f64;
+                    let m = ((std::f64::consts::TAU * rr / spacing).ceil() as usize).max(1);
+                    for i in 0..m {
+                        let a = std::f64::consts::TAU * i as f64 / m as f64;
+                        for z in [-1.0, 1.0] {
+                            c.points
+                                .push(DVec3::new(rr * a.cos(), rr * a.sin(), 0.5 * h * z));
+                            c.normals.push(DVec3::Z * z);
+                        }
+                    }
+                }
+                c
+            }
+            Kind::Sphere => {
+                let r = 0.5 * self.size.x;
+                let n = ((4.0 * std::f64::consts::PI * r * r / (spacing * spacing)).ceil()
+                    as usize)
+                    .max(60);
+                let golden = std::f64::consts::PI * (3.0 - 5f64.sqrt());
+                let mut c = PointCloud::default();
+                for i in 0..n {
+                    let z = 1.0 - 2.0 * (i as f64 + 0.5) / n as f64;
+                    let rho = (1.0 - z * z).sqrt();
+                    let a = golden * i as f64;
+                    let d = DVec3::new(rho * a.cos(), rho * a.sin(), z);
+                    c.points.push(d * r);
+                    c.normals.push(d);
+                }
+                c
+            }
+        };
+        let f = self.frame();
+        for p in &mut local.points {
+            *p = f.transform_point3(*p);
+        }
+        for n in &mut local.normals {
+            *n = f.transform_vector3(*n);
+        }
+        local
+    }
+
+    /// Whether the hand fits the grasp: no surface point lies deeper than
+    /// the fingers towards the palm, and the grasp is above the table by
+    /// the fingers' width.
+    fn hand_clears(&self, cloud: &PointCloud, g: &robot_manipulation::GraspCandidate) -> bool {
+        let back = -g.approach_axis.normalize();
+        let deepest = cloud
+            .points
+            .iter()
+            .map(|p| (*p - g.center_m).dot(back))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let floor = self.centre.z - 0.5 * self.size.z;
+        deepest <= FINGER_DEPTH_M && g.center_m.z - floor >= MIN_GRASP_Z_M
+    }
 }
 
 // ---------------------------------------------------------- active grasping
@@ -1033,7 +1202,7 @@ mod tests {
         let table = json!([{ "min": [0.3, -0.8, -0.05], "max": [1.1, 0.8, 0.0] }]);
         let r = call(json!({
             "cmd": "pick_place", "q": HOME, "boxes": table,
-            "object": { "center": [0.55, -0.2, 0.03], "size": [0.05, 0.05, 0.06] },
+            "object": { "shape": "box", "center": [0.55, -0.2, 0.03], "size": [0.05, 0.05, 0.06] },
             "place": [0.5, 0.25],
         }));
         assert!(r["segments"].is_array(), "{r}");
@@ -1043,6 +1212,34 @@ mod tests {
             "{end:?}"
         );
         assert!((end[2] - 0.03).abs() < 0.01, "{end:?}");
+    }
+
+    #[test]
+    fn picks_every_preset_that_fits_and_explains_the_rest() {
+        let table = json!([{ "min": [0.3, -0.8, -0.05], "max": [1.1, 0.8, 0.0] }]);
+        let fits = [
+            ("box", [0.04, 0.12, 0.07], 0.3),
+            ("cylinder", [0.066, 0.066, 0.10], 0.0),
+            ("cylinder", [0.06, 0.06, 0.20], 0.0),
+            ("sphere", [0.06, 0.06, 0.06], 0.0),
+            ("box", [0.08, 0.03, 0.02], 0.7),
+        ];
+        for (shape, size, yaw) in fits {
+            let r = call(json!({
+                "cmd": "pick_place", "q": HOME, "boxes": table,
+                "object": { "shape": shape, "center": [0.55, -0.2, size[2] / 2.0], "size": size, "yaw": yaw },
+                "place": [0.5, 0.25],
+            }));
+            assert!(r["segments"].is_array(), "{shape} {size:?}: {r}");
+            let end = floats(&r["object_end"]).unwrap();
+            assert!((end[2] - size[2] / 2.0).abs() < 0.01, "{shape}: {end:?}");
+        }
+        let r = call(json!({
+            "cmd": "pick_place", "q": HOME, "boxes": table,
+            "object": { "shape": "box", "center": [0.55, -0.2, 0.05], "size": [0.1, 0.1, 0.1] },
+            "place": [0.5, 0.25],
+        }));
+        assert!(r["error"].as_str().unwrap().contains("wider"), "{r}");
     }
 
     #[test]
