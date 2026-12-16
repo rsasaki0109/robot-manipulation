@@ -25,6 +25,9 @@
 //!   object's pose and centre of mass, sharpened by what failed grasps feel
 //!   (a finger on the top face, the jaws squaring the object up, the wrist
 //!   torque while lifting).
+//! - [`Cloth`] is a towel simulated with XPBD for pinch-and-fold
+//!   manipulation, and [`Cloth::choose_spread`] spreads it out again by
+//!   trying candidate pulls in simulation first.
 //! - [`run_episode`] picks an object off a conveyor with perception,
 //!   estimation ([`MotionFilter`]), planning ([`TaskSpaceMpc`]) and control
 //!   running asynchronously ([`Architecture::Streaming`]), or stopping to
@@ -58,7 +61,7 @@ pub use chain::{
     Capsule, DhParams, Joint, JointKind, JointPlacement, PoseIk, SerialChain, HULL_REFINE_M,
     ORIENTATION_LENGTH_M,
 };
-pub use cloth::Cloth;
+pub use cloth::{Cloth, ClothMove, SpreadChoice};
 pub use grasp::{
     grasp_features, AntipodalGraspSampler, AntipodalQualityCritic, GraspCandidate,
     GraspConfigurations, GraspProblem, LearnedGraspScorer, PointCloud, ReachabilityCertifier,

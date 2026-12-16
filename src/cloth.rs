@@ -24,6 +24,11 @@
 //! Speeds are capped at a fifth of the thickness per substep (Müller's
 //! cap against tunnelling), 1.8 m/s with the defaults.
 //!
+//! [`Cloth::choose_spread`] spreads a crumpled cloth out again by
+//! looking ahead: it tries pulling corners and edge points to where a flat
+//! cloth would have them, in simulation, and keeps the move that covers
+//! the most table.
+//!
 //! What it does not model: the arm and the fingers touch the cloth only at
 //! the pinched particle (anything else passes through the gripper), and
 //! the cloth has no thickness between particles, so a corner can slip
@@ -578,6 +583,203 @@ impl Cloth {
     }
 }
 
+/// One pinch-and-place move: pinch `particle` (at `pick`) and lay it at
+/// `place`, carried over an arc `lift` high.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClothMove {
+    /// The particle the fingertips will catch there.
+    pub particle: usize,
+    /// Where the fingertips close, m.
+    pub pick: DVec3,
+    /// Where they open again, m.
+    pub place: DVec3,
+    /// Height of the arc, m.
+    pub lift: f64,
+}
+
+/// How far past its flat place a stretching pull lays a particle (m).
+const OVERSHOOT_M: f64 = 0.02;
+
+impl ClothMove {
+    /// A low pull: an arc as high as half the distance, at least 6 cm.
+    #[must_use]
+    pub fn pull(particle: usize, pick: DVec3, place: DVec3) -> Self {
+        let span = (place - pick).truncate().length();
+        Self {
+            particle,
+            pick,
+            place,
+            lift: (0.5 * span).max(0.06),
+        }
+    }
+
+    /// The fingertips' path for this move at `fps` points a second: over
+    /// the arc at 15 cm/s of travel (at least 1.5 s), eased at both ends.
+    #[must_use]
+    pub fn arc(&self, fps: f64) -> Vec<DVec3> {
+        let ease = |s: f64| 0.5 - 0.5 * (std::f64::consts::PI * s).cos();
+        let span = (self.place - self.pick).truncate().length();
+        let n = ((span / 0.15).max(1.5) * fps).ceil() as usize;
+        (1..=n)
+            .map(|i| {
+                let s = ease(i as f64 / n as f64);
+                self.pick.lerp(self.place, s)
+                    + DVec3::Z * self.lift * (std::f64::consts::PI * s).sin()
+            })
+            .collect()
+    }
+}
+
+/// What [`Cloth::choose_spread`] decided, and every move it tried.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpreadChoice {
+    /// The move whose simulated outcome covered the most table.
+    pub best: ClothMove,
+    /// The cloth's coverage now.
+    pub coverage_now: f64,
+    /// Coverage each candidate reached in simulation, best first.
+    pub tried: Vec<(ClothMove, f64)>,
+}
+
+/// Frames per second of the look-ahead rollouts.
+const ROLLOUT_FPS: f64 = 60.0;
+/// Seconds a rollout lets the cloth settle after letting go.
+const ROLLOUT_SETTLE_S: f64 = 1.0;
+
+impl Cloth {
+    /// Where each particle would lie if the cloth were spread flat, in the
+    /// best-fitting place and turn for how it lies now (2-D Procrustes:
+    /// the centroid, and the turn that best maps the flat grid onto it).
+    #[must_use]
+    pub fn flat_targets(&self) -> Vec<DVec3> {
+        let n = self.positions.len() as f64;
+        let centre = self.positions.iter().copied().sum::<DVec3>() / n;
+        let half = DVec3::new(
+            0.5 * self.spacing * (self.nx - 1) as f64,
+            0.5 * self.spacing * (self.ny - 1) as f64,
+            0.0,
+        );
+        let flat = |k: usize| {
+            DVec3::new(
+                (k % self.nx) as f64 * self.spacing,
+                (k / self.nx) as f64 * self.spacing,
+                0.0,
+            ) - half
+        };
+        let (mut dot, mut cross) = (0.0, 0.0);
+        for (k, p) in self.positions.iter().enumerate() {
+            let (f, d) = (flat(k), *p - centre);
+            dot += f.x * d.x + f.y * d.y;
+            cross += f.x * d.y - f.y * d.x;
+        }
+        let (sin, cos) = cross.atan2(dot).sin_cos();
+        let floor = self.ground_z + 0.5 * self.thickness_m;
+        (0..self.positions.len())
+            .map(|k| {
+                let f = flat(k);
+                DVec3::new(
+                    centre.x + cos * f.x - sin * f.y,
+                    centre.y + sin * f.x + cos * f.y,
+                    floor,
+                )
+            })
+            .collect()
+    }
+
+    /// Candidate spreading moves: catch the top layer where a particle
+    /// lies far from where the flat cloth would have it (the most
+    /// displaced first, picks at least 3 cm apart), and drag the particle
+    /// caught to its flat place, or 2 cm past it outward to draw wrinkles
+    /// out, over a low arc. `keep` limits where a place may be (the reach
+    /// of the arm, the table).
+    pub fn spread_candidates(&self, keep: impl Fn(DVec3) -> bool) -> Vec<ClothMove> {
+        const PULLS: usize = 6;
+        let target = self.flat_targets();
+        let off = |k: usize| (self.positions[k] - target[k]).truncate().length();
+        let catch = |k: usize| -> Option<(usize, DVec3, DVec3)> {
+            let at = self.positions[k];
+            // fingers close on the top layer over that point
+            let top = self
+                .positions
+                .iter()
+                .filter(|p| (**p - at).truncate().length() < 0.012)
+                .map(|p| p.z)
+                .fold(at.z, f64::max);
+            let q = self.pinchable(DVec3::new(at.x, at.y, top), 0.02)?;
+            let place = target[q] + DVec3::Z * 0.002;
+            keep(place).then(|| (q, self.positions[q] + DVec3::Z * 0.002, place))
+        };
+        let centre = target.iter().copied().sum::<DVec3>() / target.len() as f64;
+        let mut out: Vec<ClothMove> = Vec::new();
+        let mut order: Vec<usize> = (0..self.positions.len()).collect();
+        order.sort_by(|&a, &b| off(b).total_cmp(&off(a)));
+        for k in order {
+            if out.len() >= 2 * PULLS || off(k) < 0.02 {
+                break;
+            }
+            if out
+                .iter()
+                .any(|m| (m.pick - self.positions[k]).truncate().length() < 0.03)
+            {
+                continue;
+            }
+            if let Some((q, pick, place)) = catch(k) {
+                if off(q) >= 0.02 && out.iter().all(|m| m.particle != q) {
+                    out.push(ClothMove::pull(q, pick, place));
+                    // and a pull 2 cm past it, outward, to draw wrinkles out
+                    let out_dir = (place - centre).truncate().normalize_or_zero().extend(0.0);
+                    let far = place + out_dir * OVERSHOOT_M;
+                    if keep(far) {
+                        out.push(ClothMove::pull(q, pick, far));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Plays `mv` on a copy of the cloth (pinch, carry, let go, settle)
+    /// and returns the copy.
+    #[must_use]
+    pub fn rollout(&self, mv: &ClothMove) -> Cloth {
+        let mut c = self.clone();
+        c.release();
+        let dt = 1.0 / ROLLOUT_FPS;
+        if c.grasp(mv.pick, 0.025).is_none() {
+            return c;
+        }
+        for p in mv.arc(ROLLOUT_FPS) {
+            c.step(dt, p);
+        }
+        c.release();
+        for _ in 0..(ROLLOUT_SETTLE_S * ROLLOUT_FPS) as usize {
+            c.step(dt, mv.place);
+        }
+        c
+    }
+
+    /// Model-predictive spreading: tries every
+    /// [`Cloth::spread_candidates`] move in simulation and picks the one
+    /// that leaves the most table covered. `None` if no move is predicted
+    /// to cover at least one percentage point more than now (the cloth is
+    /// as flat as these moves get it, or every place is out of `keep`).
+    pub fn choose_spread(&self, keep: impl Fn(DVec3) -> bool) -> Option<SpreadChoice> {
+        let mut tried: Vec<(ClothMove, f64)> = self
+            .spread_candidates(keep)
+            .into_iter()
+            .map(|m| (m, self.rollout(&m).coverage()))
+            .collect();
+        tried.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let now = self.coverage();
+        let &(best, predicted) = tried.first()?;
+        (predicted >= now + 0.01).then_some(SpreadChoice {
+            best,
+            coverage_now: now,
+            tried,
+        })
+    }
+}
+
 fn inside_xy(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> bool {
     let cross =
         |o: DVec3, u: DVec3, v: DVec3| (u.x - o.x) * (v.y - o.y) - (u.y - o.y) * (v.x - o.x);
@@ -812,6 +1014,74 @@ mod tests {
             c.positions()[p].z > 0.8 * c.thickness_m,
             "pinched the lower layer at {}",
             c.positions()[p].z
+        );
+    }
+
+    fn keep(p: DVec3) -> bool {
+        (0.3..0.75).contains(&p.x) && p.y.abs() < 0.35
+    }
+
+    /// Plays `m` as the arm would: at 60 Hz, then a 1.5 s settle.
+    fn execute(c: &mut Cloth, m: &ClothMove) {
+        assert!(c.grasp(m.pick, 0.025).is_some());
+        follow(c, &m.arc(FPS));
+        c.release();
+        settle(c, 1.5);
+    }
+
+    #[test]
+    fn a_flat_cloth_needs_no_spreading() {
+        assert!(towel().choose_spread(keep).is_none());
+    }
+
+    #[test]
+    fn spreading_undoes_a_diagonal_fold_as_predicted() {
+        let mut c = towel();
+        let [a, _, far, _] = c.corners();
+        let (from, to) = (
+            c.positions()[a],
+            c.positions()[far] + DVec3::Z * c.thickness_m,
+        );
+        pinch_and_place(&mut c, from, to, 0.12);
+        let folded = c.coverage();
+        let mut moves = 0;
+        while let Some(choice) = c.choose_spread(keep) {
+            let predicted = choice.tried[0].1;
+            assert!(choice.tried.iter().all(|t| t.1 <= predicted));
+            execute(&mut c, &choice.best);
+            let got = c.coverage();
+            assert!(
+                (got - predicted).abs() < 0.05,
+                "predicted {predicted}, got {got}"
+            );
+            moves += 1;
+            assert!(moves <= 4, "still spreading after {moves} moves");
+        }
+        assert!(c.coverage() > 0.9, "{folded} -> {}", c.coverage());
+    }
+
+    #[test]
+    fn spreading_improves_a_crumple_then_stops() {
+        let mut c = towel();
+        let centre = c.positions()[c.index(12, 12)];
+        assert!(c.grasp(centre, 0.02).is_some());
+        let up: Vec<DVec3> = (1..=60)
+            .map(|k| centre + DVec3::Z * 0.4 * f64::from(k) / 60.0)
+            .collect();
+        follow(&mut c, &up);
+        c.release();
+        settle(&mut c, 2.0);
+        let crumpled = c.coverage();
+        let mut moves = 0;
+        while let Some(choice) = c.choose_spread(keep) {
+            execute(&mut c, &choice.best);
+            moves += 1;
+            assert!(moves <= 6, "no end to spreading");
+        }
+        assert!(
+            c.coverage() > crumpled + 0.05,
+            "{crumpled} -> {}",
+            c.coverage()
         );
     }
 }
