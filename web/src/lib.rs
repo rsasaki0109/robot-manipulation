@@ -1,0 +1,1063 @@
+//! The interactive simulation's WebAssembly module (`web/site`).
+//!
+//! The page sends a JSON request and reads a JSON reply through linear
+//! memory: `alloc` a buffer, write the request into it, `call` it (the
+//! buffer is consumed) and read `out_len` bytes at `out_ptr`. No bindings
+//! generator is involved, so a plain `cargo build --target
+//! wasm32-unknown-unknown` builds it. [`handle`] is the same interface for
+//! native tests.
+//!
+//! Every motion is planned by this crate: transits by
+//! `default_motion_pipeline` (RRT-Connect, retimed and certified), grasps by
+//! `default_grasp_pipeline` and the reachability certifier, poses by the
+//! Panda's pose IK, and the active-grasping actions by
+//! `ObjectBelief::choose_action` against a hidden true state.
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use glam::{DAffine3, DMat3, DQuat, DVec3};
+use robot_foresight::SplitMix64;
+use robot_manipulation::tuning::{panda, panda_scenes, static_problem};
+use robot_manipulation::{
+    action_reading, aligned_by_jaws, default_grasp_pipeline, default_motion_pipeline, Aabb,
+    ActivePolicy, BarObject, GraspOutcome, GraspProblem, ManipAction, ObjectBelief, ObjectState,
+    ParallelGripper, PointCloud, ReachabilityCertifier, Reading, SerialChain,
+};
+use serde_json::{json, Value};
+
+/// Sample period (s) of the motions sent to the page.
+const DT: f64 = 1.0 / 30.0;
+/// The Panda's ready configuration.
+const HOME: [f64; 7] = [0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785];
+/// Jaw opening (m) of the Panda's open gripper.
+const OPEN_M: f64 = 0.08;
+
+type Res<T> = Result<T, String>;
+
+/// The Panda with its tool frame turned so that tool x is the jaws'
+/// closing direction, the convention of [`robot_manipulation::GraspCandidate`]
+/// and [`TopDownGrasp`] (the Panda's fingers slide along its TCP's y axis).
+fn jaw_chain() -> SerialChain {
+    let mut arm = panda();
+    arm.tool *= DAffine3::from_rotation_z(std::f64::consts::FRAC_PI_2);
+    arm
+}
+
+thread_local! {
+    static ARM: Arc<SerialChain> = Arc::new(jaw_chain());
+    static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
+}
+
+fn arm() -> Arc<SerialChain> {
+    ARM.with(Arc::clone)
+}
+
+/// A buffer of `len` bytes for a request.
+#[no_mangle]
+pub extern "C" fn alloc(len: usize) -> *mut u8 {
+    let mut v = Vec::<u8>::with_capacity(len.max(1));
+    let p = v.as_mut_ptr();
+    std::mem::forget(v);
+    p
+}
+
+/// Handles the request of `len` bytes at `ptr` (a buffer from [`alloc`],
+/// which this frees) and returns the length of the reply.
+///
+/// # Safety
+///
+/// `ptr` must come from `alloc(len)` and hold `len` written bytes.
+#[no_mangle]
+pub unsafe extern "C" fn call(ptr: *mut u8, len: usize) -> usize {
+    // SAFETY: the caller passes a buffer from `alloc(len)`, fully written.
+    let bytes = unsafe { Vec::from_raw_parts(ptr, len, len.max(1)) };
+    let reply = match std::str::from_utf8(&bytes) {
+        Ok(s) => handle(s),
+        Err(e) => json!({ "error": e.to_string() }).to_string(),
+    };
+    OUT.with(|o| {
+        *o.borrow_mut() = reply.into_bytes();
+        o.borrow().len()
+    })
+}
+
+/// Where the last reply starts.
+#[no_mangle]
+pub extern "C" fn out_ptr() -> *const u8 {
+    OUT.with(|o| o.borrow().as_ptr())
+}
+
+/// Answers one JSON request (`{"cmd": ..., ...}`) with a JSON reply, or
+/// `{"error": ...}`.
+#[must_use]
+pub fn handle(request: &str) -> String {
+    let reply = serde_json::from_str::<Value>(request)
+        .map_err(|e| e.to_string())
+        .and_then(|req| {
+            let cmd = req["cmd"].as_str().unwrap_or("").to_owned();
+            match cmd.as_str() {
+                "init" => Ok(init()),
+                "fk" => fk(&req),
+                "check" => check(&req),
+                "ik" => ik_request(&req),
+                "plan" => plan_request(&req),
+                "pick_place" => pick_place(&req),
+                "active_reset" => active_reset(&req),
+                "active_state" => with_active(|a| Ok(a.state())),
+                "active_choose" => with_active(|a| Ok(a.choose())),
+                "active_do" => active_do(&req),
+                _ => Err(format!("unknown command {cmd:?}")),
+            }
+        });
+    match reply {
+        Ok(v) => v.to_string(),
+        Err(e) => json!({ "error": e }).to_string(),
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn floats(v: &Value) -> Res<Vec<f64>> {
+    v.as_array()
+        .ok_or("expected an array of numbers")?
+        .iter()
+        .map(|x| x.as_f64().ok_or_else(|| "expected a number".to_owned()))
+        .collect()
+}
+
+fn vec3(v: &Value) -> Res<DVec3> {
+    let f = floats(v)?;
+    if f.len() != 3 {
+        return Err("expected [x, y, z]".into());
+    }
+    Ok(DVec3::new(f[0], f[1], f[2]))
+}
+
+fn joints(v: &Value, arm: &SerialChain) -> Res<Vec<f64>> {
+    let q = floats(v)?;
+    arm.check_q(&q).map_err(|e| e.to_string())?;
+    Ok(q)
+}
+
+fn boxes(v: &Value) -> Res<Vec<Aabb>> {
+    let Some(list) = v.as_array() else {
+        return Ok(Vec::new());
+    };
+    list.iter()
+        .map(|b| {
+            Ok(Aabb {
+                min_m: vec3(&b["min"])?,
+                max_m: vec3(&b["max"])?,
+            })
+        })
+        .collect()
+}
+
+fn box_json(b: &Aabb) -> Value {
+    json!({ "min": b.min_m.to_array(), "max": b.max_m.to_array() })
+}
+
+/// A finite number for JSON (infinite clearance is sent as 1e9).
+fn finite(x: f64) -> f64 {
+    if x.is_finite() {
+        x
+    } else {
+        1e9
+    }
+}
+
+/// Rotation (column-major 3x3) and translation of a frame, 12 numbers.
+fn frame_json(t: &DAffine3) -> Vec<f64> {
+    let m = t.matrix3.to_cols_array();
+    let mut out = m.to_vec();
+    out.extend(t.translation.to_array());
+    out
+}
+
+fn pose7(t: &DAffine3) -> [f64; 7] {
+    let q = DQuat::from_mat3(&t.matrix3);
+    [
+        t.translation.x,
+        t.translation.y,
+        t.translation.z,
+        q.x,
+        q.y,
+        q.z,
+        q.w,
+    ]
+}
+
+fn dist(a: &[f64], b: &[f64]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// A tool pose whose z (the approach) points straight down and whose x
+/// (the jaws' closing direction) is at `yaw`.
+fn top_down(p: DVec3, yaw: f64) -> DAffine3 {
+    let z = DVec3::NEG_Z;
+    let x = DVec3::new(yaw.cos(), yaw.sin(), 0.0);
+    DAffine3 {
+        matrix3: DMat3::from_cols(x, z.cross(x), z),
+        translation: p,
+    }
+}
+
+/// Pose IK from `seed`, then from home and random restarts; the first
+/// solution within 1 mm and 0.01 rad.
+fn ik(arm: &SerialChain, target: DAffine3, seed: &[f64]) -> Res<Vec<f64>> {
+    let mut seeds = vec![seed.to_vec(), HOME.to_vec()];
+    let mut rng = SplitMix64::new(7);
+    for _ in 0..12 {
+        seeds.push(
+            arm.joints
+                .iter()
+                .map(|j| rng.uniform(j.lower, j.upper))
+                .collect(),
+        );
+    }
+    let mut best = f64::INFINITY;
+    for s in seeds {
+        if let Ok(r) = arm.solve_pose_ik(target, &s, 300) {
+            if r.position_error_m < 1e-3 && r.orientation_error_rad < 1e-2 {
+                return Ok(r.q);
+            }
+            best = best.min(r.position_error_m);
+        }
+    }
+    Err(format!("no IK solution (closest {:.0} mm off)", 1e3 * best))
+}
+
+/// One leg of a motion: joint samples every [`DT`], the jaw opening at its
+/// ends, and the object's pose per sample while it moves.
+struct Segment {
+    label: String,
+    q: Vec<Vec<f64>>,
+    opening: [f64; 2],
+    object: Option<Vec<[f64; 7]>>,
+}
+
+impl Segment {
+    fn json(&self) -> Value {
+        json!({
+            "label": self.label,
+            "q": self.q,
+            "opening": self.opening,
+            "object": self.object,
+        })
+    }
+}
+
+fn segments_json(s: &[Segment]) -> Value {
+    Value::Array(s.iter().map(Segment::json).collect())
+}
+
+/// Joint-space interpolation over `secs` (eased), without the first sample.
+fn lerp_q(from: &[f64], to: &[f64], secs: f64) -> Vec<Vec<f64>> {
+    let n = (secs / DT).ceil().max(1.0) as usize;
+    (1..=n)
+        .map(|i| {
+            let s = i as f64 / n as f64;
+            let s = 0.5 - 0.5 * (std::f64::consts::PI * s).cos();
+            from.iter().zip(to).map(|(a, b)| a + (b - a) * s).collect()
+        })
+        .collect()
+}
+
+/// A straight tool move from the current pose to `to` over `secs`, by IK
+/// at every sample seeded with the last.
+fn tool_line(arm: &SerialChain, q: &[f64], to: DAffine3, secs: f64) -> Res<Vec<Vec<f64>>> {
+    let from = arm.end_effector(q);
+    let (r0, r1) = (
+        DQuat::from_mat3(&from.matrix3),
+        DQuat::from_mat3(&to.matrix3),
+    );
+    let n = (secs / DT).ceil().max(1.0) as usize;
+    let mut out = Vec::with_capacity(n);
+    let mut seed = q.to_vec();
+    for i in 1..=n {
+        let s = i as f64 / n as f64;
+        let s = 0.5 - 0.5 * (std::f64::consts::PI * s).cos();
+        let pose = DAffine3 {
+            matrix3: DMat3::from_quat(r0.slerp(r1, s)),
+            translation: from.translation.lerp(to.translation, s),
+        };
+        let r = arm
+            .solve_pose_ik(pose, &seed, 100)
+            .map_err(|e| e.to_string())?;
+        if r.position_error_m > 2e-3 {
+            // fall back to a fresh solution (and a jump the page will show)
+            seed = ik(arm, pose, &seed)?;
+        } else {
+            seed = r.q;
+        }
+        out.push(seed.clone());
+    }
+    Ok(out)
+}
+
+/// A planned transit, sampled every [`DT`].
+fn transit(
+    arm: &Arc<SerialChain>,
+    scene: &[Aabb],
+    from: &[f64],
+    to: &[f64],
+    seed: u64,
+) -> Res<(Vec<Vec<f64>>, Value)> {
+    let p = static_problem(arm, scene, from.to_vec(), to.to_vec());
+    if p.static_clearance(to) <= 0.0 {
+        return Err("the goal configuration is in collision".into());
+    }
+    if p.static_clearance(from) <= 0.0 {
+        return Err("the start configuration is in collision".into());
+    }
+    let d = default_motion_pipeline(seed).decide(&p);
+    let Some(sel) = d.selected() else {
+        return Err("no collision-free path found".into());
+    };
+    let traj = &sel.candidate.solution;
+    let (t0, t1) = (traj.start_t_s(), traj.end_t_s());
+    let n = ((t1 - t0) / DT).ceil().max(1.0) as usize;
+    let q: Vec<Vec<f64>> = (1..=n)
+        .filter_map(|i| traj.q_at((t0 + i as f64 * DT).min(t1)))
+        .collect();
+    let way: Vec<&Vec<f64>> = traj.waypoints.iter().map(|w| &w.q).collect();
+    let length: f64 = way.windows(2).map(|w| dist(w[0], w[1])).sum();
+    let info = json!({
+        "proposer": sel.candidate.proposer,
+        "duration_s": traj.duration_s(),
+        "path_rad": length,
+        "waypoints": way.len(),
+    });
+    Ok((q, info))
+}
+
+// ---------------------------------------------------------------- commands
+
+fn init() -> Value {
+    let arm = arm();
+    let x = arm.tool.matrix3.x_axis;
+    let hulls: Vec<Value> = arm
+        .hulls
+        .iter()
+        .map(|h| {
+            let n = h.vertices_m.len().max(1) as f64;
+            let c = h.vertices_m.iter().copied().sum::<DVec3>() / n;
+            // the fingers: small hulls near the tool point
+            let finger = if h.vertices_m.len() < 40 && c.dot(arm.tool.matrix3.z_axis) > 0.15 {
+                c.dot(x).signum()
+            } else {
+                0.0
+            };
+            json!({
+                "link": h.link,
+                "name": h.link_name,
+                "finger": finger,
+                "vertices": h.vertices_m.iter().flat_map(|v| v.to_array()).collect::<Vec<_>>(),
+                "faces": h.faces.iter().flatten().collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let scenes: Vec<Value> = panda_scenes()
+        .iter()
+        .map(|(name, b)| json!({ "name": name, "boxes": b.iter().map(box_json).collect::<Vec<_>>() }))
+        .collect();
+    json!({
+        "dof": arm.dof(),
+        "limits": arm.joints.iter().map(|j| [j.lower, j.upper]).collect::<Vec<_>>(),
+        "home": HOME,
+        "hulls": hulls,
+        "jaw_axis": x.to_array(),
+        "open_m": OPEN_M,
+        "scenes": scenes,
+    })
+}
+
+fn fk(req: &Value) -> Res<Value> {
+    let arm = arm();
+    let q = joints(&req["q"], &arm)?;
+    Ok(json!({
+        "links": arm.link_frames(&q).iter().map(frame_json).collect::<Vec<_>>(),
+        "tool": frame_json(&arm.end_effector(&q)),
+    }))
+}
+
+fn check(req: &Value) -> Res<Value> {
+    let arm = arm();
+    let q = joints(&req["q"], &arm)?;
+    let scene = boxes(&req["boxes"])?;
+    let p = static_problem(&arm, &scene, q.clone(), q.clone());
+    let c = p.static_clearance(&q);
+    Ok(json!({ "clearance": finite(c), "colliding": c <= 0.0 }))
+}
+
+fn ik_request(req: &Value) -> Res<Value> {
+    let arm = arm();
+    let seed = joints(&req["seed"], &arm)?;
+    let pos = vec3(&req["pos"])?;
+    let target = match (req.get("approach"), req.get("closing")) {
+        (Some(a), Some(c)) => {
+            let z = vec3(a)?.normalize();
+            let x = vec3(c)?;
+            let x = (x - z * x.dot(z)).normalize();
+            DAffine3 {
+                matrix3: DMat3::from_cols(x, z.cross(x), z),
+                translation: pos,
+            }
+        }
+        _ => top_down(pos, req["yaw"].as_f64().unwrap_or(0.0)),
+    };
+    let q = ik(&arm, target, &seed)?;
+    Ok(json!({ "q": q }))
+}
+
+fn plan_request(req: &Value) -> Res<Value> {
+    let arm = arm();
+    let start = joints(&req["start"], &arm)?;
+    let goal = joints(&req["goal"], &arm)?;
+    let scene = boxes(&req["boxes"])?;
+    let seed = req["seed"].as_u64().unwrap_or(1);
+    let (q, info) = transit(&arm, &scene, &start, &goal, seed)?;
+    let tool: Vec<[f64; 3]> = q
+        .iter()
+        .map(|q| arm.end_effector(q).translation.to_array())
+        .collect();
+    Ok(json!({ "q": q, "tool_path": tool, "info": info }))
+}
+
+/// Grasps the box `object`, lifts it, carries it to `place` (x, y on the
+/// same surface) and sets it down.
+fn pick_place(req: &Value) -> Res<Value> {
+    let arm = arm();
+    let q0 = joints(&req["q"], &arm)?;
+    let scene = boxes(&req["boxes"])?;
+    let centre = vec3(&req["object"]["center"])?;
+    let size = vec3(&req["object"]["size"])?;
+    let place = floats(&req["place"])?;
+    if place.len() != 2 {
+        return Err("place: expected [x, y]".into());
+    }
+    let seed = req["seed"].as_u64().unwrap_or(1);
+    let object = Aabb {
+        min_m: centre - 0.5 * size,
+        max_m: centre + 0.5 * size,
+    };
+    let mut with_object = scene.clone();
+    with_object.push(object);
+
+    let gp = GraspProblem {
+        cloud: Arc::new(PointCloud::sample_box(centre, size, 0.01)),
+        chain: arm.clone(),
+        seed_q: q0.clone(),
+        max_width_m: OPEN_M - 0.005,
+        friction_coefficient: 0.4,
+        pregrasp_offset_m: 0.12,
+    };
+    let decision = default_grasp_pipeline(seed).decide(&gp);
+    let mut candidates: Vec<_> = decision
+        .evaluated
+        .iter()
+        .filter(|e| e.is_selectable())
+        .map(|e| e.candidate.solution)
+        .collect();
+    if let Some(s) = decision.selected() {
+        candidates.insert(0, s.candidate.solution);
+    }
+    if candidates.is_empty() {
+        return Err("no certified grasp on this box (too wide for the jaws?)".into());
+    }
+    let certifier = ReachabilityCertifier::default();
+    let mut last_err = String::new();
+    for g in candidates.iter().take(6) {
+        let Ok(cfg) = certifier.grasp_configurations(&gp, g) else {
+            continue;
+        };
+        match pick_with(
+            &arm,
+            &scene,
+            &with_object,
+            &q0,
+            g,
+            &cfg,
+            centre,
+            place[0],
+            place[1],
+            seed,
+        ) {
+            Ok((segs, end)) => {
+                return Ok(json!({
+                    "segments": segments_json(&segs),
+                    "grasp": {
+                        "center": g.center_m.to_array(),
+                        "closing": g.closing_axis.to_array(),
+                        "approach": g.approach_axis.to_array(),
+                        "width": g.width_m,
+                    },
+                    "candidates": candidates.len(),
+                    "object_end": end.to_array(),
+                }));
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(format!("no grasp could be carried out: {last_err}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_with(
+    arm: &Arc<SerialChain>,
+    scene: &[Aabb],
+    with_object: &[Aabb],
+    q0: &[f64],
+    g: &robot_manipulation::GraspCandidate,
+    cfg: &robot_manipulation::GraspConfigurations,
+    centre: DVec3,
+    px: f64,
+    py: f64,
+    seed: u64,
+) -> Res<(Vec<Segment>, DVec3)> {
+    let mut segs = Vec::new();
+    let (q_pre, q_grasp) = (cfg.pregrasp_q.clone(), cfg.grasp_q.clone());
+    let (reach, _) =
+        transit(arm, with_object, q0, &q_pre, seed).map_err(|e| format!("reach: {e}"))?;
+    segs.push(Segment {
+        label: "reach the pre-grasp (planned around the box too)".into(),
+        q: reach,
+        opening: [OPEN_M, OPEN_M],
+        object: None,
+    });
+    segs.push(Segment {
+        label: "approach".into(),
+        q: lerp_q(&q_pre, &q_grasp, 0.8),
+        opening: [OPEN_M, OPEN_M],
+        object: None,
+    });
+    let width = g.width_m;
+    segs.push(Segment {
+        label: "close the jaws".into(),
+        q: vec![q_grasp.clone(); (0.4 / DT) as usize],
+        opening: [OPEN_M, width],
+        object: None,
+    });
+    let tool_grasp = arm.end_effector(&q_grasp);
+    let obj = DAffine3::from_translation(centre);
+    let held = tool_grasp.inverse() * obj;
+    let carried = |qs: &[Vec<f64>]| -> Vec<[f64; 7]> {
+        qs.iter()
+            .map(|q| pose7(&(arm.end_effector(q) * held)))
+            .collect()
+    };
+    let mut lift_pose = tool_grasp;
+    lift_pose.translation.z += 0.15;
+    let lift = tool_line(arm, &q_grasp, lift_pose, 0.9)?;
+    let q_lift = lift.last().cloned().unwrap_or(q_grasp.clone());
+    segs.push(Segment {
+        label: "lift".into(),
+        object: Some(carried(&lift)),
+        q: lift,
+        opening: [width, width],
+    });
+    let shift = DVec3::new(px - centre.x, py - centre.y, 0.0);
+    let mut above = lift_pose;
+    above.translation += shift;
+    let q_above = ik(arm, above, &q_lift).map_err(|e| format!("place: {e}"))?;
+    let (carry, _) =
+        transit(arm, scene, &q_lift, &q_above, seed + 1).map_err(|e| format!("carry: {e}"))?;
+    segs.push(Segment {
+        label: "carry (the held box is not collision-checked)".into(),
+        object: Some(carried(&carry)),
+        q: carry,
+        opening: [width, width],
+    });
+    let mut down = tool_grasp;
+    down.translation += shift;
+    let lower = tool_line(arm, &q_above, down, 0.9)?;
+    let q_down = lower.last().cloned().unwrap_or(q_above.clone());
+    segs.push(Segment {
+        label: "set it down".into(),
+        object: Some(carried(&lower)),
+        q: lower,
+        opening: [width, width],
+    });
+    segs.push(Segment {
+        label: "release".into(),
+        q: vec![q_down.clone(); (0.3 / DT) as usize],
+        opening: [width, OPEN_M],
+        object: None,
+    });
+    segs.push(Segment {
+        label: "retreat".into(),
+        q: tool_line(arm, &q_down, above, 0.7)?,
+        opening: [OPEN_M, OPEN_M],
+        object: None,
+    });
+    let end = (arm.end_effector(&q_down) * held).translation;
+    Ok((segs, end))
+}
+
+// ---------------------------------------------------------- active grasping
+
+/// The active-grasping scene: a bar on the table whose pose the camera has
+/// only roughly and whose heavy end is hidden.
+struct Active {
+    belief: ObjectBelief,
+    truth: ObjectState,
+    object: BarObject,
+    gripper: ParallelGripper,
+    rng: SplitMix64,
+    probes: usize,
+    failed: usize,
+    lifted: bool,
+    seed: u64,
+}
+
+const HOVER_M: f64 = 0.06;
+const TORQUE_NOISE_NM: f64 = 0.02;
+
+fn normal(rng: &mut SplitMix64) -> f64 {
+    let u = rng.next_f64().max(1e-300);
+    (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * rng.next_f64()).cos()
+}
+
+impl Active {
+    fn new(seed: u64) -> Self {
+        let object = BarObject {
+            size_m: DVec3::new(0.04, 0.24, 0.08),
+            base_z_m: 0.0,
+            mass_kg: 0.6,
+        };
+        let gripper = ParallelGripper {
+            opening_m: OPEN_M,
+            ..ParallelGripper::default()
+        };
+        let estimate = ObjectState {
+            x_m: 0.5,
+            y_m: 0.0,
+            yaw_rad: 0.0,
+            com_m: 0.0,
+        };
+        let sigma = ObjectState {
+            x_m: 0.02,
+            y_m: 0.015,
+            yaw_rad: 0.12,
+            com_m: 0.05,
+        };
+        let mut rng = SplitMix64::new(seed.wrapping_mul(0x9e37_79b9).wrapping_add(11));
+        let truth = ObjectState {
+            x_m: estimate.x_m + sigma.x_m * normal(&mut rng),
+            y_m: estimate.y_m + sigma.y_m * normal(&mut rng),
+            yaw_rad: sigma.yaw_rad * normal(&mut rng),
+            com_m: (sigma.com_m * normal(&mut rng)).clamp(-0.1, 0.1),
+        };
+        Self {
+            belief: ObjectBelief::gaussian(object, gripper, estimate, sigma, 300, seed),
+            truth,
+            object,
+            gripper,
+            rng,
+            probes: 0,
+            failed: 0,
+            lifted: false,
+            seed,
+        }
+    }
+
+    fn state(&self) -> Value {
+        let b = &self.belief;
+        let n = b.particles().len() as f64;
+        let particles: Vec<[f64; 4]> = b
+            .particles()
+            .iter()
+            .zip(b.weights())
+            .filter(|(_, w)| **w * n > 0.2)
+            .take(200)
+            .map(|(p, _)| [p.x_m, p.y_m, p.yaw_rad, p.com_m])
+            .collect();
+        let (g, p) = b.best_grasp(0.005);
+        let m = b.mean();
+        let sd = b.std_dev();
+        json!({
+            "object": { "size": self.object.size_m.to_array(), "base_z": self.object.base_z_m },
+            "particles": particles,
+            "mean": [m.x_m, m.y_m, m.yaw_rad, m.com_m],
+            "std": [sd.x_m, sd.y_m, sd.yaw_rad, sd.com_m],
+            "spread_m": b.position_spread_m(),
+            "best": { "grasp": g, "p": p },
+            "truth": [self.truth.x_m, self.truth.y_m, self.truth.yaw_rad, self.truth.com_m],
+            "probes": self.probes,
+            "failed": self.failed,
+            "lifted": self.lifted,
+        })
+    }
+
+    fn choose(&self) -> Value {
+        let c = self.belief.choose_action(&ActivePolicy {
+            seed: self.seed + self.probes as u64,
+            ..ActivePolicy::default()
+        });
+        json!({
+            "action": c.action,
+            "p_now": c.grasp_probability,
+            "p_after": c.expected_probability,
+        })
+    }
+
+    fn bar_pose(&self, s: &ObjectState, lift_m: f64) -> [f64; 7] {
+        let c = s.centre(self.object.centre_z_m() + lift_m);
+        pose7(&DAffine3::from_rotation_translation(
+            DQuat::from_rotation_z(s.yaw_rad),
+            c,
+        ))
+    }
+
+    /// Carries out `action` on the hidden bar: what the gripper feels, the
+    /// belief update, and the motion that shows it.
+    fn act(&mut self, action: ManipAction, q0: &[f64]) -> Res<Value> {
+        if self.lifted {
+            return Err("the bar is already lifted; reset for a new one".into());
+        }
+        let arm = arm();
+        let top = self.object.top_z_m();
+        let hover = top + HOVER_M;
+        let mut reading = action_reading(&self.object, &self.gripper, &self.truth, &action);
+        let mut segs: Vec<Segment> = Vec::new();
+        let (x, y, yaw, closed) = match action {
+            ManipAction::Touch { x_m, y_m } => (x_m, y_m, self.belief.mean().yaw_rad, true),
+            ManipAction::Heft(g) | ManipAction::Grasp(g) => (g.x_m, g.y_m, g.yaw_rad, false),
+        };
+        let open = if closed { 0.0 } else { OPEN_M };
+        let bar_now = self.bar_pose(&self.truth, 0.0);
+        let still = |n: usize| Some(vec![bar_now; n]);
+        // to hover over the point
+        let from = arm.end_effector(q0);
+        let hover_pose = top_down(DVec3::new(x, y, hover), yaw);
+        let mut q = if from.translation.z > hover + 0.05 {
+            let goal = ik(&arm, hover_pose, q0)?;
+            let leg = lerp_q(q0, &goal, 1.2);
+            segs.push(Segment {
+                label: "move over the bar".into(),
+                object: still(leg.len()),
+                q: leg,
+                opening: [open, open],
+            });
+            goal
+        } else {
+            let d = from
+                .translation
+                .truncate()
+                .distance(DVec3::new(x, y, 0.0).truncate());
+            let leg = tool_line(&arm, q0, hover_pose, 0.4 + 2.5 * d)?;
+            let end = leg.last().cloned().unwrap_or(q0.to_vec());
+            segs.push(Segment {
+                label: "move".into(),
+                object: still(leg.len()),
+                q: leg,
+                opening: [open, open],
+            });
+            end
+        };
+        let down = |q: &mut Vec<f64>,
+                    z: f64,
+                    label: &str,
+                    secs: f64,
+                    segs: &mut Vec<Segment>,
+                    open: f64|
+         -> Res<()> {
+            let leg = tool_line(&arm, q, top_down(DVec3::new(x, y, z), yaw), secs)?;
+            *q = leg.last().cloned().unwrap_or(q.clone());
+            segs.push(Segment {
+                label: label.into(),
+                object: still(leg.len()),
+                q: leg,
+                opening: [open, open],
+            });
+            Ok(())
+        };
+        let zc = top - 0.03;
+        let mut contacts: Vec<[f64; 4]> = Vec::new();
+        match (action, reading) {
+            (ManipAction::Touch { .. }, Reading::Touched(over)) => {
+                self.probes += 1;
+                let z = if over { top } else { top - 0.035 };
+                down(
+                    &mut q,
+                    z,
+                    if over {
+                        "touch: contact"
+                    } else {
+                        "touch: nothing there"
+                    },
+                    0.6,
+                    &mut segs,
+                    0.0,
+                )?;
+                contacts.push([
+                    x,
+                    y,
+                    if over { top } else { 0.0 },
+                    f64::from(u8::from(over)),
+                ]);
+                down(&mut q, hover, "back up", 0.4, &mut segs, 0.0)?;
+            }
+            (ManipAction::Heft(g) | ManipAction::Grasp(g), Reading::Grasped(outcome)) => {
+                let heft = matches!(action, ManipAction::Heft(_));
+                if heft {
+                    self.probes += 1;
+                }
+                let tips = g.fingertips(&self.gripper, 0.0);
+                match outcome {
+                    GraspOutcome::LandsOnTop(i) => {
+                        down(
+                            &mut q,
+                            top,
+                            "a finger lands on the top face",
+                            0.6,
+                            &mut segs,
+                            OPEN_M,
+                        )?;
+                        contacts.push([tips[i].x, tips[i].y, top, 1.0]);
+                        if !heft {
+                            self.failed += 1;
+                        }
+                        down(&mut q, hover, "back up", 0.4, &mut segs, OPEN_M)?;
+                    }
+                    GraspOutcome::Misses => {
+                        down(&mut q, zc, "down", 0.6, &mut segs, OPEN_M)?;
+                        segs.push(Segment {
+                            label: "the jaws close on air".into(),
+                            q: vec![q.clone(); 12],
+                            opening: [OPEN_M, 0.0],
+                            object: still(12),
+                        });
+                        if !heft {
+                            self.failed += 1;
+                        }
+                        for t in tips {
+                            contacts.push([t.x, t.y, 0.0, 0.0]);
+                        }
+                        down(&mut q, hover, "back up", 0.4, &mut segs, 0.0)?;
+                    }
+                    GraspOutcome::Slips { torque_nm } | GraspOutcome::Holds { torque_nm } => {
+                        down(&mut q, zc, "down", 0.6, &mut segs, OPEN_M)?;
+                        // the jaws square the bar up
+                        let (s0, s1) = (self.truth, aligned_by_jaws(&self.truth, &g));
+                        let close: Vec<[f64; 7]> = (1..=12)
+                            .map(|i| {
+                                let k = i as f64 / 12.0;
+                                let s = ObjectState {
+                                    x_m: s0.x_m + (s1.x_m - s0.x_m) * k,
+                                    y_m: s0.y_m + (s1.y_m - s0.y_m) * k,
+                                    yaw_rad: s0.yaw_rad + (s1.yaw_rad - s0.yaw_rad) * k,
+                                    com_m: s1.com_m,
+                                };
+                                self.bar_pose(&s, 0.0)
+                            })
+                            .collect();
+                        segs.push(Segment {
+                            label: "the jaws close and square the bar up".into(),
+                            q: vec![q.clone(); 12],
+                            opening: [OPEN_M, self.object.size_m.x],
+                            object: Some(close),
+                        });
+                        self.truth = s1;
+                        let measured =
+                            torque_nm + TORQUE_NOISE_NM * (2.0 * self.rng.next_f64() - 1.0);
+                        reading = Reading::Grasped(match outcome {
+                            GraspOutcome::Holds { .. } => GraspOutcome::Holds {
+                                torque_nm: measured,
+                            },
+                            _ => GraspOutcome::Slips {
+                                torque_nm: measured,
+                            },
+                        });
+                        let w = self.object.size_m.x;
+                        let holds = outcome.holds();
+                        let rise = if heft { 0.02 } else { 0.15 };
+                        let leg = tool_line(
+                            &arm,
+                            &q,
+                            top_down(DVec3::new(x, y, zc + rise), yaw),
+                            if heft { 0.5 } else { 1.0 },
+                        )?;
+                        let n = leg.len();
+                        let truth = self.truth;
+                        let bar: Vec<[f64; 7]> = (1..=n)
+                            .map(|i| {
+                                let lift = if holds {
+                                    rise * i as f64 / n as f64
+                                } else {
+                                    0.0
+                                };
+                                self.bar_pose(&truth, lift)
+                            })
+                            .collect();
+                        q = leg.last().cloned().unwrap_or(q);
+                        segs.push(Segment {
+                            label: format!(
+                                "{} · wrist torque {measured:.2} N·m{}",
+                                if heft { "heft" } else { "lift" },
+                                if holds {
+                                    ""
+                                } else {
+                                    " · it slips: the heavy end stays down"
+                                }
+                            ),
+                            q: leg,
+                            opening: [w, w],
+                            object: Some(bar),
+                        });
+                        if holds && !heft {
+                            self.lifted = true;
+                        } else {
+                            if !heft {
+                                self.failed += 1;
+                            }
+                            let back =
+                                tool_line(&arm, &q, top_down(DVec3::new(x, y, zc), yaw), 0.5)?;
+                            let n = back.len();
+                            let bar: Vec<[f64; 7]> = (1..=n)
+                                .map(|i| {
+                                    let lift = if holds {
+                                        rise * (1.0 - i as f64 / n as f64)
+                                    } else {
+                                        0.0
+                                    };
+                                    self.bar_pose(&truth, lift)
+                                })
+                                .collect();
+                            q = back.last().cloned().unwrap_or(q);
+                            segs.push(Segment {
+                                label: "set it down".into(),
+                                q: back,
+                                opening: [w, w],
+                                object: Some(bar),
+                            });
+                            let rest = self.bar_pose(&truth, 0.0);
+                            segs.push(Segment {
+                                label: "open".into(),
+                                q: vec![q.clone(); 9],
+                                opening: [w, OPEN_M],
+                                object: Some(vec![rest; 9]),
+                            });
+                            let up =
+                                tool_line(&arm, &q, top_down(DVec3::new(x, y, hover), yaw), 0.4)?;
+                            q = up.last().cloned().unwrap_or(q);
+                            segs.push(Segment {
+                                label: "back up".into(),
+                                object: Some(vec![rest; up.len()]),
+                                q: up,
+                                opening: [OPEN_M, OPEN_M],
+                            });
+                        }
+                    }
+                }
+            }
+            _ => return Err("reading does not match the action".into()),
+        }
+        let policy = ActivePolicy::default();
+        self.belief.observe_action(
+            &action,
+            &reading,
+            policy.touch_sigma_m,
+            policy.torque_sigma_nm,
+        );
+        Ok(json!({
+            "reading": reading,
+            "segments": segments_json(&segs),
+            "contacts": contacts,
+            "q": q,
+            "state": self.state(),
+        }))
+    }
+}
+
+fn with_active(f: impl FnOnce(&mut Active) -> Res<Value>) -> Res<Value> {
+    ACTIVE.with(|a| {
+        let mut a = a.borrow_mut();
+        let a = a.get_or_insert_with(|| Active::new(1));
+        f(a)
+    })
+}
+
+fn active_reset(req: &Value) -> Res<Value> {
+    let seed = req["seed"].as_u64().unwrap_or(1);
+    ACTIVE.with(|a| *a.borrow_mut() = Some(Active::new(seed)));
+    with_active(|a| Ok(a.state()))
+}
+
+fn active_do(req: &Value) -> Res<Value> {
+    let action: ManipAction =
+        serde_json::from_value(req["action"].clone()).map_err(|e| e.to_string())?;
+    let arm = arm();
+    let q = joints(&req["q"], &arm)?;
+    with_active(|a| a.act(action, &q))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(v: Value) -> Value {
+        serde_json::from_str(&handle(&v.to_string())).unwrap()
+    }
+
+    #[test]
+    fn init_fk_and_plan() {
+        let init = call(json!({"cmd": "init"}));
+        assert_eq!(init["dof"], 7);
+        assert_eq!(init["hulls"].as_array().unwrap().len(), 11);
+        let fingers = init["hulls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|h| h["finger"].as_f64().unwrap() != 0.0)
+            .count();
+        assert_eq!(fingers, 2);
+        let fk = call(json!({"cmd": "fk", "q": HOME}));
+        assert_eq!(fk["links"].as_array().unwrap().len(), 8);
+        let scene = &init["scenes"][1]["boxes"];
+        let goal = call(json!({"cmd": "ik", "pos": [0.55, 0.3, 0.25], "yaw": 0.0, "seed": HOME}));
+        let goal = goal["q"].clone();
+        assert!(goal.is_array(), "{goal}");
+        let plan = call(json!({"cmd": "plan", "start": HOME, "goal": goal, "boxes": scene}));
+        assert!(plan["q"].as_array().unwrap().len() > 5, "{plan}");
+    }
+
+    #[test]
+    fn picks_and_places_a_box() {
+        let table = json!([{ "min": [0.3, -0.8, -0.05], "max": [1.1, 0.8, 0.0] }]);
+        let r = call(json!({
+            "cmd": "pick_place", "q": HOME, "boxes": table,
+            "object": { "center": [0.55, -0.2, 0.03], "size": [0.05, 0.05, 0.06] },
+            "place": [0.5, 0.25],
+        }));
+        assert!(r["segments"].is_array(), "{r}");
+        let end = floats(&r["object_end"]).unwrap();
+        assert!(
+            (end[0] - 0.5).abs() < 0.01 && (end[1] - 0.25).abs() < 0.01,
+            "{end:?}"
+        );
+        assert!((end[2] - 0.03).abs() < 0.01, "{end:?}");
+    }
+
+    #[test]
+    fn active_grasp_runs_to_a_lift() {
+        call(json!({"cmd": "active_reset", "seed": 3}));
+        let mut q = json!(HOME);
+        for _ in 0..12 {
+            let c = call(json!({"cmd": "active_choose"}));
+            let r = call(json!({"cmd": "active_do", "action": c["action"], "q": q}));
+            assert!(r["segments"].is_array(), "{r}");
+            q = r["q"].clone();
+            if r["state"]["lifted"].as_bool().unwrap() {
+                return;
+            }
+        }
+        panic!("not lifted in 12 actions");
+    }
+}

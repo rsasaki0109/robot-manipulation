@@ -21,6 +21,9 @@ pub struct ConvexHull {
     /// every vertex. Empty: they scan.
     #[serde(default)]
     pub neighbors: Vec<Vec<u32>>,
+    /// The triangles of the surface (vertex indices), for drawing it.
+    #[serde(default)]
+    pub faces: Vec<[u32; 3]>,
     #[serde(skip)]
     bounds: std::sync::OnceLock<(DVec3, f64)>,
 }
@@ -53,6 +56,7 @@ impl ConvexHull {
             link_name: link_name.to_owned(),
             vertices_m,
             neighbors,
+            faces: faces.iter().map(|f| f.map(|i| i as u32)).collect(),
             bounds: std::sync::OnceLock::new(),
         }
     }

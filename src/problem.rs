@@ -233,7 +233,8 @@ impl MotionProblem {
     /// [`HULL_REFINE_M`] are bounded through that sphere.
     fn link_scene_clearance(&self, frames: &[DAffine3], link: usize, warm: &mut WarmStarts) -> f64 {
         // warm-start keys of obstacles: past every hull index
-        const OBSTACLE: usize = 1 << 32;
+        // (also on 32-bit targets such as wasm32)
+        const OBSTACLE: usize = 1 << 24;
         let hulls = &self.chain.hulls;
         let mut out = f64::NEG_INFINITY;
         for k in (0..hulls.len()).filter(|&k| hulls[k].link == link) {
