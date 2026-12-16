@@ -1,0 +1,806 @@
+//! A cloth (a towel, a napkin) for pinch-and-fold manipulation.
+//!
+//! [`Cloth`] is a grid of particles simulated with small-step XPBD
+//! (Macklin et al., 2019): every frame is split into substeps, each of
+//! which predicts the particles under gravity and then projects the
+//! constraints once.
+//!
+//! - **Stretch** and **shear**: distance constraints along the grid edges
+//!   and diagonals keep the cloth from stretching (woven cloth barely
+//!   does).
+//! - **Bending**: soft distance constraints between particles two apart
+//!   (and soft shear, since a fold across a diagonal bends those too) let
+//!   it fold and drape. Their rest lengths creep toward the current shape
+//!   ([`Cloth::bend_set_s`]), so folds and crumples stay put as a towel's
+//!   do instead of springing back open.
+//! - **Contact**: the table pushes particles up to half the cloth's
+//!   thickness above it, with Coulomb friction from their weight; the
+//!   cloth keeps out of itself by keeping particles a thickness apart
+//!   (found through a spatial hash), so a fold lies on top of the layer
+//!   below instead of sinking through it.
+//! - **Pinch**: [`Cloth::grasp`] takes the particle nearest the fingertips
+//!   and makes it follow them until [`Cloth::release`].
+//!
+//! Speeds are capped at a fifth of the thickness per substep (Müller's
+//! cap against tunnelling), 1.8 m/s with the defaults.
+//!
+//! What it does not model: the arm and the fingers touch the cloth only at
+//! the pinched particle (anything else passes through the gripper), and
+//! the cloth has no thickness between particles, so a corner can slip
+//! through a gap in another layer if it is driven hard enough.
+
+use glam::DVec3;
+use serde::{Deserialize, Serialize};
+
+/// Gravity, m/s².
+/// Shear and bending compliance, m/N.
+const SOFT_COMPLIANCE: f64 = 2e-2;
+
+/// Default [`Cloth::bend_set_s`], s.
+const SET_S: f64 = 0.3;
+
+const GRAVITY: DVec3 = DVec3::new(0.0, 0.0, -9.81);
+
+/// A distance constraint between two particles.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct Link {
+    a: u32,
+    b: u32,
+    rest: f64,
+    /// XPBD compliance (inverse stiffness), m/N.
+    compliance: f64,
+    /// Its length in the flat cloth.
+    flat: f64,
+}
+
+/// The pinched particle and where it sits relative to the fingertips.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct Pinch {
+    particle: usize,
+    offset: DVec3,
+    /// Where the fingertips were at the end of the last step.
+    at: DVec3,
+}
+
+/// A rectangular cloth lying on a table, simulated with XPBD.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cloth {
+    nx: usize,
+    ny: usize,
+    spacing: f64,
+    positions: Vec<DVec3>,
+    velocities: Vec<DVec3>,
+    inv_mass: Vec<f64>,
+    links: Vec<Link>,
+    pinch: Option<Pinch>,
+    /// The table's height, m.
+    pub ground_z: f64,
+    /// Cloth thickness, m: particles rest half of it above the table and
+    /// keep this far from each other.
+    pub thickness_m: f64,
+    /// Coulomb friction coefficient against the table and between layers.
+    pub friction: f64,
+    /// Fraction of velocity lost per second (air drag).
+    pub damping: f64,
+    /// Substeps per [`Cloth::step`].
+    pub substeps: usize,
+    /// Constraint passes per substep.
+    pub iterations: usize,
+    /// Seconds a bend takes to set (its rest shape creeps toward the
+    /// current one with this time constant), so a fold or a crumple
+    /// stays put the way a towel's do; infinite for an elastic cloth.
+    pub bend_set_s: f64,
+}
+
+impl Cloth {
+    /// A flat `nx × ny` cloth with particles `spacing` apart, centred on
+    /// `centre` in x and y and lying on the table at `ground_z`.
+    ///
+    /// `mass_kg` is spread evenly over the particles. Defaults model a
+    /// cotton towel: friction 0.6, and as thick as 0.8 × `spacing`
+    /// (thinner and layers would slip through each other between
+    /// particles).
+    ///
+    /// # Panics
+    ///
+    /// If the grid is smaller than 2 × 2 or the spacing is not positive.
+    #[must_use]
+    pub fn new(
+        nx: usize,
+        ny: usize,
+        spacing: f64,
+        centre: DVec3,
+        ground_z: f64,
+        mass_kg: f64,
+    ) -> Self {
+        assert!(nx >= 2 && ny >= 2, "a cloth needs at least 2 × 2 particles");
+        assert!(spacing > 0.0, "particle spacing must be positive");
+        // Self-contact holds only if particles cannot slip between those of
+        // another layer, so the thickness is set by the grid.
+        let thickness_m = 0.8 * spacing;
+        let corner = DVec3::new(
+            centre.x - 0.5 * spacing * (nx - 1) as f64,
+            centre.y - 0.5 * spacing * (ny - 1) as f64,
+            ground_z + 0.5 * thickness_m,
+        );
+        let mut positions = Vec::with_capacity(nx * ny);
+        for j in 0..ny {
+            for i in 0..nx {
+                positions.push(corner + DVec3::new(i as f64, j as f64, 0.0) * spacing);
+            }
+        }
+        let n = nx * ny;
+        let mut cloth = Self {
+            nx,
+            ny,
+            spacing,
+            velocities: vec![DVec3::ZERO; n],
+            inv_mass: vec![n as f64 / mass_kg.max(1e-6); n],
+            positions,
+            links: Vec::new(),
+            pinch: None,
+            ground_z,
+            thickness_m,
+            friction: 0.6,
+            damping: 0.5,
+            substeps: 15,
+            iterations: 2,
+            bend_set_s: SET_S,
+        };
+        // Stretch links are stiff. Shear (diagonal) and bending (two
+        // apart) links are soft: a fold across a diagonal shortens the
+        // shear links as much as the bending ones, so a stiff shear link
+        // would spring every diagonal fold back open.
+        let stretch = 0.0;
+        let shear = SOFT_COMPLIANCE;
+        let bend = SOFT_COMPLIANCE;
+        for j in 0..ny {
+            for i in 0..nx {
+                for (di, dj, compliance) in [
+                    (1, 0, stretch),
+                    (0, 1, stretch),
+                    (1, 1, shear),
+                    (-1, 1, shear),
+                    (2, 0, bend),
+                    (0, 2, bend),
+                ] {
+                    let (i2, j2) = (i as isize + di, j as isize + dj);
+                    if i2 < 0 || i2 >= nx as isize || j2 < 0 || j2 >= ny as isize {
+                        continue;
+                    }
+                    let a = cloth.index(i, j);
+                    let b = cloth.index(i2 as usize, j2 as usize);
+                    let rest = cloth.positions[a].distance(cloth.positions[b]);
+                    cloth.links.push(Link {
+                        a: a as u32,
+                        b: b as u32,
+                        rest,
+                        compliance,
+                        flat: rest,
+                    });
+                }
+            }
+        }
+        cloth
+    }
+
+    /// Particles along x.
+    #[must_use]
+    pub fn nx(&self) -> usize {
+        self.nx
+    }
+
+    /// Particles along y.
+    #[must_use]
+    pub fn ny(&self) -> usize {
+        self.ny
+    }
+
+    /// Rest distance between neighbouring particles, m.
+    #[must_use]
+    pub fn spacing(&self) -> f64 {
+        self.spacing
+    }
+
+    /// The particle in column `i` and row `j`.
+    #[must_use]
+    pub fn index(&self, i: usize, j: usize) -> usize {
+        j * self.nx + i
+    }
+
+    /// Particle positions, row by row (`index(i, j)`).
+    #[must_use]
+    pub fn positions(&self) -> &[DVec3] {
+        &self.positions
+    }
+
+    /// The four corners: `(0,0)`, `(nx-1,0)`, `(nx-1,ny-1)`, `(0,ny-1)`.
+    #[must_use]
+    pub fn corners(&self) -> [usize; 4] {
+        let (x, y) = (self.nx - 1, self.ny - 1);
+        [
+            self.index(0, 0),
+            self.index(x, 0),
+            self.index(x, y),
+            self.index(0, y),
+        ]
+    }
+
+    /// Triangles of the cloth surface (two per grid cell), for drawing.
+    #[must_use]
+    pub fn triangles(&self) -> Vec<[u32; 3]> {
+        let mut out = Vec::with_capacity(2 * (self.nx - 1) * (self.ny - 1));
+        for j in 0..self.ny - 1 {
+            for i in 0..self.nx - 1 {
+                let a = self.index(i, j) as u32;
+                let b = self.index(i + 1, j) as u32;
+                let c = self.index(i + 1, j + 1) as u32;
+                let d = self.index(i, j + 1) as u32;
+                out.push([a, b, c]);
+                out.push([a, c, d]);
+            }
+        }
+        out
+    }
+
+    /// The particle nearest `p`, and its distance.
+    #[must_use]
+    pub fn nearest(&self, p: DVec3) -> (usize, f64) {
+        self.positions
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (i, x.distance(p)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((0, f64::INFINITY))
+    }
+
+    /// The particle within `radius` of `p` that a pinch at `p` would take:
+    /// the topmost of those near it, since fingers closing on a fold
+    /// catch the upper layer.
+    #[must_use]
+    pub fn pinchable(&self, p: DVec3, radius: f64) -> Option<usize> {
+        let near: Vec<usize> = (0..self.positions.len())
+            .filter(|&i| self.positions[i].distance(p) <= radius)
+            .collect();
+        let top = near
+            .iter()
+            .map(|&i| self.positions[i].z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        near.into_iter()
+            .filter(|&i| self.positions[i].z >= top - 0.5 * self.thickness_m)
+            .min_by(|&a, &b| {
+                self.positions[a]
+                    .distance(p)
+                    .total_cmp(&self.positions[b].distance(p))
+            })
+    }
+
+    /// Pinches the cloth with fingertips at `p`: the particle
+    /// [`Cloth::pinchable`] picks within `radius` then follows the
+    /// fingertips. Returns that particle, or `None` (nothing pinched) if
+    /// no particle is that close.
+    pub fn grasp(&mut self, p: DVec3, radius: f64) -> Option<usize> {
+        let particle = self.pinchable(p, radius)?;
+        self.pinch = Some(Pinch {
+            particle,
+            offset: self.positions[particle] - p,
+            at: p,
+        });
+        self.velocities[particle] = DVec3::ZERO;
+        Some(particle)
+    }
+
+    /// Opens the fingers: the pinched particle, if any, is free again.
+    pub fn release(&mut self) {
+        self.pinch = None;
+    }
+
+    /// The pinched particle, if any.
+    #[must_use]
+    pub fn pinched(&self) -> Option<usize> {
+        self.pinch.map(|p| p.particle)
+    }
+
+    /// Advances the cloth by `dt` seconds while the fingertips move in a
+    /// straight line to `fingertips` (ignored when nothing is pinched).
+    pub fn step(&mut self, dt: f64, fingertips: DVec3) {
+        if dt <= 0.0 {
+            return;
+        }
+        let n = self.substeps.max(1);
+        let h = dt / n as f64;
+        let start = self.pinch.map(|p| p.at);
+        let mut grid = SpatialHash::new(self.positions.len());
+        let mut pairs = Vec::new();
+        let mut prev = vec![DVec3::ZERO; self.positions.len()];
+        let drag = (1.0 - self.damping * h).clamp(0.0, 1.0);
+        // No particle moves more than a fifth of the thickness in a
+        // substep, so none tunnels through another layer (Müller's cap).
+        let max_speed = 0.2 * self.thickness_m / h;
+        for k in 0..n {
+            let s = (k + 1) as f64 / n as f64;
+            prev.copy_from_slice(&self.positions);
+            for (i, x) in self.positions.iter_mut().enumerate() {
+                if self.inv_mass[i] > 0.0 {
+                    self.velocities[i] =
+                        ((self.velocities[i] + GRAVITY * h) * drag).clamp_length_max(max_speed);
+                    *x += self.velocities[i] * h;
+                }
+            }
+            let pinned = self.pinch.zip(start).map(|(p, from)| {
+                self.positions[p.particle] = from.lerp(fingertips, s) + p.offset;
+                p.particle
+            });
+            self.contact_pairs(&mut grid, &mut pairs);
+            for _ in 0..self.iterations.max(1) {
+                self.solve_links(h, pinned);
+                self.solve_self_contact(&pairs, &mut prev, pinned);
+            }
+            self.solve_ground(&mut prev, pinned);
+            for ((v, x), p) in self.velocities.iter_mut().zip(&self.positions).zip(&prev) {
+                *v = ((*x - *p) / h).clamp_length_max(max_speed);
+            }
+        }
+        self.set_bends(dt);
+        if let Some(p) = &mut self.pinch {
+            p.at = fingertips;
+            self.velocities[p.particle] = DVec3::ZERO;
+        }
+    }
+
+    /// Plastic bending: each soft link's rest length creeps toward its
+    /// length, between a thickness (folded flat) and its flat length.
+    fn set_bends(&mut self, dt: f64) {
+        if !self.bend_set_s.is_finite() || self.bend_set_s <= 0.0 {
+            return;
+        }
+        let rate = 1.0 - (-dt / self.bend_set_s).exp();
+        let lo = self.thickness_m;
+        for l in &mut self.links {
+            if l.compliance == 0.0 {
+                continue;
+            }
+            let len = self.positions[l.a as usize].distance(self.positions[l.b as usize]);
+            l.rest = (l.rest + (len - l.rest) * rate).clamp(lo.min(l.flat), l.flat);
+        }
+    }
+
+    fn weight(&self, i: usize, pinned: Option<usize>) -> f64 {
+        if Some(i) == pinned {
+            0.0
+        } else {
+            self.inv_mass[i]
+        }
+    }
+
+    fn solve_links(&mut self, h: f64, pinned: Option<usize>) {
+        let h2 = h * h;
+        for l in 0..self.links.len() {
+            let Link {
+                a,
+                b,
+                rest,
+                compliance,
+                ..
+            } = self.links[l];
+            let (a, b) = (a as usize, b as usize);
+            let (wa, wb) = (self.weight(a, pinned), self.weight(b, pinned));
+            let w = wa + wb;
+            if w == 0.0 {
+                continue;
+            }
+            let d = self.positions[a] - self.positions[b];
+            let len = d.length();
+            if len < 1e-12 {
+                continue;
+            }
+            let c = len - rest;
+            let lambda = -c / (w + compliance / h2);
+            let g = d / len;
+            self.positions[a] += g * (lambda * wa);
+            self.positions[b] -= g * (lambda * wb);
+        }
+    }
+
+    /// Pairs of particles closer than they may be: a thickness apart, or
+    /// their rest distance if that is smaller. Found once a substep.
+    fn contact_pairs(&self, grid: &mut SpatialHash, pairs: &mut Vec<(u32, u32, f64)>) {
+        let t = self.thickness_m;
+        pairs.clear();
+        grid.build(&self.positions, t);
+        let mut near = Vec::new();
+        for a in 0..self.positions.len() {
+            grid.query(self.positions[a], t, &mut near);
+            for &b in &near {
+                if b <= a {
+                    continue;
+                }
+                let (ia, ja) = (a % self.nx, a / self.nx);
+                let (ib, jb) = (b % self.nx, b / self.nx);
+                let rest = self.spacing * (ia as f64 - ib as f64).hypot(ja as f64 - jb as f64);
+                let min = t.min(rest);
+                if self.positions[a].distance_squared(self.positions[b]) < min * min {
+                    pairs.push((a as u32, b as u32, min));
+                }
+            }
+        }
+    }
+
+    /// Keeps the `pairs` apart, with friction between the layers.
+    fn solve_self_contact(
+        &mut self,
+        pairs: &[(u32, u32, f64)],
+        prev: &mut [DVec3],
+        pinned: Option<usize>,
+    ) {
+        for &(a, b, min) in pairs {
+            let (a, b) = (a as usize, b as usize);
+            {
+                let d = self.positions[a] - self.positions[b];
+                let len = d.length();
+                if len >= min || len < 1e-12 {
+                    continue;
+                }
+                let (wa, wb) = (self.weight(a, pinned), self.weight(b, pinned));
+                let w = wa + wb;
+                if w == 0.0 {
+                    continue;
+                }
+                let g = d / len;
+                let push = min - len;
+                // Only the part of the push that undoes this substep's
+                // approach may become velocity; the rest (overlap that was
+                // already there, or that a pinched particle forced) is
+                // removed without launching anything.
+                let rel = (self.positions[a] - prev[a]) - (self.positions[b] - prev[b]);
+                let excess = (push - (-rel.dot(g)).max(0.0)).max(0.0);
+                self.positions[a] += g * (push * wa / w);
+                self.positions[b] -= g * (push * wb / w);
+                prev[a] += g * (excess * wa / w);
+                prev[b] -= g * (excess * wb / w);
+                // Friction: cut the layers' relative sliding by what the
+                // contact can hold.
+                let slide = (self.positions[a] - prev[a]) - (self.positions[b] - prev[b]);
+                let tangential = slide - g * slide.dot(g);
+                let tl = tangential.length();
+                if tl > 1e-12 {
+                    let cut = tangential * (self.friction * push / tl).min(1.0);
+                    self.positions[a] -= cut * (wa / w);
+                    self.positions[b] += cut * (wb / w);
+                }
+            }
+        }
+    }
+
+    fn solve_ground(&mut self, prev: &mut [DVec3], pinned: Option<usize>) {
+        let floor = self.ground_z + 0.5 * self.thickness_m;
+        for (i, (x, p)) in self.positions.iter_mut().zip(prev.iter_mut()).enumerate() {
+            if x.z >= floor {
+                continue;
+            }
+            let depth = floor - x.z;
+            x.z = floor;
+            // A particle that self-contact pressed into the table comes
+            // back up to it, but is not launched off it.
+            p.z = p.z.max(floor);
+            if Some(i) == pinned {
+                continue;
+            }
+            let mut slide = *x - *p;
+            slide.z = 0.0;
+            let sl = slide.length();
+            if sl > 1e-12 {
+                *x -= slide * (self.friction * depth / sl).min(1.0);
+            }
+        }
+    }
+
+    /// The largest ratio of a stretch link's length to its rest length.
+    #[must_use]
+    pub fn max_stretch(&self) -> f64 {
+        self.links
+            .iter()
+            .filter(|l| l.compliance == 0.0)
+            .map(|l| self.positions[l.a as usize].distance(self.positions[l.b as usize]) / l.rest)
+            .fold(0.0, f64::max)
+    }
+
+    /// Lowest particle height, m.
+    #[must_use]
+    pub fn min_z(&self) -> f64 {
+        self.positions
+            .iter()
+            .map(|p| p.z)
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Mean particle speed, m/s: near zero once the cloth has settled.
+    #[must_use]
+    pub fn mean_speed(&self) -> f64 {
+        self.velocities.iter().map(|v| v.length()).sum::<f64>() / self.velocities.len() as f64
+    }
+
+    /// Fraction of the flat cloth's area the cloth now covers on the
+    /// table, from its outline in a 5 mm raster: 1 lying flat, about one
+    /// half folded in two, less crumpled.
+    #[must_use]
+    pub fn coverage(&self) -> f64 {
+        const CELL: f64 = 0.005;
+        let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
+        for p in &self.positions {
+            lo = lo.min(*p);
+            hi = hi.max(*p);
+        }
+        let w = ((hi.x - lo.x) / CELL).ceil() as usize + 1;
+        let h = ((hi.y - lo.y) / CELL).ceil() as usize + 1;
+        let mut covered = vec![false; w * h];
+        for t in self.triangles() {
+            let [a, b, c] = t.map(|i| self.positions[i as usize]);
+            let (x0, x1) = (a.x.min(b.x).min(c.x), a.x.max(b.x).max(c.x));
+            let (y0, y1) = (a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y));
+            let (i0, i1) = (((x0 - lo.x) / CELL) as usize, ((x1 - lo.x) / CELL) as usize);
+            let (j0, j1) = (((y0 - lo.y) / CELL) as usize, ((y1 - lo.y) / CELL) as usize);
+            for j in j0..=j1.min(h - 1) {
+                for i in i0..=i1.min(w - 1) {
+                    let p = DVec3::new(
+                        lo.x + (i as f64 + 0.5) * CELL,
+                        lo.y + (j as f64 + 0.5) * CELL,
+                        0.0,
+                    );
+                    if inside_xy(p, a, b, c) {
+                        covered[j * w + i] = true;
+                    }
+                }
+            }
+        }
+        let area = covered.iter().filter(|&&c| c).count() as f64 * CELL * CELL;
+        let flat = self.spacing * self.spacing * ((self.nx - 1) * (self.ny - 1)) as f64;
+        area / flat
+    }
+}
+
+fn inside_xy(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> bool {
+    let cross =
+        |o: DVec3, u: DVec3, v: DVec3| (u.x - o.x) * (v.y - o.y) - (u.y - o.y) * (v.x - o.x);
+    let (d1, d2, d3) = (cross(a, b, p), cross(b, c, p), cross(c, a, p));
+    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(neg && pos)
+}
+
+/// A dense spatial hash (Teschner et al., 2003): particles sorted by the
+/// hashed cell they fall in.
+struct SpatialHash {
+    start: Vec<usize>,
+    entries: Vec<usize>,
+    cell: f64,
+}
+
+impl SpatialHash {
+    fn new(n: usize) -> Self {
+        Self {
+            start: vec![0; 2 * n + 1],
+            entries: vec![0; n],
+            cell: 1.0,
+        }
+    }
+
+    fn key(&self, c: [i64; 3]) -> usize {
+        let h = (c[0].wrapping_mul(92_837_111))
+            ^ (c[1].wrapping_mul(689_287_499))
+            ^ (c[2].wrapping_mul(283_923_481));
+        (h.unsigned_abs() % (self.start.len() as u64 - 1)) as usize
+    }
+
+    fn cell_of(&self, p: DVec3) -> [i64; 3] {
+        (p / self.cell).floor().as_i64vec3().to_array()
+    }
+
+    fn build(&mut self, points: &[DVec3], cell: f64) {
+        self.cell = cell;
+        self.start.fill(0);
+        for p in points {
+            let k = self.key(self.cell_of(*p));
+            self.start[k] += 1;
+        }
+        let mut sum = 0;
+        for s in &mut self.start {
+            sum += *s;
+            *s = sum;
+        }
+        for (i, p) in points.iter().enumerate() {
+            let k = self.key(self.cell_of(*p));
+            self.start[k] -= 1;
+            self.entries[self.start[k]] = i;
+        }
+    }
+
+    /// Particles in the cells within `radius` of `p` (a superset of those
+    /// within `radius`; hash collisions add more).
+    fn query(&self, p: DVec3, radius: f64, out: &mut Vec<usize>) {
+        out.clear();
+        let lo = self.cell_of(p - DVec3::splat(radius));
+        let hi = self.cell_of(p + DVec3::splat(radius));
+        let mut keys = [0usize; 27];
+        let mut count = 0;
+        for x in lo[0]..=hi[0] {
+            for y in lo[1]..=hi[1] {
+                for z in lo[2]..=hi[2] {
+                    let k = self.key([x, y, z]);
+                    // Distinct cells can hash alike: visit each bucket once.
+                    if count < keys.len() && !keys[..count].contains(&k) {
+                        keys[count] = k;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        for &k in &keys[..count] {
+            out.extend_from_slice(&self.entries[self.start[k]..self.start[k + 1]]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FPS: f64 = 60.0;
+
+    fn towel() -> Cloth {
+        Cloth::new(25, 25, 0.0125, DVec3::new(0.5, 0.0, 0.0), 0.0, 0.08)
+    }
+
+    /// Moves the fingertips along `path` (one point per frame).
+    fn follow(c: &mut Cloth, path: &[DVec3]) {
+        for p in path {
+            c.step(1.0 / FPS, *p);
+        }
+    }
+
+    fn settle(c: &mut Cloth, seconds: f64) {
+        let at = c.pinch.map_or(DVec3::ZERO, |p| p.at);
+        for _ in 0..(seconds * FPS) as usize {
+            c.step(1.0 / FPS, at);
+        }
+    }
+
+    /// Pinch at `from`, carry over an arc to `to`, release, settle.
+    fn pinch_and_place(c: &mut Cloth, from: DVec3, to: DVec3, lift: f64) {
+        assert!(c.grasp(from, 0.02).is_some(), "nothing to pinch at {from}");
+        let frames = 120;
+        let path: Vec<DVec3> = (1..=frames)
+            .map(|k| {
+                let s = k as f64 / frames as f64;
+                from.lerp(to, s) + DVec3::Z * lift * (std::f64::consts::PI * s).sin()
+            })
+            .collect();
+        follow(c, &path);
+        c.release();
+        settle(c, 1.5);
+    }
+
+    #[test]
+    fn lies_still_on_the_table() {
+        let mut c = towel();
+        let before = c.positions().to_vec();
+        settle(&mut c, 1.0);
+        let moved = c
+            .positions()
+            .iter()
+            .zip(&before)
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0, f64::max);
+        assert!(moved < 1e-3, "a flat cloth crept {moved} m");
+        assert!(
+            (c.coverage() - 1.0).abs() < 0.08,
+            "coverage {}",
+            c.coverage()
+        );
+    }
+
+    #[test]
+    fn a_diagonal_fold_lands_the_corner_and_halves_the_cloth() {
+        let mut c = towel();
+        let [a, _, far, _] = c.corners();
+        let from = c.positions()[a];
+        let to = c.positions()[far] + DVec3::Z * c.thickness_m;
+        let anchor = c.positions()[far];
+        pinch_and_place(&mut c, from, to, 0.12);
+        let corner = c.positions()[a];
+        let miss = (corner - to).truncate().length();
+        assert!(miss < 0.03, "the corner landed {miss} m from its target");
+        let drift = (c.positions()[far] - anchor).truncate().length();
+        assert!(drift < 0.03, "the far corner was dragged {drift} m");
+        assert!(c.min_z() >= -1e-6, "a particle went through the table");
+        assert!(c.max_stretch() < 1.08, "stretched to {}", c.max_stretch());
+        let cover = c.coverage();
+        assert!(
+            (0.4..0.65).contains(&cover),
+            "coverage after the fold {cover}"
+        );
+        // The folded corner lies on the lower layer (whose particles are
+        // at half a thickness), not in it: it rests in the hollow between
+        // four of them.
+        assert!(corner.z > 0.8 * c.thickness_m, "corner at {}", corner.z);
+    }
+
+    #[test]
+    fn hanging_from_a_corner_stretches_little() {
+        let mut c = towel();
+        let [a, ..] = c.corners();
+        let from = c.positions()[a];
+        assert!(c.grasp(from, 0.02).is_some());
+        let up: Vec<DVec3> = (1..=60)
+            .map(|k| from + DVec3::Z * 0.4 * f64::from(k) / 60.0)
+            .collect();
+        follow(&mut c, &up);
+        settle(&mut c, 2.0);
+        assert!(c.max_stretch() < 1.12, "stretched to {}", c.max_stretch());
+        assert!(c.min_z() >= -1e-6);
+        // It hangs below the fingers.
+        let lowest = c
+            .positions()
+            .iter()
+            .map(|p| p.z)
+            .fold(f64::INFINITY, f64::min);
+        assert!(lowest < 0.4 - 0.2, "lowest point {lowest}");
+    }
+
+    #[test]
+    fn a_dropped_cloth_crumples_and_settles() {
+        let mut c = towel();
+        let centre = c.positions()[c.index(12, 12)];
+        assert!(c.grasp(centre, 0.02).is_some());
+        let up: Vec<DVec3> = (1..=60)
+            .map(|k| centre + DVec3::Z * 0.4 * f64::from(k) / 60.0)
+            .collect();
+        follow(&mut c, &up);
+        c.release();
+        settle(&mut c, 3.0);
+        assert!(c.min_z() >= -1e-6);
+        assert!(c.coverage() < 0.8, "coverage {}", c.coverage());
+        assert!(c.mean_speed() < 0.02, "still moving at {}", c.mean_speed());
+    }
+
+    #[test]
+    fn a_fast_drag_stays_bounded() {
+        let mut c = towel();
+        let [a, ..] = c.corners();
+        let from = c.positions()[a];
+        assert!(c.grasp(from, 0.02).is_some());
+        // 1.5 m/s sideways, then a jerk upward and back.
+        let path: Vec<DVec3> = (1..=20)
+            .map(|k| from + DVec3::new(0.025, 0.0, 0.0) * f64::from(k))
+            .chain((1..=10).map(|k| from + DVec3::new(0.5, 0.0, 0.03 * f64::from(k))))
+            .chain((1..=10).map(|k| from + DVec3::new(0.5 - 0.04 * f64::from(k), 0.0, 0.3)))
+            .collect();
+        follow(&mut c, &path);
+        c.release();
+        settle(&mut c, 3.0);
+        assert!(c.positions().iter().all(|p| p.is_finite()));
+        assert!(c.min_z() >= -1e-6);
+        assert!(c.max_stretch() < 1.1, "stretched to {}", c.max_stretch());
+        assert!(c.mean_speed() < 0.02, "still moving at {}", c.mean_speed());
+    }
+
+    #[test]
+    fn pinching_takes_the_upper_layer() {
+        let mut c = towel();
+        // Fold a corner onto the middle: two layers there.
+        let [a, ..] = c.corners();
+        let middle = c.index(12, 12);
+        let (from, to) = (
+            c.positions()[a],
+            c.positions()[middle] + DVec3::Z * c.thickness_m,
+        );
+        pinch_and_place(&mut c, from, to, 0.12);
+        let top = c.positions()[a];
+        let p = c.pinchable(top, 0.02).expect("something to pinch");
+        assert!(
+            c.positions()[p].z > 0.8 * c.thickness_m,
+            "pinched the lower layer at {}",
+            c.positions()[p].z
+        );
+    }
+}

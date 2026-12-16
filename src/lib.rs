@@ -34,6 +34,7 @@
 
 mod active;
 mod chain;
+mod cloth;
 mod grasp;
 mod hull;
 #[cfg(feature = "mcp")]
@@ -57,6 +58,7 @@ pub use chain::{
     Capsule, DhParams, Joint, JointKind, JointPlacement, PoseIk, SerialChain, HULL_REFINE_M,
     ORIENTATION_LENGTH_M,
 };
+pub use cloth::Cloth;
 pub use grasp::{
     grasp_features, AntipodalGraspSampler, AntipodalQualityCritic, GraspCandidate,
     GraspConfigurations, GraspProblem, LearnedGraspScorer, PointCloud, ReachabilityCertifier,
