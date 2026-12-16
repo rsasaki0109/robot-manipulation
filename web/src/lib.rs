@@ -23,9 +23,9 @@ use robot_foresight::{HybridPipeline, SplitMix64};
 use robot_manipulation::tuning::{panda, panda_scenes, static_problem};
 use robot_manipulation::{
     action_reading, aligned_by_jaws, default_motion_pipeline, Aabb, ActivePolicy,
-    AntipodalGraspSampler, AntipodalQualityCritic, BarObject, Cloth, GraspOutcome, GraspProblem,
-    ManipAction, ObjectBelief, ObjectState, ParallelGripper, PointCloud, ReachabilityCertifier,
-    Reading, SerialChain,
+    AntipodalGraspSampler, AntipodalQualityCritic, BarObject, Cloth, ClothMove, GraspOutcome,
+    GraspProblem, ManipAction, ObjectBelief, ObjectState, ParallelGripper, PointCloud,
+    ReachabilityCertifier, Reading, SerialChain,
 };
 use serde_json::{json, Value};
 
@@ -115,6 +115,8 @@ pub fn handle(request: &str) -> String {
                 "cloth_reset" => Ok(cloth_reset()),
                 "cloth_state" => Ok(CLOTH.with(|c| c.borrow().state())),
                 "cloth_plan" => cloth_plan(&req),
+                "cloth_spread" => Ok(cloth_spread()),
+                "cloth_rollout" => cloth_rollout(&req),
                 _ => Err(format!("unknown command {cmd:?}")),
             }
         });
@@ -1208,6 +1210,9 @@ struct ClothSim {
     owed: f64,
     /// Steps in a row the towel has been still.
     still: u32,
+    /// Spreading moves offered by `cloth_spread`, and their simulated
+    /// coverage once `cloth_rollout` has tried them.
+    moves: Vec<(ClothMove, Option<f64>)>,
 }
 
 impl ClothSim {
@@ -1225,6 +1230,7 @@ impl ClothSim {
             cloth,
             owed: 0.0,
             still: 0,
+            moves: Vec::new(),
         };
         sim.copy_out();
         sim
@@ -1327,6 +1333,41 @@ pub extern "C" fn cloth_len() -> usize {
     CLOTH.with(|c| c.borrow().buf.len())
 }
 
+/// The arm's reach over the table for laying cloth (m).
+fn reachable(p: DVec3) -> bool {
+    (0.3..0.75).contains(&p.x) && p.y.abs() < 0.35
+}
+
+/// Offers the spreading moves to try (`Cloth::spread_candidates`); the
+/// page then tries each with `cloth_rollout`.
+fn cloth_spread() -> Value {
+    CLOTH.with(|c| {
+        let mut sim = c.borrow_mut();
+        let moves = sim.cloth.spread_candidates(reachable);
+        sim.moves = moves.iter().map(|m| (*m, None)).collect();
+        json!({
+            "coverage": sim.cloth.coverage(),
+            "moves": moves.iter().map(|m| json!({
+                "pick": m.pick.to_array(),
+                "place": m.place.to_array(),
+            })).collect::<Vec<_>>(),
+        })
+    })
+}
+
+/// Simulates spreading move `index` on a copy of the towel: the coverage
+/// it would leave.
+fn cloth_rollout(req: &Value) -> Res<Value> {
+    let i = req["index"].as_u64().ok_or("expected a move index")? as usize;
+    CLOTH.with(|c| {
+        let mut sim = c.borrow_mut();
+        let m = sim.moves.get(i).ok_or("no such move")?.0;
+        let coverage = sim.cloth.rollout(&m).coverage();
+        sim.moves[i].1 = Some(coverage);
+        Ok(json!({ "coverage": coverage }))
+    })
+}
+
 /// Jaws across the direction of travel, turned into (-90°, 90°].
 fn pinch_yaw(from: DVec3, to: DVec3) -> f64 {
     let d = to - from;
@@ -1363,25 +1404,35 @@ fn cloth_plan(req: &Value) -> Res<Value> {
             Ok(DVec3::new(f[0], f[1], 0.0))
         };
         let centroid = cl.positions().iter().copied().sum::<DVec3>() / cl.positions().len() as f64;
-        let (pick, place, label) = match kind {
-            "diagonal" => (at(0, 0), Some(at(n, n)), "fold corner to corner"),
-            "corner" => (at(0, 0), Some(centroid), "fold a corner to the middle"),
-            "half" => (at(mid, 0), Some(at(mid, n)), "fold in half"),
-            "crumple" => (at(mid, mid), None, "lift by the middle and drop"),
-            "custom" => (xy(&req["pick"])?, Some(xy(&req["place"])?), "fold"),
-            other => return Err(format!("unknown cloth action {other:?}")),
+        let (pick, place, label) = if kind == "spread" {
+            let i = req["index"].as_u64().ok_or("expected a move index")? as usize;
+            let (m, _) = sim
+                .moves
+                .get(i)
+                .ok_or("no such move: ask cloth_spread first")?;
+            (m.pick, Some(m.place), "spread it out")
+        } else {
+            let (pick, place, label) = match kind {
+                "diagonal" => (at(0, 0), Some(at(n, n)), "fold corner to corner"),
+                "corner" => (at(0, 0), Some(centroid), "fold a corner to the middle"),
+                "half" => (at(mid, 0), Some(at(mid, n)), "fold in half"),
+                "crumple" => (at(mid, mid), None, "lift by the middle and drop"),
+                "custom" => (xy(&req["pick"])?, Some(xy(&req["place"])?), "fold"),
+                other => return Err(format!("unknown cloth action {other:?}")),
+            };
+            // pinch the top layer where asked
+            let top = DVec3::new(pick.x, pick.y, sim.surface(pick, 0.012));
+            let particle = cl
+                .pinchable(top, PINCH_RADIUS_M)
+                .ok_or("there is no cloth there to pinch")?;
+            let pick = cl.positions()[particle] + DVec3::Z * 0.002;
+            let place = place.map(|p| {
+                let p = DVec3::new(p.x, p.y, 0.0);
+                // land on whatever is there, a layer up
+                DVec3::new(p.x, p.y, sim.surface(p, 0.012) + cl.thickness_m + 0.002)
+            });
+            (pick, place, label)
         };
-        // pinch the top layer where asked
-        let top = DVec3::new(pick.x, pick.y, sim.surface(pick, 0.012));
-        let particle = cl
-            .pinchable(top, PINCH_RADIUS_M)
-            .ok_or("there is no cloth there to pinch")?;
-        let pick = cl.positions()[particle] + DVec3::Z * 0.002;
-        let place = place.map(|p| {
-            let p = DVec3::new(p.x, p.y, 0.0);
-            // land on whatever is there, a layer up
-            DVec3::new(p.x, p.y, sim.surface(p, 0.012) + cl.thickness_m + 0.002)
-        });
         let yaw = pinch_yaw(pick, place.unwrap_or(pick + DVec3::X));
         let hover = pick + DVec3::Z * 0.12;
 
@@ -1410,17 +1461,11 @@ fn cloth_plan(req: &Value) -> Res<Value> {
         });
         let carry = match place {
             Some(place) => {
-                let span = (place - pick).truncate().length();
-                let lift = (0.5 * span).max(0.06);
-                let secs = (span / 0.15).max(1.5);
-                let n = (secs / DT).ceil() as usize;
-                let poses = (1..=n).map(|i| {
-                    let s = i as f64 / n as f64;
-                    let s = 0.5 - 0.5 * (std::f64::consts::PI * s).cos();
-                    let p =
-                        pick.lerp(place, s) + DVec3::Z * lift * (std::f64::consts::PI * s).sin();
-                    top_down(p, yaw)
-                });
+                // the same arc the look-ahead simulates
+                let poses = ClothMove::pull(0, pick, place)
+                    .arc(1.0 / DT)
+                    .into_iter()
+                    .map(|p| top_down(p, yaw));
                 tool_path(&arm, &q_pick, poses)?
             }
             None => tool_line(&arm, &q_pick, top_down(pick + DVec3::Z * 0.35, yaw), 1.6)?,
@@ -1607,6 +1652,55 @@ mod tests {
         ))
         .unwrap();
         assert!(r["error"].as_str().unwrap().contains("no cloth"));
+    }
+
+    #[test]
+    fn spreading_undoes_a_fold_as_the_look_ahead_predicts() {
+        let call = |r: Value| -> Value {
+            let v: Value = serde_json::from_str(&handle(&r.to_string())).unwrap();
+            assert!(v.get("error").is_none(), "{r}: {v}");
+            v
+        };
+        call(json!({"cmd": "cloth_reset"}));
+        assert!(play_cloth(&call(
+            json!({"cmd": "cloth_plan", "kind": "diagonal", "q": HOME})
+        )));
+        let folded = call(json!({"cmd": "cloth_state"}))["coverage"]
+            .as_f64()
+            .unwrap();
+        let mut now = folded;
+        for _ in 0..4 {
+            let offer = call(json!({"cmd": "cloth_spread"}));
+            let n = offer["moves"].as_array().unwrap().len();
+            if n == 0 {
+                break;
+            }
+            let (best, predicted) = (0..n)
+                .map(|i| {
+                    let c = call(json!({"cmd": "cloth_rollout", "index": i}))["coverage"]
+                        .as_f64()
+                        .unwrap();
+                    (i, c)
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap();
+            if predicted < now + 0.01 {
+                break;
+            }
+            let plan =
+                call(json!({"cmd": "cloth_plan", "kind": "spread", "index": best, "q": HOME}));
+            assert!(play_cloth(&plan));
+            now = call(json!({"cmd": "cloth_state"}))["coverage"]
+                .as_f64()
+                .unwrap();
+            eprintln!("predicted {predicted:.2}, got {now:.2} ({n} tried)");
+            assert!(
+                (now - predicted).abs() < 0.08,
+                "predicted {predicted}, got {now}"
+            );
+        }
+        eprintln!("{folded:.2} -> {now:.2}");
+        assert!(now > 0.85, "{folded} -> {now}");
     }
 
     #[test]

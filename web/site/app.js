@@ -956,6 +956,82 @@ const modes = {};
     setBusy(false);
   }
 
+  // spreading: try every candidate in simulation, one per frame, then do the best
+  const arrows = new THREE.Group();
+  group.add(arrows);
+  function clearArrows() {
+    arrows.children.forEach((a) => a.dispose?.());
+    arrows.clear();
+  }
+  function arrow(m, color) {
+    const from = v3(m.pick);
+    const to = v3(m.place);
+    from.z = to.z = 0.03;
+    const d = to.clone().sub(from);
+    const a = new THREE.ArrowHelper(d.clone().normalize(), from, d.length(), color, 0.02, 0.012);
+    arrows.add(a);
+    return a;
+  }
+  /** One spreading move; false when no move is predicted to help. */
+  async function spreadOnce() {
+    const offer = call({ cmd: 'cloth_spread' });
+    clearArrows();
+    if (!offer.moves.length) return false;
+    const shown = offer.moves.map((m) => arrow(m, 0x30363d));
+    const tried = [];
+    const t0 = performance.now();
+    for (let i = 0; i < offer.moves.length; i++) {
+      statusEl.textContent = `looking ahead: simulating move ${i + 1} of ${offer.moves.length}…`;
+      await nextFrame();
+      const c = call({ cmd: 'cloth_rollout', index: i }).coverage;
+      tried.push(c);
+      // brighter for more table covered than now
+      const g = THREE.MathUtils.clamp((c - offer.coverage) / 0.25, 0, 1);
+      shown[i].setColor(new THREE.Color().setHSL(0.58, 0.8, 0.25 + 0.45 * g));
+    }
+    const ms = performance.now() - t0;
+    const best = tried.indexOf(Math.max(...tried));
+    if (tried[best] < offer.coverage + 0.01) {
+      log(`no move is predicted to help (best ${pct(tried[best])} vs ${pct(offer.coverage)} now)`, '');
+      clearArrows();
+      return false;
+    }
+    shown.forEach((a, i) => { a.visible = i === best; });
+    shown[best].setColor(0x3fb950);
+    const plan = call({ cmd: 'cloth_plan', kind: 'spread', index: best, q: arm.q });
+    log(`spread: ${offer.moves.length} moves simulated in ${(ms / 1000).toFixed(1)} s; best predicted ${pct(tried[best])}`, 'ok');
+    pinchedOnce = false;
+    await play(plan.segments);
+    clearArrows();
+    statusEl.textContent = 'settling…';
+    await settle();
+    statusEl.textContent = '';
+    const s = call({ cmd: 'cloth_state' });
+    stats([
+      ['action', 'spread it out'],
+      ['look-ahead', `${offer.moves.length} pulls simulated in ${(ms / 1000).toFixed(1)} s`],
+      ['predicted', `${pct(offer.coverage)} → ${pct(tried[best])}`],
+      ['got', `${pct(s.coverage)} of its flat area`],
+      ['stretch', `${(100 * (s.max_stretch - 1)).toFixed(1)}% at most`],
+    ]);
+    return true;
+  }
+  async function spread(times) {
+    setBusy(true);
+    try {
+      for (let k = 0; k < times; k++) {
+        if (!(await spreadOnce())) break;
+      }
+    } catch (err) {
+      log(err.message, 'bad');
+      statusEl.textContent = err.message;
+      clearArrows();
+    }
+    setBusy(false);
+  }
+  $('cspread').onclick = () => spread(1);
+  $('cflat').onclick = () => spread(6);
+
   $('cdiag').onclick = () => run({ kind: 'diagonal' });
   $('chalf').onclick = () => run({ kind: 'half' });
   $('ccorner').onclick = () => run({ kind: 'corner' });

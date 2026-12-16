@@ -90,9 +90,14 @@ server behind it.
   stretch, soft bending and shear that set so folds stay folded, table
   friction, self-contact). Fold it corner to corner, in half or a corner
   to the middle, lift it and drop it, or click where to pinch and where to
-  lay it; the arm follows the pinch point over an arc by IK. Only the
-  pinch touches the towel: the rest of the gripper and the arm pass
-  through it.
+  lay it; the arm follows the pinch point over an arc by IK. *Spread it
+  out* looks ahead: `Cloth::choose_spread` tries pulling the most
+  out-of-place points to where a flat towel would have them, each in
+  simulation, and does the best (a diagonal fold goes back from 48% to
+  over 90% of the flat area in two or three moves, with predictions within
+  a few points; a crumpled towel only from about 62% to 73%, since one
+  gripper cannot reach a layer tucked under another). Only the pinch
+  touches the towel: the rest of the gripper and the arm pass through it.
 
 <p align="center">
   <img src="docs/web-cloth.png" alt="The Cloth tab: the Panda has pinched a corner of a white towel with blue bands and is lifting it to fold it onto the opposite corner, marked by a blue ring" width="900">
