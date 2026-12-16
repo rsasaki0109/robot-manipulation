@@ -1,0 +1,819 @@
+// Interactive simulation: the robot_manipulation planner (WebAssembly,
+// built from ../src) drives a Franka Panda drawn from its collision hulls.
+import * as THREE from 'three';
+import { OrbitControls } from './vendor/three/OrbitControls.js';
+import { TransformControls } from './vendor/three/TransformControls.js';
+
+// ------------------------------------------------------------------ wasm
+
+async function loadWasm() {
+  const res = await fetch('robot_manipulation_web.wasm');
+  const { instance } = WebAssembly.instantiateStreaming
+    ? await WebAssembly.instantiateStreaming(res, {}).catch(async () =>
+        WebAssembly.instantiate(await (await fetch('robot_manipulation_web.wasm')).arrayBuffer(), {}))
+    : await WebAssembly.instantiate(await res.arrayBuffer(), {});
+  return instance.exports;
+}
+
+const wasm = await loadWasm();
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+/** Sends one request to the planner; throws its error. */
+function call(req) {
+  const bytes = enc.encode(JSON.stringify(req));
+  const ptr = wasm.alloc(bytes.length);
+  new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
+  const n = wasm.call(ptr, bytes.length);
+  const reply = JSON.parse(dec.decode(new Uint8Array(wasm.memory.buffer, wasm.out_ptr(), n)));
+  if (reply.error) throw new Error(reply.error);
+  return reply;
+}
+
+const INIT = call({ cmd: 'init' });
+const HOME = INIT.home;
+const OPEN = INIT.open_m;
+const TABLE = INIT.scenes[1].boxes[0];
+const POST = INIT.scenes[1].boxes[1];
+
+// ------------------------------------------------------------------ scene
+
+const view = document.getElementById('view');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+view.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0d1117);
+const camera = new THREE.PerspectiveCamera(42, 1, 0.01, 30);
+camera.up.set(0, 0, 1);
+camera.position.set(1.75, -1.45, 1.15);
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.target.set(0.4, 0, 0.25);
+orbit.enableDamping = true;
+orbit.update();
+
+scene.add(new THREE.HemisphereLight(0xdde6f0, 0x20242c, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+sun.position.set(1.5, -1.0, 2.5);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -1.5, right: 1.5, top: 1.5, bottom: -1.5, near: 0.5, far: 6 });
+sun.shadow.bias = -0.0005;
+scene.add(sun);
+
+const FLOOR_Z = -0.75;
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(8, 8),
+  new THREE.MeshStandardMaterial({ color: 0x1a1f27, roughness: 0.95 }));
+floor.position.z = FLOOR_Z;
+floor.receiveShadow = true;
+scene.add(floor);
+const grid = new THREE.GridHelper(8, 32, 0x30363d, 0x22272e);
+grid.rotation.x = Math.PI / 2;
+grid.position.z = FLOOR_Z + 0.001;
+scene.add(grid);
+// pedestal under the arm (drawn only: it is below the base)
+const pedestal = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, -FLOOR_Z, 32),
+  new THREE.MeshStandardMaterial({ color: 0x2d333b, roughness: 0.6 }));
+pedestal.rotation.x = Math.PI / 2;
+pedestal.position.z = FLOOR_Z / 2;
+pedestal.castShadow = pedestal.receiveShadow = true;
+scene.add(pedestal);
+
+const v3 = (a) => new THREE.Vector3(a[0], a[1], a[2]);
+
+/** The world matrix of a 12-number frame (column-major rotation, then translation). */
+function frameMatrix(f) {
+  return new THREE.Matrix4().set(
+    f[0], f[3], f[6], f[9],
+    f[1], f[4], f[7], f[10],
+    f[2], f[5], f[8], f[11],
+    0, 0, 0, 1);
+}
+
+// ------------------------------------------------------------------ arm
+
+const hullGeometry = INIT.hulls.map((h) => {
+  // wind every triangle outward (the hull file does not fix an order)
+  const v = h.vertices;
+  const n = v.length / 3;
+  const c = [0, 1, 2].map((k) => v.filter((_, i) => i % 3 === k).reduce((a, b) => a + b, 0) / n);
+  const faces = h.faces.slice();
+  for (let f = 0; f < faces.length; f += 3) {
+    const [a, b, d] = [faces[f], faces[f + 1], faces[f + 2]].map((i) => v3([v[3 * i], v[3 * i + 1], v[3 * i + 2]]));
+    const normal = b.clone().sub(a).cross(d.clone().sub(a));
+    const out = a.clone().add(b).add(d).multiplyScalar(1 / 3).sub(v3(c));
+    if (normal.dot(out) < 0) [faces[f + 1], faces[f + 2]] = [faces[f + 2], faces[f + 1]];
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
+  g.setIndex(faces);
+  const flat = g.toNonIndexed();
+  flat.computeVertexNormals();
+  return flat;
+});
+
+class Arm {
+  constructor(materials, { shadows = true } = {}) {
+    this.links = [];
+    this.fingers = [];
+    this.group = new THREE.Group();
+    const nLinks = Math.max(...INIT.hulls.map((h) => h.link)) + 1;
+    for (let i = 0; i < nLinks; i++) {
+      const g = new THREE.Group();
+      g.matrixAutoUpdate = false;
+      this.links.push(g);
+      this.group.add(g);
+    }
+    INIT.hulls.forEach((h, k) => {
+      const m = new THREE.Mesh(hullGeometry[k], materials(h));
+      m.castShadow = shadows;
+      m.receiveShadow = shadows;
+      this.links[h.link].add(m);
+      if (h.finger !== 0) this.fingers.push({ mesh: m, side: h.finger });
+    });
+    scene.add(this.group);
+    this.q = HOME.slice();
+    this.opening = OPEN;
+  }
+
+  set(q, opening = this.opening) {
+    const fk = call({ cmd: 'fk', q });
+    fk.links.forEach((f, i) => {
+      if (this.links[i]) {
+        this.links[i].matrix.copy(frameMatrix(f));
+        this.links[i].matrixWorldNeedsUpdate = true;
+      }
+    });
+    this.q = q.slice();
+    this.opening = opening;
+    // the collision hulls hold the fingers closed: slide them apart
+    const axis = v3(INIT.jaw_axis);
+    for (const f of this.fingers) f.mesh.position.copy(axis).multiplyScalar(f.side * opening / 2);
+    this.tool = frameMatrix(fk.tool);
+  }
+
+  set visible(v) { this.group.visible = v; }
+}
+
+const linkMat = new THREE.MeshStandardMaterial({ color: 0xe8ebef, roughness: 0.45, metalness: 0.05, flatShading: true });
+const darkMat = new THREE.MeshStandardMaterial({ color: 0x3a4048, roughness: 0.5, metalness: 0.2, flatShading: true });
+const arm = new Arm((h) => (h.name.includes('hand') || h.link === 7 ? darkMat : linkMat));
+arm.set(HOME);
+
+const ghostMat = new THREE.MeshStandardMaterial({ color: 0x3fb950, transparent: true, opacity: 0.28,
+  depthWrite: false, flatShading: true });
+const ghost = new Arm(() => ghostMat, { shadows: false });
+ghost.visible = false;
+
+// ------------------------------------------------------------------ UI helpers
+
+const $ = (id) => document.getElementById(id);
+const statusEl = $('status');
+const logEl = $('log');
+function log(text, cls = '') {
+  const d = document.createElement('div');
+  d.textContent = text;
+  if (cls) d.className = cls;
+  logEl.prepend(d);
+  while (logEl.children.length > 60) logEl.lastChild.remove();
+}
+function stats(rows) {
+  $('stats').innerHTML = rows.map(([k, v]) => `<span class="k">${k}</span><span class="v">${v}</span>`).join('');
+}
+const pct = (p) => `${Math.round(100 * p)}%`;
+const cm = (m) => `${(100 * m).toFixed(1)} cm`;
+const nextFrame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+
+let busy = false;
+function setBusy(b) {
+  busy = b;
+  document.querySelectorAll('#panel section button, #tabs button').forEach((el) => {
+    if (el.id !== 'delbox') el.disabled = b;
+  });
+  if (!b) $('delbox').disabled = !selected;
+}
+
+// ------------------------------------------------------------------ playback
+
+let speed = 1;
+$('speed').addEventListener('input', (e) => {
+  speed = +e.target.value;
+  $('speedv').textContent = `${speed}×`;
+});
+let playing = null;
+
+/** Plays motion segments (joint samples at 30 Hz); `obj` follows their object poses. */
+function play(segments, obj = null) {
+  return new Promise((resolve) => {
+    playing = { segments, obj, seg: 0, t: 0, resolve };
+  });
+}
+
+function stepPlayback(dt) {
+  const p = playing;
+  if (!p) return;
+  p.t += dt * 30 * speed;
+  while (p.seg < p.segments.length) {
+    const s = p.segments[p.seg];
+    if (p.t < s.q.length) break;
+    p.t -= s.q.length;
+    p.seg += 1;
+  }
+  if (p.seg >= p.segments.length) {
+    const last = p.segments.at(-1);
+    if (last) applySample(last, last.q.length - 1, p.obj);
+    playing = null;
+    statusEl.textContent = '';
+    p.resolve();
+    return;
+  }
+  const s = p.segments[p.seg];
+  statusEl.textContent = s.label;
+  applySample(s, Math.min(s.q.length - 1, Math.floor(p.t)), p.obj);
+}
+
+function applySample(s, i, obj) {
+  const k = s.q.length > 1 ? (i + 1) / s.q.length : 1;
+  arm.set(s.q[i], s.opening[0] + (s.opening[1] - s.opening[0]) * k);
+  if (obj && s.object && s.object[i]) {
+    const o = s.object[i];
+    obj.position.set(o[0], o[1], o[2]);
+    obj.quaternion.set(o[3], o[4], o[5], o[6]);
+  }
+}
+
+// ------------------------------------------------------------------ boxes
+
+const obstacleMat = new THREE.MeshStandardMaterial({ color: 0x8b5a3c, roughness: 0.8 });
+const tableMat = new THREE.MeshStandardMaterial({ color: 0x5c4030, roughness: 0.85 });
+const unitBox = new THREE.BoxGeometry(1, 1, 1);
+
+function boxMesh(b, mat, editable) {
+  const m = new THREE.Mesh(unitBox, mat);
+  m.position.copy(v3(b.min).add(v3(b.max)).multiplyScalar(0.5));
+  m.scale.copy(v3(b.max).sub(v3(b.min)));
+  m.castShadow = m.receiveShadow = true;
+  m.userData.editable = editable;
+  return m;
+}
+function boxOf(m) {
+  const h = new THREE.Vector3(Math.abs(m.scale.x), Math.abs(m.scale.y), Math.abs(m.scale.z)).multiplyScalar(0.5);
+  return { min: m.position.clone().sub(h).toArray(), max: m.position.clone().add(h).toArray() };
+}
+const isTable = (b) => b.max[2] <= 0.0001 && b.max[0] - b.min[0] > 0.5;
+
+// table legs (drawn only)
+function tableLegs() {
+  const g = new THREE.Group();
+  for (const x of [TABLE.min[0] + 0.05, TABLE.max[0] - 0.05])
+    for (const y of [TABLE.min[1] + 0.05, TABLE.max[1] - 0.05]) {
+      const leg = new THREE.Mesh(unitBox, tableMat);
+      leg.scale.set(0.05, 0.05, TABLE.min[2] - FLOOR_Z);
+      leg.position.set(x, y, (TABLE.min[2] + FLOOR_Z) / 2);
+      leg.castShadow = true;
+      g.add(leg);
+    }
+  return g;
+}
+
+// ------------------------------------------------------------------ editing
+
+const transform = new TransformControls(camera, renderer.domElement);
+transform.setSize(0.75);
+scene.add(transform.getHelper());
+transform.addEventListener('dragging-changed', (e) => { orbit.enabled = !e.value; });
+let selected = null;
+
+function select(m) {
+  selected = m;
+  if (m) transform.attach(m);
+  else transform.detach();
+  $('delbox').disabled = !m || busy;
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (mode !== 'plan' || !selected || !selected.userData.editable) return;
+  if (e.key === 'r' || e.key === 'R') transform.setMode('scale');
+  if (e.key === 't' || e.key === 'T') transform.setMode('translate');
+});
+
+// click (not drag) detection on the canvas
+const raycaster = new THREE.Raycaster();
+let downAt = null;
+renderer.domElement.addEventListener('pointerdown', (e) => { downAt = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4) return;
+  if (transform.dragging) return;
+  const r = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  modes[mode].click?.(raycaster);
+});
+
+// ------------------------------------------------------------------ modes
+
+let mode = 'plan';
+const modes = {};
+
+// ---- Plan
+{
+  const group = new THREE.Group();
+  scene.add(group);
+  let meshes = [];
+  let seed = 1;
+  let ghostQ = null;
+  let pathLine = null;
+
+  const goal = new THREE.Group();
+  {
+    const m = new THREE.MeshStandardMaterial({ color: 0x3fb950, emissive: 0x1a5c26, roughness: 0.4 });
+    const palm = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.02, 0.02), m);
+    palm.position.z = 0.06;
+    const f1 = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.02, 0.05), m);
+    f1.position.set(0.04, 0, 0.03);
+    const f2 = f1.clone();
+    f2.position.x = -0.04;
+    const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.006, 0.006, 0.06), m);
+    stem.rotation.x = Math.PI / 2;
+    stem.position.z = 0.1;
+    goal.add(palm, f1, f2, stem);
+    goal.position.set(0.55, 0.3, 0.25);
+  }
+  group.add(goal);
+
+  const sceneSel = $('scene');
+  for (const s of INIT.scenes) sceneSel.add(new Option(s.name.replace('_', ' + '), s.name));
+  sceneSel.value = 'table_post';
+
+  function loadScene(name) {
+    for (const m of meshes) group.remove(m);
+    select(null);
+    const s = INIT.scenes.find((x) => x.name === name);
+    meshes = s.boxes.map((b) => boxMesh(b, isTable(b) ? tableMat : obstacleMat, !isTable(b)));
+    for (const m of meshes) group.add(m);
+    legs.visible = s.boxes.some(isTable);
+    updateGhost();
+  }
+  const legs = tableLegs();
+  group.add(legs);
+
+  const boxes = () => meshes.map(boxOf);
+  const yaw = () => (+$('yaw').value * Math.PI) / 180;
+
+  let pending = false;
+  function updateGhost() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(() => {
+      pending = false;
+      goal.rotation.set(0, 0, yaw());
+      try {
+        const r = call({ cmd: 'ik', pos: goal.position.toArray(), yaw: yaw(), seed: ghostQ ?? arm.q });
+        ghostQ = r.q;
+        const c = call({ cmd: 'check', q: ghostQ, boxes: boxes() });
+        ghost.set(ghostQ, OPEN);
+        ghost.visible = true;
+        ghostMat.color.set(c.colliding ? 0xf85149 : 0x3fb950);
+        statusEl.textContent = c.colliding ? 'goal in collision' : '';
+        ghostQ = c.colliding ? null : ghostQ;
+      } catch (err) {
+        ghostQ = null;
+        ghost.visible = false;
+        statusEl.textContent = 'goal out of reach';
+      }
+    });
+  }
+
+  transform.addEventListener('objectChange', () => {
+    if (mode !== 'plan') return;
+    if (selected && selected !== goal) {
+      // keep boxes above the floor and non-degenerate
+      selected.scale.set(Math.max(0.02, Math.abs(selected.scale.x)), Math.max(0.02, Math.abs(selected.scale.y)),
+        Math.max(0.02, Math.abs(selected.scale.z)));
+    }
+    updateGhost();
+  });
+
+  async function planTo(goalQ) {
+    setBusy(true);
+    statusEl.textContent = 'planning…';
+    await nextFrame();
+    const t0 = performance.now();
+    try {
+      const r = call({ cmd: 'plan', start: arm.q, goal: goalQ, boxes: boxes(), seed: seed++ });
+      const ms = performance.now() - t0;
+      if (pathLine) group.remove(pathLine);
+      pathLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints(r.tool_path.map(v3)),
+        new THREE.LineBasicMaterial({ color: 0x58a6ff }));
+      group.add(pathLine);
+      stats([
+        ['planner', r.info.proposer === 'direct_joint' ? 'straight joint path' : 'RRT-Connect + shortcuts'],
+        ['planning time', `${ms.toFixed(1)} ms (in your browser)`],
+        ['joint path', `${r.info.path_rad.toFixed(2)} rad · ${r.info.waypoints} waypoints`],
+        ['duration', `${r.info.duration_s.toFixed(2)} s at the velocity limits`],
+        ['collision check', 'continuous: every edge certified, not sampled'],
+      ]);
+      log(`planned in ${ms.toFixed(1)} ms (${r.info.proposer})`, 'ok');
+      await play([{ label: 'moving', q: r.q, opening: [OPEN, OPEN], object: null }]);
+      updateGhost();
+    } catch (err) {
+      log(err.message, 'bad');
+      statusEl.textContent = err.message;
+    }
+    setBusy(false);
+  }
+
+  $('plan').onclick = () => {
+    if (!ghostQ) return log('the goal is unreachable or in collision', 'bad');
+    planTo(ghostQ);
+  };
+  $('home').onclick = () => planTo(HOME);
+  $('randgoal').onclick = () => {
+    for (let k = 0; k < 40; k++) {
+      goal.position.set(0.3 + 0.45 * Math.random(), -0.5 + Math.random(), 0.05 + 0.6 * Math.random());
+      $('yaw').value = Math.round(-90 + 180 * Math.random());
+      $('yawv').textContent = `${$('yaw').value}°`;
+      try {
+        const r = call({ cmd: 'ik', pos: goal.position.toArray(), yaw: yaw(), seed: arm.q });
+        if (!call({ cmd: 'check', q: r.q, boxes: boxes() }).colliding) break;
+      } catch (e) { /* try another */ }
+    }
+    ghostQ = null;
+    updateGhost();
+  };
+  $('yaw').oninput = (e) => {
+    $('yawv').textContent = `${e.target.value}°`;
+    updateGhost();
+  };
+  sceneSel.onchange = () => loadScene(sceneSel.value);
+  $('addbox').onclick = () => {
+    const m = boxMesh({ min: [0.45, -0.25, 0.0], max: [0.55, -0.15, 0.3] }, obstacleMat, true);
+    meshes.push(m);
+    group.add(m);
+    select(m);
+    updateGhost();
+  };
+  $('delbox').onclick = () => {
+    if (!selected || selected === goal) return;
+    group.remove(selected);
+    meshes = meshes.filter((m) => m !== selected);
+    select(null);
+    updateGhost();
+  };
+
+  modes.plan = {
+    enter() {
+      group.visible = true;
+      transform.showZ = true;
+      transform.setMode('translate');
+      select(goal);
+      ghostQ = null;
+      updateGhost();
+      stats([['', 'Drag the goal, then plan.']]);
+    },
+    leave() {
+      group.visible = false;
+      ghost.visible = false;
+      select(null);
+    },
+    click(ray) {
+      if (busy) return;
+      const hit = ray.intersectObjects([...meshes.filter((m) => m.userData.editable), ...goal.children])[0];
+      if (!hit) return select(goal);
+      transform.setMode('translate');
+      select(goal.children.includes(hit.object) ? goal : hit.object);
+    },
+  };
+  loadScene('table_post');
+}
+
+// ---- Pick & place
+{
+  const group = new THREE.Group();
+  scene.add(group);
+  group.visible = false;
+  const table = boxMesh(TABLE, tableMat, false);
+  const post = boxMesh(POST, obstacleMat, false);
+  post.visible = false;
+  group.add(table, post, tableLegs());
+  let size = 0.05;
+  const obj = new THREE.Mesh(unitBox, new THREE.MeshStandardMaterial({ color: 0xa371f7, roughness: 0.5 }));
+  obj.castShadow = obj.receiveShadow = true;
+  obj.position.set(0.55, -0.25, size / 2);
+  obj.scale.setScalar(size);
+  const place = new THREE.Mesh(new THREE.RingGeometry(0.035, 0.05, 40),
+    new THREE.MeshBasicMaterial({ color: 0x58a6ff, side: THREE.DoubleSide }));
+  place.position.set(0.5, 0.25, 0.002);
+  group.add(obj, place);
+  let graspLine = null;
+  let seed = 1;
+
+  const boxes = () => ($('post').checked ? [TABLE, POST] : [TABLE]);
+  function clampOnTable(m) {
+    m.position.x = THREE.MathUtils.clamp(m.position.x, TABLE.min[0] + 0.05, TABLE.max[0] - 0.05);
+    m.position.y = THREE.MathUtils.clamp(m.position.y, TABLE.min[1] + 0.05, TABLE.max[1] - 0.05);
+  }
+  transform.addEventListener('objectChange', () => {
+    if (mode !== 'pick') return;
+    clampOnTable(obj);
+    clampOnTable(place);
+    obj.position.z = size / 2;
+    place.position.z = 0.002;
+  });
+  $('boxsize').oninput = (e) => {
+    size = +e.target.value / 100;
+    $('boxsizev').textContent = e.target.value;
+    obj.scale.setScalar(size);
+    obj.position.z = size / 2;
+  };
+  $('post').onchange = (e) => { post.visible = e.target.checked; };
+
+  async function home() {
+    setBusy(true);
+    try {
+      const r = call({ cmd: 'plan', start: arm.q, goal: HOME, boxes: [...boxes(), boxOf(obj)], seed: seed++ });
+      await play([{ label: 'home', q: r.q, opening: [OPEN, OPEN], object: null }]);
+    } catch (err) {
+      log(err.message, 'bad');
+    }
+    setBusy(false);
+  }
+
+  $('pick').onclick = async () => {
+    select(null);
+    setBusy(true);
+    statusEl.textContent = 'planning the grasp and the motions…';
+    await nextFrame();
+    const t0 = performance.now();
+    try {
+      obj.quaternion.identity();
+      const r = call({
+        cmd: 'pick_place', q: arm.q, boxes: boxes(),
+        object: { center: obj.position.toArray(), size: [size, size, size] },
+        place: [place.position.x, place.position.y], seed: seed++,
+      });
+      const ms = performance.now() - t0;
+      const g = r.grasp;
+      if (graspLine) group.remove(graspLine);
+      const c = v3(g.center);
+      const h = v3(g.closing).multiplyScalar(g.width / 2 + 0.01);
+      graspLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints([c.clone().sub(h), c.clone().add(h)]),
+        new THREE.LineBasicMaterial({ color: 0xf0883e }));
+      group.add(graspLine);
+      stats([
+        ['planning time', `${ms.toFixed(1)} ms for the grasp and every motion`],
+        ['grasp', `${r.candidates} certified antipodal grasps · jaws ${cm(g.width)}`],
+        ['approach', Math.abs(g.approach[2]) > 0.9 ? 'from above' : 'from the side'],
+        ['motions', r.segments.map((s) => s.label.split(' (')[0]).join(' → ')],
+      ]);
+      log(`pick & place planned in ${ms.toFixed(1)} ms`, 'ok');
+      await play(r.segments, obj);
+      graspLine.visible = false;
+      obj.position.set(r.object_end[0], r.object_end[1], size / 2);
+      obj.quaternion.identity();
+      // next time: bring it back
+      place.position.set(c.x, c.y, 0.002);
+    } catch (err) {
+      log(err.message, 'bad');
+      statusEl.textContent = err.message;
+    }
+    setBusy(false);
+  };
+  $('pickhome').onclick = home;
+
+  modes.pick = {
+    enter() {
+      group.visible = true;
+      transform.setMode('translate');
+      transform.showZ = false;
+      select(obj);
+      stats([['', 'Drag the box and the blue marker, then pick.']]);
+    },
+    leave() {
+      group.visible = false;
+      transform.showZ = true;
+      select(null);
+    },
+    click(ray) {
+      if (busy) return;
+      const hit = ray.intersectObjects([obj, place])[0];
+      if (hit) select(hit.object);
+    },
+  };
+}
+
+// ---- Active grasp
+{
+  const group = new THREE.Group();
+  scene.add(group);
+  group.visible = false;
+  const table = boxMesh(TABLE, tableMat, false);
+  group.add(table, tableLegs());
+
+  const bar = new THREE.Group();
+  const wood = new THREE.Mesh(unitBox, new THREE.MeshStandardMaterial({ color: 0xb8854c, roughness: 0.7 }));
+  const steel = new THREE.Mesh(unitBox, new THREE.MeshStandardMaterial({ color: 0x9aa3ad, roughness: 0.3, metalness: 0.6 }));
+  wood.castShadow = steel.castShadow = wood.receiveShadow = steel.receiveShadow = true;
+  bar.add(wood, steel);
+  group.add(bar);
+
+  const dotGeo = new THREE.SphereGeometry(0.003, 6, 4);
+  const centreDots = new THREE.InstancedMesh(dotGeo, new THREE.MeshBasicMaterial({ color: 0x58a6ff }), 300);
+  const comDots = new THREE.InstancedMesh(dotGeo, new THREE.MeshBasicMaterial({ color: 0xf0883e }), 300);
+  group.add(centreDots, comDots);
+  const outline = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)),
+    new THREE.LineBasicMaterial({ color: 0x58a6ff }));
+  group.add(outline);
+  const contacts = new THREE.Group();
+  group.add(contacts);
+  const hitMat = new THREE.MeshStandardMaterial({ color: 0xf85149, emissive: 0x5c1010 });
+  const missMat = new THREE.MeshStandardMaterial({ color: 0x8b949e });
+
+  let state = null;
+  let seed = 1 + Math.floor(Math.random() * 1000);
+
+  function shapeBar(s) {
+    const [w, l, h] = s.object.size;
+    const head = 0.06;
+    const side = Math.sign(s.truth[3]) || 1;
+    wood.scale.set(w, l - head, h);
+    wood.position.set(0, -side * head / 2, 0);
+    steel.scale.set(w + 0.003, head, h + 0.003);
+    steel.position.set(0, side * (l / 2 - head / 2), 0);
+  }
+  function placeBar(s) {
+    const [x, y, yaw] = s.truth;
+    bar.position.set(x, y, s.object.base_z + s.object.size[2] / 2);
+    bar.quaternion.setFromAxisAngle(new THREE.Vector3(0, 0, 1), yaw);
+  }
+  function showBelief(s) {
+    const top = s.object.base_z + s.object.size[2] + 0.004;
+    const m = new THREE.Matrix4();
+    s.particles.forEach((p, i) => {
+      m.makeTranslation(p[0], p[1], top);
+      centreDots.setMatrixAt(i, m);
+      // centre of mass: along the bar (its local y) from the centre
+      m.makeTranslation(p[0] - Math.sin(p[2]) * p[3], p[1] + Math.cos(p[2]) * p[3], top + 0.002);
+      comDots.setMatrixAt(i, m);
+    });
+    centreDots.count = comDots.count = s.particles.length;
+    centreDots.instanceMatrix.needsUpdate = comDots.instanceMatrix.needsUpdate = true;
+    const [x, y, yaw] = s.mean;
+    const [w, l, h] = s.object.size;
+    outline.scale.set(w, l, h);
+    outline.position.set(x, y, s.object.base_z + h / 2);
+    outline.rotation.set(0, 0, yaw);
+    stats([
+      ['P(lift) of the best grasp', pct(s.best.p)],
+      ['position uncertainty', `±${cm(s.spread_m)}`],
+      ['weight uncertainty', `±${cm(s.std[3])} along the bar`],
+      ['probes', `${s.probes}`],
+      ['failed grasps', `${s.failed}`],
+    ]);
+  }
+  function addContact(c) {
+    const m = new THREE.Mesh(new THREE.SphereGeometry(c[3] ? 0.008 : 0.006, 16, 10), c[3] ? hitMat : missMat);
+    m.position.set(c[0], c[1], c[2] + 0.004);
+    contacts.add(m);
+  }
+
+  function reset() {
+    state = call({ cmd: 'active_reset', seed: seed++ });
+    contacts.clear();
+    shapeBar(state);
+    placeBar(state);
+    showBelief(state);
+    arm.set(HOME, OPEN);
+    log(`new bar (seed ${seed - 1}): its pose and heavy end are hidden from the robot`, 'info');
+  }
+
+  function describe(a) {
+    if (a.Touch) return 'touch';
+    if (a.Heft) return 'heft (lift 2 cm, read the wrist torque, set down)';
+    return 'grasp';
+  }
+
+  async function act(action, why) {
+    setBusy(true);
+    try {
+      if (why) log(why, 'info');
+      const r = call({ cmd: 'active_do', action, q: arm.q });
+      await play(r.segments, bar);
+      for (const c of r.contacts) addContact(c);
+      const rd = r.reading;
+      if (rd.Touched !== undefined) log(rd.Touched ? 'touch: contact — the bar is here' : 'touch: nothing — the bar is not here', rd.Touched ? 'bad' : '');
+      else if (rd.Grasped) {
+        const o = rd.Grasped;
+        if (o.Holds) log(`${action.Heft ? 'heft' : 'grasp'}: holds · wrist torque ${o.Holds.torque_nm.toFixed(2)} N·m`, 'ok');
+        else if (o.Slips) log(`${action.Heft ? 'heft' : 'grasp'}: slips · wrist torque ${o.Slips.torque_nm.toFixed(2)} N·m — the weight is off to one side`, action.Heft ? 'info' : 'bad');
+        else if (o.LandsOnTop !== undefined) log('a finger landed on top of the bar', 'bad');
+        else log('the jaws closed on air', 'bad');
+      }
+      state = r.state;
+      showBelief(state);
+      if (state.lifted) {
+        log(`lifted · ${state.probes} probes, ${state.failed} failed grasps`, 'ok');
+        statusEl.textContent = `lifted · ${state.probes} probes, ${state.failed} failed grasps`;
+      }
+    } catch (err) {
+      log(err.message, 'bad');
+    }
+    setBusy(false);
+  }
+
+  async function next() {
+    if (state.lifted) return log('already lifted — try a new bar', 'info');
+    statusEl.textContent = 'choosing the most informative action…';
+    setBusy(true);
+    await nextFrame();
+    const c = call({ cmd: 'active_choose' });
+    setBusy(false);
+    const what = describe(c.action);
+    const why = c.action.Grasp
+      ? (c.p_now >= 0.9
+        ? `P(lift) ${pct(c.p_now)}: sure enough → grasp`
+        : `P(lift) ${pct(c.p_now)}: no probe is expected to help much more → grasp`)
+      : `P(lift) ${pct(c.p_now)} → a ${what.split(' ')[0]} here is expected to make it ${pct(c.p_after)}`;
+    await act(c.action, why);
+  }
+
+  $('anext').onclick = next;
+  $('arun').onclick = async () => {
+    for (let k = 0; k < 14 && !state.lifted; k++) await next();
+  };
+  $('agrasp').onclick = () => {
+    if (state.lifted) return log('already lifted — try a new bar', 'info');
+    act({ Grasp: state.best.grasp }, `reactive: grasp where success is likeliest now (P ${pct(state.best.p)})`);
+  };
+  $('areset').onclick = reset;
+  $('truth').onchange = (e) => { bar.visible = e.target.checked; };
+
+  modes.active = {
+    enter() {
+      group.visible = true;
+      select(null);
+      reset();
+    },
+    leave() {
+      group.visible = false;
+    },
+    click(ray) {
+      if (busy || state.lifted) return;
+      const hit = ray.intersectObject(table)[0];
+      if (!hit || hit.point.z < -0.001) return;
+      act({ Touch: { x_m: hit.point.x, y_m: hit.point.y } }, 'your touch');
+    },
+  };
+}
+
+// ------------------------------------------------------------------ tabs, loop
+
+const VIEWS = {
+  plan: { pos: [1.75, -1.45, 1.15], target: [0.4, 0, 0.25] },
+  pick: { pos: [1.5, -1.2, 0.95], target: [0.5, 0, 0.12] },
+  active: { pos: [1.3, 0.62, 0.72], target: [0.48, 0, 0.04] },
+};
+function setView(m) {
+  camera.position.set(...VIEWS[m].pos);
+  orbit.target.set(...VIEWS[m].target);
+  orbit.update();
+}
+
+document.querySelectorAll('#tabs button').forEach((b) => {
+  b.onclick = () => {
+    if (busy || b.dataset.mode === mode) return;
+    modes[mode].leave();
+    mode = b.dataset.mode;
+    document.querySelectorAll('#tabs button').forEach((x) => x.classList.toggle('active', x === b));
+    document.querySelectorAll('#panel section').forEach((s) => { s.hidden = s.dataset.for !== mode; });
+    arm.set(HOME, OPEN);
+    statusEl.textContent = '';
+    setView(mode);
+    modes[mode].enter();
+  };
+});
+
+function resize() {
+  const w = view.clientWidth;
+  const h = view.clientHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+resize();
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  stepPlayback(Math.min(clock.getDelta(), 0.1));
+  orbit.update();
+  renderer.render(scene, camera);
+});
+
+modes.plan.enter();
+$('loading').remove();
+window.__ready = true;

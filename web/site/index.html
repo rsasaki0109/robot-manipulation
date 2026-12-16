@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>robot-manipulation · interactive simulation</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    { "imports": { "three": "./vendor/three/three.module.min.js" } }
+  </script>
+</head>
+<body>
+  <aside id="panel">
+    <header>
+      <h1>robot-manipulation</h1>
+      <p class="muted">A Franka Panda planned live in your browser: the Rust planner compiled to WebAssembly, no server.</p>
+    </header>
+    <nav id="tabs">
+      <button data-mode="plan" class="active">Plan</button>
+      <button data-mode="pick">Pick &amp; place</button>
+      <button data-mode="active">Active grasp</button>
+    </nav>
+
+    <section data-for="plan">
+      <p class="hint">Drag the <b class="goal">goal gripper</b>. Click an obstacle to move it (<kbd>R</kbd> resize, <kbd>T</kbd> move). The ghost arm is the IK solution: green when free, red when it collides.</p>
+      <label>Scene
+        <select id="scene"></select>
+      </label>
+      <label>Gripper yaw <input id="yaw" type="range" min="-180" max="180" value="0"> <span id="yawv">0°</span></label>
+      <div class="row">
+        <button id="plan" class="primary">Plan &amp; move</button>
+        <button id="randgoal">Random goal</button>
+      </div>
+      <div class="row">
+        <button id="addbox">Add box</button>
+        <button id="delbox" disabled>Delete box</button>
+        <button id="home">Home</button>
+      </div>
+    </section>
+
+    <section data-for="pick" hidden>
+      <p class="hint">Drag the <b class="obj">box</b> and the <b class="place">place marker</b> on the table, then pick. The grasp comes from antipodal sampling, certified by IK; the reach is planned around the table and the box.</p>
+      <label>Box size (cm) <input id="boxsize" type="range" min="3" max="7" value="5"> <span id="boxsizev">5</span></label>
+      <label><input id="post" type="checkbox"> Post on the table</label>
+      <div class="row">
+        <button id="pick" class="primary">Pick &amp; place</button>
+        <button id="pickhome">Home</button>
+      </div>
+    </section>
+
+    <section data-for="active" hidden>
+      <p class="hint">The camera's estimate of the bar is off by a few cm and its <b class="steel">heavy end</b> is hidden. <b class="dots">Blue dots</b>: where the robot believes the bar is. <b class="com">Orange</b>: where it believes the weight is. Click the table to touch it yourself.</p>
+      <div class="row">
+        <button id="anext" class="primary">Next action (active)</button>
+        <button id="arun">Run to lift</button>
+      </div>
+      <div class="row">
+        <button id="agrasp">Grasp now (reactive)</button>
+        <button id="areset">New bar</button>
+      </div>
+      <label><input id="truth" type="checkbox" checked> Show the true bar</label>
+    </section>
+
+    <div id="stats"></div>
+    <div id="log"></div>
+    <label class="speed">Playback <input id="speed" type="range" min="0.25" max="2" step="0.25" value="1"> <span id="speedv">1×</span></label>
+    <footer class="muted">
+      <a href="https://github.com/rsasaki0109/robot-manipulation">Source on GitHub</a> ·
+      collision model: MoveIt's Panda meshes (convex hulls) and SRDF
+    </footer>
+  </aside>
+  <main id="view">
+    <div id="status"></div>
+    <div id="loading">Loading the planner…</div>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

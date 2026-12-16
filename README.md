@@ -64,6 +64,32 @@ plans against the person's forecast instead:
   parameters and deterministic train/test benchmark suites, for an AI agent
   to tune (see [Tuning with an agent](#tuning-with-an-agent)).
 
+## Try it in your browser
+
+**[rsasaki0109.github.io/robot-manipulation](https://rsasaki0109.github.io/robot-manipulation/)**:
+a Franka Panda planned live by this crate compiled to WebAssembly, with no
+server behind it.
+
+<p align="center">
+  <a href="https://rsasaki0109.github.io/robot-manipulation/"><img src="docs/web.png" alt="The interactive simulation's active-grasp tab: a Panda over a bar on a table, blue and orange dots for where the robot believes the bar and its centre of mass are, a grey marker where a touch found nothing, and the panel with P(lift), the uncertainties and a log of actions" width="900"></a>
+</p>
+
+- **Plan**: drag the goal gripper and the obstacles; the ghost arm is the
+  pose IK solution (red when it collides), and *Plan & move* runs
+  `default_motion_pipeline` in the page.
+- **Pick & place**: drag a box and a place marker; the grasp comes from
+  `default_grasp_pipeline` and the reachability certifier, the reach is
+  planned around the table and the box (the held box is not
+  collision-checked while carried).
+- **Active grasp**: a bar whose pose is uncertain and whose heavy end is
+  hidden. Step through `ObjectBelief::choose_action`, grasp reactively, or
+  click the table to touch it yourself, and watch the belief shrink.
+
+The arm is drawn from the same convex hulls it is collision-checked with.
+The page is `web/site`, the module `web/src/lib.rs`; build it with
+`web/build.sh` (Rust's `wasm32-unknown-unknown` target and npm, for
+three.js) and serve `web/site` with any static server.
+
 ## Showcase
 
 <p align="center">

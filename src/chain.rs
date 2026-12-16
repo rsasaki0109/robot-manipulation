@@ -432,9 +432,11 @@ impl SerialChain {
         out
     }
 
-    /// Frames of the links that carry [`Self::capsules`]: the base and the
-    /// frame after every joint, without the tool offset.
-    pub(crate) fn link_frames(&self, q: &[f64]) -> Vec<DAffine3> {
+    /// Frames of the links that carry [`Self::capsules`] and
+    /// [`Self::hulls`]: the base and the frame after every joint, without
+    /// the tool offset.
+    #[must_use]
+    pub fn link_frames(&self, q: &[f64]) -> Vec<DAffine3> {
         let mut out = Vec::with_capacity(self.dof() + 1);
         let mut t = self.base;
         out.push(t);
