@@ -86,9 +86,11 @@ server behind it.
 - **Active grasp**: a bar whose pose is uncertain and whose heavy end is
   hidden. Step through `ObjectBelief::choose_action`, grasp reactively, or
   click the table to touch it yourself, and watch the belief shrink.
-- **Cloth**: a 30 cm towel simulated live by `Cloth` (XPBD: stiff
-  stretch, soft bending and shear that set so folds stay folded, table
-  friction, self-contact). Fold it corner to corner, in half or a corner
+- **Cloth**: a towel, a napkin, a long scarf, a ribbon or a stiff felt
+  sheet, simulated live by `Cloth` (XPBD: stiff stretch, soft bending and
+  shear that set so folds stay folded, table friction, self-contact; the
+  felt adds curvature constraints, `Cloth::set_stiffness`, so it hangs
+  stiffer and springs back open when folded). Fold it corner to corner, in half or a corner
   to the middle, lift it and drop it, or click where to pinch and where to
   lay it; the arm follows the pinch point over an arc by IK. *Spread it
   out* looks ahead: `Cloth::choose_spread` tries pulling the most

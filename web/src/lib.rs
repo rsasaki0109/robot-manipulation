@@ -112,7 +112,11 @@ pub fn handle(request: &str) -> String {
                 "active_state" => with_active(|a| Ok(a.state())),
                 "active_choose" => with_active(|a| Ok(a.choose())),
                 "active_do" => active_do(&req),
-                "cloth_reset" => Ok(cloth_reset()),
+                "cloth_reset" => cloth_reset(&req),
+                "cloth_materials" => Ok(json!(MATERIALS
+                    .iter()
+                    .map(|m| json!({ "name": m.name, "blurb": m.blurb }))
+                    .collect::<Vec<_>>())),
                 "cloth_state" => Ok(CLOTH.with(|c| c.borrow().state())),
                 "cloth_plan" => cloth_plan(&req),
                 "cloth_spread" => Ok(cloth_spread()),
@@ -1189,11 +1193,72 @@ fn active_do(req: &Value) -> Res<Value> {
 
 // ---------------------------------------------------------------- cloth
 
-/// Towel: particles per side, their spacing (m), centre (m), mass (kg).
-const TOWEL_N: usize = 25;
-const TOWEL_SPACING_M: f64 = 0.0125;
-const TOWEL_CENTRE: [f64; 2] = [0.5, 0.0];
-const TOWEL_KG: f64 = 0.08;
+/// Spacing of every cloth's particles (m), and where cloth is laid (m).
+const CLOTH_SPACING_M: f64 = 0.0125;
+const CLOTH_CENTRE: [f64; 2] = [0.5, 0.0];
+
+/// A cloth to put on the table.
+struct Material {
+    name: &'static str,
+    /// Particles along x and y.
+    n: [usize; 2],
+    mass_kg: f64,
+    /// Compliance of the soft (bend and shear) links, `Cloth::set_bending`.
+    bending: f64,
+    /// Compliance of the curvature constraints, `Cloth::set_stiffness`.
+    stiffness: Option<f64>,
+    /// Whether bends set (plastic), or spring back.
+    sets: bool,
+    blurb: &'static str,
+}
+
+const MATERIALS: [Material; 5] = [
+    Material {
+        name: "towel",
+        n: [25, 25],
+        mass_kg: 0.08,
+        bending: 2e-2,
+        stiffness: None,
+        sets: true,
+        blurb: "30 × 30 cm cotton towel: limp, folds stay folded",
+    },
+    Material {
+        name: "napkin",
+        n: [17, 17],
+        mass_kg: 0.02,
+        bending: 5e-2,
+        stiffness: None,
+        sets: true,
+        blurb: "20 × 20 cm napkin: light and limper",
+    },
+    Material {
+        name: "scarf",
+        n: [9, 49],
+        mass_kg: 0.05,
+        bending: 5e-2,
+        stiffness: None,
+        sets: true,
+        blurb: "10 × 60 cm scarf: long and limp",
+    },
+    Material {
+        name: "felt",
+        n: [25, 25],
+        mass_kg: 0.12,
+        bending: 2e-2,
+        stiffness: Some(3e-3),
+        sets: false,
+        blurb: "30 × 30 cm felt sheet: stiff, springs back open",
+    },
+    Material {
+        name: "ribbon",
+        n: [2, 33],
+        mass_kg: 0.01,
+        bending: 2e-2,
+        stiffness: None,
+        sets: true,
+        blurb: "40 cm ribbon",
+    },
+];
 /// Fingertips closing within this of a particle pinch it (m).
 const PINCH_RADIUS_M: f64 = 0.025;
 /// Cloth time step (s); a page frame runs as many as fit, at most four.
@@ -1217,14 +1282,23 @@ struct ClothSim {
 
 impl ClothSim {
     fn new() -> Self {
-        let cloth = Cloth::new(
-            TOWEL_N,
-            TOWEL_N,
-            TOWEL_SPACING_M,
-            DVec3::new(TOWEL_CENTRE[0], TOWEL_CENTRE[1], 0.0),
+        Self::of(&MATERIALS[0])
+    }
+
+    fn of(m: &Material) -> Self {
+        let mut cloth = Cloth::new(
+            m.n[0],
+            m.n[1],
+            CLOTH_SPACING_M,
+            DVec3::new(CLOTH_CENTRE[0], CLOTH_CENTRE[1], 0.0),
             0.0,
-            TOWEL_KG,
+            m.mass_kg,
         );
+        cloth.set_bending(m.bending);
+        cloth.set_stiffness(m.stiffness);
+        if !m.sets {
+            cloth.bend_set_s = f64::INFINITY;
+        }
         let mut sim = Self {
             buf: Vec::new(),
             cloth,
@@ -1298,18 +1372,25 @@ impl ClothSim {
     }
 }
 
-fn cloth_reset() -> Value {
+fn cloth_reset(req: &Value) -> Res<Value> {
+    let name = req["material"].as_str().unwrap_or("towel");
+    let m = MATERIALS
+        .iter()
+        .find(|m| m.name == name)
+        .ok_or_else(|| format!("unknown material {name:?}"))?;
     CLOTH.with(|c| {
         let mut c = c.borrow_mut();
-        *c = ClothSim::new();
+        *c = ClothSim::of(m);
         let t = &c.cloth;
-        json!({
+        Ok(json!({
+            "material": m.name,
+            "blurb": m.blurb,
             "nx": t.nx(),
             "ny": t.ny(),
             "spacing": t.spacing(),
             "thickness": t.thickness_m,
             "triangles": t.triangles().concat(),
-        })
+        }))
     })
 }
 
@@ -1394,8 +1475,8 @@ fn cloth_plan(req: &Value) -> Res<Value> {
         let sim = c.borrow();
         let cl = &sim.cloth;
         let at = |i: usize, j: usize| cl.positions()[cl.index(i, j)];
-        let n = TOWEL_N - 1;
-        let mid = n / 2;
+        let (nx, ny) = (cl.nx() - 1, cl.ny() - 1);
+        let (mx, my) = (nx / 2, ny / 2);
         let xy = |v: &Value| -> Res<DVec3> {
             let f = floats(v)?;
             if f.len() < 2 {
@@ -1413,10 +1494,12 @@ fn cloth_plan(req: &Value) -> Res<Value> {
             (m.pick, Some(m.place), "spread it out")
         } else {
             let (pick, place, label) = match kind {
-                "diagonal" => (at(0, 0), Some(at(n, n)), "fold corner to corner"),
+                "diagonal" => (at(0, 0), Some(at(nx, ny)), "fold corner to corner"),
                 "corner" => (at(0, 0), Some(centroid), "fold a corner to the middle"),
-                "half" => (at(mid, 0), Some(at(mid, n)), "fold in half"),
-                "crumple" => (at(mid, mid), None, "lift by the middle and drop"),
+                // across the longer side
+                "half" if ny >= nx => (at(mx, 0), Some(at(mx, ny)), "fold in half"),
+                "half" => (at(0, my), Some(at(nx, my)), "fold in half"),
+                "crumple" => (at(mx, my), None, "lift by the middle and drop"),
                 "custom" => (xy(&req["pick"])?, Some(xy(&req["place"])?), "fold"),
                 other => return Err(format!("unknown cloth action {other:?}")),
             };
@@ -1701,6 +1784,33 @@ mod tests {
         }
         eprintln!("{folded:.2} -> {now:.2}");
         assert!(now > 0.85, "{folded} -> {now}");
+    }
+
+    #[test]
+    fn every_material_folds_and_drops() {
+        let call = |r: Value| -> Value {
+            let v: Value = serde_json::from_str(&handle(&r.to_string())).unwrap();
+            assert!(v.get("error").is_none(), "{r}: {v}");
+            v
+        };
+        let list = call(json!({"cmd": "cloth_materials"}));
+        let mut covers = Vec::new();
+        for m in list.as_array().unwrap() {
+            let name = m["name"].as_str().unwrap();
+            for kind in ["diagonal", "half", "crumple"] {
+                call(json!({"cmd": "cloth_reset", "material": name}));
+                let plan = call(json!({"cmd": "cloth_plan", "kind": kind, "q": HOME}));
+                assert!(play_cloth(&plan), "{name} {kind}: nothing pinched");
+                let s = call(json!({"cmd": "cloth_state"}));
+                let stretch = s["max_stretch"].as_f64().unwrap();
+                assert!(stretch.is_finite() && stretch < 1.15, "{name} {kind}: {s}");
+                covers.push((name.to_owned(), kind, s["coverage"].as_f64().unwrap()));
+            }
+        }
+        eprintln!("{covers:.2?}");
+        let cover = |n: &str, k: &str| covers.iter().find(|c| c.0 == n && c.1 == k).unwrap().2;
+        // felt springs back open; the towel stays folded
+        assert!(cover("felt", "diagonal") > 0.9 && cover("towel", "diagonal") < 0.65);
     }
 
     #[test]
