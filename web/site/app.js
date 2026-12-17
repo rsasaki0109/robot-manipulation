@@ -828,22 +828,15 @@ const modes = {};
   const table = boxMesh(TABLE, tableMat, false);
   group.add(table, tableLegs());
 
-  // a towel: white terry with blue bands
-  const towelMap = (() => {
+  // a canvas texture per material
+  function clothMap(paint) {
     const c = document.createElement('canvas');
     c.width = c.height = 256;
     const g = c.getContext('2d');
-    g.fillStyle = '#e8edf1';
-    g.fillRect(0, 0, 256, 256);
-    g.fillStyle = '#3f74ad';
-    g.fillRect(0, 20, 256, 16);
-    g.fillRect(0, 220, 256, 16);
-    g.fillStyle = '#93b8de';
-    g.fillRect(0, 42, 256, 4);
-    g.fillRect(0, 210, 256, 4);
+    paint(g);
     const img = g.getImageData(0, 0, 256, 256);
     for (let i = 0; i < img.data.length; i += 4) {
-      const n = (Math.random() - 0.5) * 22;
+      const n = (Math.random() - 0.5) * 18;
       img.data[i] += n;
       img.data[i + 1] += n;
       img.data[i + 2] += n;
@@ -853,9 +846,43 @@ const modes = {};
     t.colorSpace = THREE.SRGBColorSpace;
     t.anisotropy = 4;
     return t;
-  })();
-  const towelMat = new THREE.MeshStandardMaterial({ map: towelMap, roughness: 0.95, side: THREE.DoubleSide });
+  }
+  const fill = (g, color, x, y, w, h) => { g.fillStyle = color; g.fillRect(x, y, w, h); };
+  const LOOKS = {
+    towel: { roughness: 0.95, paint: (g) => {
+      fill(g, '#e8edf1', 0, 0, 256, 256);
+      fill(g, '#3f74ad', 0, 20, 256, 16); fill(g, '#3f74ad', 0, 220, 256, 16);
+      fill(g, '#93b8de', 0, 42, 256, 4); fill(g, '#93b8de', 0, 210, 256, 4);
+    } },
+    napkin: { roughness: 0.85, paint: (g) => {
+      fill(g, '#f4efe6', 0, 0, 256, 256);
+      g.globalAlpha = 0.45;
+      for (let k = 0; k < 256; k += 32) { fill(g, '#c0392b', k, 0, 16, 256); fill(g, '#c0392b', 0, k, 256, 16); }
+      g.globalAlpha = 1;
+    } },
+    scarf: { roughness: 0.7, paint: (g) => {
+      fill(g, '#6b3fa0', 0, 0, 256, 256);
+      for (let k = 0; k < 256; k += 24) fill(g, '#9b6fd0', 0, k, 256, 6);
+      fill(g, '#e0c060', 0, 0, 256, 8); fill(g, '#e0c060', 0, 248, 256, 8);
+    } },
+    felt: { roughness: 1.0, paint: (g) => fill(g, '#5d7a5a', 0, 0, 256, 256) },
+    ribbon: { roughness: 0.35, paint: (g) => {
+      fill(g, '#d1243f', 0, 0, 256, 256);
+      fill(g, '#f07a8c', 0, 0, 20, 256); fill(g, '#f07a8c', 236, 0, 20, 256);
+    } },
+  };
+  const mats = {};
+  const matOf = (name) => {
+    if (!mats[name]) {
+      const look = LOOKS[name] ?? LOOKS.towel;
+      mats[name] = new THREE.MeshStandardMaterial({ map: clothMap(look.paint), roughness: look.roughness, side: THREE.DoubleSide });
+    }
+    return mats[name];
+  };
+  const matSel = $('cmat');
+  for (const m of call({ cmd: 'cloth_materials' })) matSel.add(new Option(m.blurb, m.name));
   let towel = null;
+  let nParticles = 0;
 
   const pickDot = new THREE.Mesh(new THREE.SphereGeometry(0.008, 16, 10), new THREE.MeshBasicMaterial({ color: 0xf0883e }));
   const placeRing = new THREE.Mesh(new THREE.RingGeometry(0.012, 0.02, 32),
@@ -879,12 +906,13 @@ const modes = {};
   }
 
   function newTowel() {
-    const info = call({ cmd: 'cloth_reset' });
+    const info = call({ cmd: 'cloth_reset', material: matSel.value });
     if (towel) {
       group.remove(towel);
       towel.geometry.dispose();
     }
     const n = info.nx * info.ny;
+    nParticles = n;
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3 * n), 3));
     const uv = new Float32Array(2 * n);
@@ -896,15 +924,15 @@ const modes = {};
       }
     geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
     geo.setIndex(info.triangles);
-    towel = new THREE.Mesh(geo, towelMat);
+    towel = new THREE.Mesh(geo, matOf(info.material));
     towel.castShadow = true;
     group.add(towel);
     pull(0);
     pickAt = null;
     pickDot.visible = placeRing.visible = false;
     stats([
-      ['towel', `${(info.spacing * (info.nx - 1) * 100).toFixed(0)} × ${(info.spacing * (info.ny - 1) * 100).toFixed(0)} cm, ${info.nx} × ${info.ny} particles`],
-      ['', 'Fold it with a button, or click it where to pinch.'],
+      [info.material, `${(info.spacing * (info.nx - 1) * 100).toFixed(0)} × ${(info.spacing * (info.ny - 1) * 100).toFixed(0)} cm, ${info.nx} × ${info.ny} particles`],
+      ['', `${info.blurb}. Fold it with a button, or click it where to pinch.`],
     ]);
   }
 
@@ -944,9 +972,9 @@ const modes = {};
       stats([
         ['action', r.label],
         ['planning time', `${ms.toFixed(1)} ms (pinch, arc and IK at every sample)`],
-        ['towel covers', `${pct(before)} → ${pct(s.coverage)} of its flat area`],
+        ['covers', `${pct(before)} → ${pct(s.coverage)} of its flat area`],
         ['stretch', `${(100 * (s.max_stretch - 1)).toFixed(1)}% at most`],
-        ['simulation', 'XPBD, 625 particles, 15 substeps × 2 passes per 1/60 s'],
+        ['simulation', `XPBD, ${nParticles} particles, 15 substeps × 2 passes per 1/60 s`],
       ]);
     } catch (err) {
       log(err.message, 'bad');
@@ -1036,6 +1064,9 @@ const modes = {};
   $('chalf').onclick = () => run({ kind: 'half' });
   $('ccorner').onclick = () => run({ kind: 'corner' });
   $('ccrumple').onclick = () => run({ kind: 'crumple' });
+  matSel.onchange = () => {
+    if (!busy) newTowel();
+  };
   $('creset').onclick = () => {
     if (!busy) newTowel();
   };

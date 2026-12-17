@@ -67,7 +67,10 @@
     </section>
 
     <section data-for="cloth" hidden>
-      <p class="hint">A towel simulated live (XPBD: stiff weave, soft bending that sets, friction, self-contact). The gripper pinches the top layer and carries it over an arc. Or <b class="place">click the towel</b> where to pinch, then click where to lay it.</p>
+      <p class="hint">Cloth simulated live (XPBD: stiff weave, soft bending that sets, friction, self-contact). The gripper pinches the top layer and carries it over an arc. Or <b class="place">click the towel</b> where to pinch, then click where to lay it.</p>
+      <label>Cloth
+        <select id="cmat"></select>
+      </label>
       <div class="row">
         <button id="cdiag" class="primary">Fold corner to corner</button>
         <button id="chalf">Fold in half</button>
@@ -75,7 +78,7 @@
       <div class="row">
         <button id="ccorner">Corner to middle</button>
         <button id="ccrumple">Lift &amp; drop</button>
-        <button id="creset">New towel</button>
+        <button id="creset">Reset</button>
       </div>
       <div class="row">
         <button id="cspread" class="primary">Spread it out (1 move)</button>

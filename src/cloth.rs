@@ -77,6 +77,13 @@ pub struct Cloth {
     velocities: Vec<DVec3>,
     inv_mass: Vec<f64>,
     links: Vec<Link>,
+    /// Particle triples along rows and columns kept straight by
+    /// [`Cloth::set_stiffness`], with their XPBD compliance; empty for a
+    /// limp cloth.
+    #[serde(default)]
+    straights: Vec<[u32; 3]>,
+    #[serde(default)]
+    straight_compliance: f64,
     pinch: Option<Pinch>,
     /// The table's height, m.
     pub ground_z: f64,
@@ -143,6 +150,8 @@ impl Cloth {
             inv_mass: vec![n as f64 / mass_kg.max(1e-6); n],
             positions,
             links: Vec::new(),
+            straights: Vec::new(),
+            straight_compliance: 0.0,
             pinch: None,
             ground_z,
             thickness_m,
@@ -352,6 +361,7 @@ impl Cloth {
             }
             for _ in 0..self.iterations.max(1) {
                 self.solve_links(h, pinned);
+                self.solve_straights(h, pinned);
                 self.solve_self_contact(&pairs, &mut prev, pinned);
             }
             self.solve_ground(&mut prev, pinned);
@@ -363,6 +373,81 @@ impl Cloth {
         if let Some(p) = &mut self.pinch {
             p.at = fingertips;
             self.velocities[p.particle] = DVec3::ZERO;
+        }
+    }
+
+    /// Sets how easily the cloth bends and shears: the XPBD compliance
+    /// (m/N) of its soft links, 0.02 by default. Smaller is stiffer (felt,
+    /// card), larger limper (silk); keep it positive, the weave's stretch
+    /// links stay rigid.
+    pub fn set_bending(&mut self, compliance: f64) {
+        let c = compliance.max(1e-6);
+        for l in &mut self.links {
+            if l.compliance != 0.0 {
+                l.compliance = c;
+            }
+        }
+    }
+
+    /// Makes the cloth resist bending at any radius, as felt or card do:
+    /// each particle is pulled toward the line through its neighbours in
+    /// its row and in its column (a discrete curvature constraint), with
+    /// XPBD compliance `compliance` (m/N; smaller is stiffer). `None` makes
+    /// it limp again. The links of [`Cloth::set_bending`] only keep a fold
+    /// from being sharper than about two particle spacings; this is what
+    /// stops a sheet from sagging or draping.
+    pub fn set_stiffness(&mut self, compliance: Option<f64>) {
+        self.straights.clear();
+        let Some(c) = compliance else {
+            return;
+        };
+        self.straight_compliance = c.max(1e-9);
+        for j in 0..self.ny {
+            for i in 0..self.nx {
+                let m = self.index(i, j) as u32;
+                if i > 0 && i + 1 < self.nx {
+                    self.straights.push([
+                        self.index(i - 1, j) as u32,
+                        m,
+                        self.index(i + 1, j) as u32,
+                    ]);
+                }
+                if j > 0 && j + 1 < self.ny {
+                    self.straights.push([
+                        self.index(i, j - 1) as u32,
+                        m,
+                        self.index(i, j + 1) as u32,
+                    ]);
+                }
+            }
+        }
+    }
+
+    /// Pulls each straight triple's middle toward its ends' midpoint.
+    fn solve_straights(&mut self, h: f64, pinned: Option<usize>) {
+        let alpha = self.straight_compliance / (h * h);
+        for t in 0..self.straights.len() {
+            let [a, m, b] = self.straights[t].map(|k| k as usize);
+            let d = self.positions[m] - 0.5 * (self.positions[a] + self.positions[b]);
+            let c = d.length();
+            if c < 1e-12 {
+                continue;
+            }
+            let (wa, wm, wb) = (
+                self.weight(a, pinned),
+                self.weight(m, pinned),
+                self.weight(b, pinned),
+            );
+            // gradients: n for the middle, -n/2 for each end
+            let w = wm + 0.25 * (wa + wb);
+            if w == 0.0 {
+                continue;
+            }
+            let lambda = -c / (w + alpha);
+            let n = d / c;
+            self.positions[m] += n * (lambda * wm);
+            self.positions[a] -= n * (0.5 * lambda * wa);
+            self.positions[b] -= n * (0.5 * lambda * wb);
         }
     }
 
@@ -545,30 +630,33 @@ impl Cloth {
     }
 
     /// Fraction of the flat cloth's area the cloth now covers on the
-    /// table, from its outline in a 5 mm raster: 1 lying flat, about one
+    /// table, from its outline in a raster a quarter of the spacing fine: 1 lying flat, about one
     /// half folded in two, less crumpled.
     #[must_use]
     pub fn coverage(&self) -> f64 {
-        const CELL: f64 = 0.005;
+        // a quarter of the spacing, offset so that no cell centre sits on
+        // the edge of a flat cloth: a flat cloth counts exactly 1
+        let cell = 0.25 * self.spacing;
         let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
         for p in &self.positions {
             lo = lo.min(*p);
             hi = hi.max(*p);
         }
-        let w = ((hi.x - lo.x) / CELL).ceil() as usize + 1;
-        let h = ((hi.y - lo.y) / CELL).ceil() as usize + 1;
+        lo -= DVec3::splat(0.37 * cell);
+        let w = ((hi.x - lo.x) / cell).ceil() as usize + 1;
+        let h = ((hi.y - lo.y) / cell).ceil() as usize + 1;
         let mut covered = vec![false; w * h];
         for t in self.triangles() {
             let [a, b, c] = t.map(|i| self.positions[i as usize]);
             let (x0, x1) = (a.x.min(b.x).min(c.x), a.x.max(b.x).max(c.x));
             let (y0, y1) = (a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y));
-            let (i0, i1) = (((x0 - lo.x) / CELL) as usize, ((x1 - lo.x) / CELL) as usize);
-            let (j0, j1) = (((y0 - lo.y) / CELL) as usize, ((y1 - lo.y) / CELL) as usize);
+            let (i0, i1) = (((x0 - lo.x) / cell) as usize, ((x1 - lo.x) / cell) as usize);
+            let (j0, j1) = (((y0 - lo.y) / cell) as usize, ((y1 - lo.y) / cell) as usize);
             for j in j0..=j1.min(h - 1) {
                 for i in i0..=i1.min(w - 1) {
                     let p = DVec3::new(
-                        lo.x + (i as f64 + 0.5) * CELL,
-                        lo.y + (j as f64 + 0.5) * CELL,
+                        lo.x + (i as f64 + 0.5) * cell,
+                        lo.y + (j as f64 + 0.5) * cell,
                         0.0,
                     );
                     if inside_xy(p, a, b, c) {
@@ -577,7 +665,7 @@ impl Cloth {
                 }
             }
         }
-        let area = covered.iter().filter(|&&c| c).count() as f64 * CELL * CELL;
+        let area = covered.iter().filter(|&&c| c).count() as f64 * cell * cell;
         let flat = self.spacing * self.spacing * ((self.nx - 1) * (self.ny - 1)) as f64;
         area / flat
     }
@@ -1082,6 +1170,42 @@ mod tests {
             c.coverage() > crumpled + 0.05,
             "{crumpled} -> {}",
             c.coverage()
+        );
+    }
+
+    #[test]
+    fn a_stiff_sheet_springs_back_and_hangs_stiffer() {
+        let felt = || {
+            let mut c = towel();
+            c.set_stiffness(Some(3e-3));
+            c.bend_set_s = f64::INFINITY;
+            c
+        };
+        // folded corner to corner, it opens again once let go
+        let mut c = felt();
+        let [a, _, far, _] = c.corners();
+        let (from, to) = (
+            c.positions()[a],
+            c.positions()[far] + DVec3::Z * c.thickness_m,
+        );
+        pinch_and_place(&mut c, from, to, 0.12);
+        assert!(c.coverage() > 0.95, "felt stayed folded: {}", c.coverage());
+        assert!(c.max_stretch() < 1.05);
+        // hung by the middle, it sags less than the towel
+        let hang = |mut c: Cloth| {
+            let mid = c.positions()[c.index(12, 12)];
+            assert!(c.grasp(mid, 0.02).is_some());
+            let up: Vec<DVec3> = (1..=60)
+                .map(|k| mid + DVec3::Z * 0.4 * f64::from(k) / 60.0)
+                .collect();
+            follow(&mut c, &up);
+            settle(&mut c, 1.0);
+            c.min_z()
+        };
+        let (limp, stiff) = (hang(towel()), hang(felt()));
+        assert!(
+            stiff > limp + 0.02,
+            "towel hangs to {limp}, felt to {stiff}"
         );
     }
 }
