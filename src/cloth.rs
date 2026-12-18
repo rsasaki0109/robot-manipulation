@@ -919,13 +919,20 @@ impl TwoHandScript {
 /// Builds a [`TwoHandScript`] while simulating it, so each step can look
 /// at the cloth as it is (closed loop, as a camera would).
 #[derive(Clone)]
-struct Recorder {
+struct Recorder<'a> {
     cloth: Cloth,
     script: TwoHandScript,
     tips: [DVec3; 2],
+    /// The least time a move between two pairs of fingertips takes.
+    min_secs: &'a dyn Fn([DVec3; 2], [DVec3; 2]) -> f64,
 }
 
-impl Recorder {
+impl Recorder<'_> {
+    /// `secs`, or longer if the move from `from` to `to` needs it.
+    fn paced(&self, from: [DVec3; 2], to: [DVec3; 2], secs: f64) -> f64 {
+        secs.max((self.min_secs)(from, to))
+    }
+
     fn frames(&self, secs: f64) -> usize {
         (secs * self.script.fps).ceil().max(1.0) as usize
     }
@@ -946,7 +953,7 @@ impl Recorder {
     /// Both fingertips to `to`, eased, over `secs`.
     fn go(&mut self, to: [DVec3; 2], secs: f64) {
         let from = self.tips;
-        let n = self.frames(secs);
+        let n = self.frames(self.paced(from, to, secs));
         for i in 1..=n {
             let s = ease(i as f64 / n as f64);
             self.push([from[0].lerp(to[0], s), from[1].lerp(to[1], s)]);
@@ -957,7 +964,9 @@ impl Recorder {
     /// (visual servoing), the other staying put, over `secs`.
     fn servo(&mut self, hand: usize, k: usize, secs: f64) {
         let from = self.tips[hand];
-        let n = self.frames(secs);
+        let mut to = self.tips;
+        to[hand] = self.cloth.positions[k];
+        let n = self.frames(self.paced(self.tips, to, secs));
         for i in 1..=n {
             let mut t = self.tips;
             t[hand] = from.lerp(self.cloth.positions[k], ease(i as f64 / n as f64));
@@ -970,7 +979,9 @@ impl Recorder {
     /// it, then onto it, all servoed on where the particle is.
     fn approach(&mut self, hand: usize, k: usize, side: DVec3, secs: f64) {
         let from = self.tips[hand];
-        let n = self.frames(0.35 * secs);
+        let mut to = self.tips;
+        to[hand] = DVec3::new(from.x, from.y, self.cloth.positions[k].z + side.z);
+        let n = self.frames(self.paced(self.tips, to, 0.35 * secs));
         for i in 1..=n {
             let mut t = self.tips;
             let z = self.cloth.positions[k].z + side.z;
@@ -978,7 +989,9 @@ impl Recorder {
             self.push(t);
         }
         let from = self.tips[hand];
-        let n = self.frames(0.35 * secs);
+        let mut to = self.tips;
+        to[hand] = self.cloth.positions[k] + side;
+        let n = self.frames(self.paced(self.tips, to, 0.35 * secs));
         for i in 1..=n {
             let mut t = self.tips;
             t[hand] = from.lerp(self.cloth.positions[k] + side, ease(i as f64 / n as f64));
@@ -1036,27 +1049,20 @@ impl Cloth {
         tips: [DVec3; 2],
         side: f64,
     ) -> Option<(TwoHandScript, Cloth)> {
-        self.hang_and_lay_paced(keep, tips, side, &[], None)
+        self.hang_and_lay_timed(keep, tips, side, &|_, _| 0.0)
     }
 
-    /// [`Cloth::hang_and_lay`] again at another pace: each frame lasts as
-    /// `frame_dt` says (`1 / fps` past its end), the same moves made over
-    /// the same frames (so frame `f` of the first take is frame `f` here),
-    /// simulated afresh, the catches servoed on the cloth as it now moves.
-    /// `corner`, if given, is the corner to catch second (no look-ahead):
-    /// the one the first take chose.
-    ///
-    /// This is how a take is slowed to what the arms can do: plan it,
-    /// work out how long each frame must last for the joints
-    /// ([`crate::retime_samples`]), and take it again at that pace.
+    /// [`Cloth::hang_and_lay`] at the pace the arms can keep: each move
+    /// of both fingertips from `from` to `to` (eased, from rest to rest)
+    /// lasts at least `min_secs(from, to)` (s). The cloth is simulated
+    /// moving at that pace, so what is planned is what the arms can play.
     #[must_use]
-    pub fn hang_and_lay_paced(
+    pub fn hang_and_lay_timed(
         &self,
         keep: impl Fn(DVec3) -> bool,
         tips: [DVec3; 2],
         side: f64,
-        frame_dt: &[f64],
-        corner: Option<usize>,
+        min_secs: &dyn Fn([DVec3; 2], [DVec3; 2]) -> f64,
     ) -> Option<(TwoHandScript, Cloth)> {
         let s0 = if side < 0.0 { -1.0 } else { 1.0 };
         let mut r = Recorder {
@@ -1066,9 +1072,10 @@ impl Cloth {
                 tips: Vec::new(),
                 events: Vec::new(),
                 phases: Vec::new(),
-                frame_dt: frame_dt.to_vec(),
+                frame_dt: Vec::new(),
             },
             tips,
+            min_secs,
         };
         r.cloth.release();
         let n = self.positions.len();
@@ -1135,10 +1142,7 @@ impl Cloth {
         let beside = [self.index(x - ci, cj), self.index(ci, y - cj)];
         // look ahead: finish with each, keep the flatter
         let mut best: Option<Recorder> = None;
-        for b in beside
-            .into_iter()
-            .filter(|&k| k != low && corner.is_none_or(|c| c == k))
-        {
+        for b in beside.into_iter().filter(|&k| k != low) {
             let mut r = r.clone();
             if self.finish_lay(&mut r, &keep, low, b, s0).is_none() {
                 continue;
@@ -1150,11 +1154,7 @@ impl Cloth {
                 best = Some(r);
             }
         }
-        best.map(|mut r| {
-            let n = r.script.tips.len();
-            r.script.frame_dt.truncate(n);
-            (r.script, r.cloth)
-        })
+        best.map(|r| (r.script, r.cloth))
     }
 
     /// Steps 3 to 5 of [`Cloth::hang_and_lay`]: gripper 0 (from the `s0`

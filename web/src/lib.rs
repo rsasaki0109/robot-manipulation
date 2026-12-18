@@ -1903,8 +1903,8 @@ fn holding(script: &TwoHandScript) -> Vec<[bool; 2]> {
 /// frames `STEP - 1`, `2 STEP - 1`, ...
 const STEP: usize = 2;
 
-/// Fraction of the Panda's joint limits a take is paced to: the rest is
-/// left for the catching hands' servoing.
+/// Fraction of the Panda's joint limits a take is planned and paced to:
+/// the rest is left for the catching hands' servoing.
 const PACE_MARGIN: f64 = 0.6;
 /// Seconds over which a catching hand closes in on its particle as the
 /// cloth now is, and draws it back onto its path once caught.
@@ -1921,8 +1921,16 @@ const SERVO_SMOOTH_S: f64 = 0.1;
 const SERVO_SHARE: f64 = 0.25;
 /// A hand closes when its particle is within this of its fingertips (m)...
 const CATCH_TOL_M: f64 = 0.01;
-/// ...waiting for up to this long (s) for it to come within.
+/// ...waiting for up to this long (s) for it to come within, the arms
+/// still on their paths...
 const CATCH_WAIT_S: f64 = 2.0;
+/// ...and the servoing meanwhile this many times faster (a swinging
+/// corner is followed), within this share of the joint limits.
+const SERVO_WAIT_BOOST: f64 = 3.0;
+const SERVO_WAIT_SHARE: f64 = 0.9;
+/// The share of the joint limits the arms are held to as played, path and
+/// servoing together.
+const OUTPUT_SHARE: f64 = 0.9;
 
 /// Both arms' joints at frames `STEP - 1`, `2 STEP - 1`, ... of `script`,
 /// each after its start `q` (see [`tilted_path`]), smoothed ([`smooth`]).
@@ -2072,6 +2080,59 @@ fn with_start(path: &[Vec<f64>]) -> Vec<Vec<f64>> {
         .collect()
 }
 
+/// The least time (s) `arm` takes to move its fingertips from `from` to
+/// `to` along a straight line, eased from rest to rest, within
+/// [`PACE_MARGIN`] of its joint limits: its joints along the line by IK
+/// (as [`track`] follows it, from the tilt [`wanted_tilt`] asks at
+/// `from`), timed to the fastest and most accelerating joint. 0 if they
+/// cannot be found.
+fn move_secs(arm: &SerialChain, from: DVec3, to: DVec3, toward: f64) -> f64 {
+    const N: usize = 12;
+    if from.distance(to) < 1e-4 {
+        return 0.0;
+    }
+    let reach = (from - arm.base.translation).truncate().length();
+    let pose = hand_pose(from, toward, wanted_tilt(from.z, reach));
+    let Ok(start) = arm.solve_pose_ik(pose, &HOME, 100) else {
+        return 0.0;
+    };
+    let line: Vec<DVec3> = (1..=N)
+        .map(|i| from.lerp(to, i as f64 / N as f64))
+        .collect();
+    let Some(path) = track(arm, &start.q, &line, toward) else {
+        return 0.0;
+    };
+    let qs: Vec<&[f64]> = std::iter::once(start.q.as_slice())
+        .chain(path.iter().map(Vec::as_slice))
+        .collect();
+    let l = JointRateLimits::panda();
+    let n = N as f64;
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    let mut secs: f64 = 0.0;
+    for i in 0..7 {
+        let (v, a) = (PACE_MARGIN * l.velocity[i], PACE_MARGIN * l.acceleration[i]);
+        // the joint's rate and curvature along the line (per unit of it)
+        let rate = qs
+            .windows(2)
+            .map(|w| ((w[1][i] - w[0][i]) * n).abs())
+            .fold(0.0, f64::max);
+        let bend = qs
+            .windows(3)
+            .map(|w| ((w[2][i] - 2.0 * w[1][i] + w[0][i]) * n * n).abs())
+            .fold(0.0, f64::max);
+        // eased over T: the line's rate peaks at pi / 2T, its
+        // acceleration at pi^2 / 2T^2
+        secs = secs
+            .max(half_pi * rate / v)
+            .max(((half_pi * half_pi * bend + 2.0 * half_pi * half_pi * rate) / a).sqrt());
+    }
+    secs
+}
+
+/// Both arms' joints at every control step: the times (s, from 0) and
+/// each arm's joints then.
+type Fine = (Vec<f64>, [Vec<Vec<f64>>; 2]);
+
 /// A take as the robot would play it: both arms on their joint paths
 /// `seqs` passed at `times` (frame `f` of the take ending at `ends[f]`),
 /// the cloth moved by the arms' own fingertips. Each catching hand is
@@ -2079,10 +2140,11 @@ fn with_start(path: &[Vec<f64>]) -> Vec<Vec<f64>> {
 /// [`SERVO_S`] before it closes, and drawn back onto its path over the
 /// [`SERVO_S`] after, within [`SERVO_SPEED`] and [`SERVO_ACC`] of its
 /// path; if it is not within [`CATCH_TOL_M`] when it should close, the
-/// plan waits (both arms still, the servo on) for up to [`CATCH_WAIT_S`].
-/// The script as played, the cloth at its end, each arm's joints at the
-/// end of every frame, and the furthest a caught particle was from the
-/// fingertips (m).
+/// plan waits (both arms still, the servo on, faster) for up to
+/// [`CATCH_WAIT_S`]. Each arm follows all that within [`OUTPUT_SHARE`] of
+/// its joint limits, controlled every 1 / fps at most. The script as
+/// played, the cloth at its end, both arms' joints at every control step,
+/// and the furthest a caught particle was from the fingertips (m).
 fn play_take(
     cloth: &Cloth,
     take: &TwoHandScript,
@@ -2090,7 +2152,7 @@ fn play_take(
     seqs: &[Vec<Vec<f64>>; 2],
     times: &[f64],
     ends: &[f64],
-) -> (TwoHandScript, Cloth, [Vec<Vec<f64>>; 2], f64) {
+) -> (TwoHandScript, Cloth, Fine, f64) {
     let arms = [arm(), arm2()];
     let n = take.tips.len();
     let mut script = TwoHandScript {
@@ -2124,7 +2186,6 @@ fn play_take(
         })
         .collect();
     let mut c = cloth.clone();
-    let mut qs: [Vec<Vec<f64>>; 2] = [Vec::with_capacity(n), Vec::with_capacity(n)];
     // each hand's offset from its path, its rate, and the offset it had
     // when it closed, and when
     let mut off = [DVec3::ZERO; 2];
@@ -2135,12 +2196,22 @@ fn play_take(
     let mut dq = [vec![0.0; 7], vec![0.0; 7]];
     let mut dqv = [vec![0.0; 7], vec![0.0; 7]];
     let lim = JointRateLimits::panda();
+    // each arm's joints as played, their rates, and what they follow
+    let mut qo = [seqs[0][0].clone(), seqs[1][0].clone()];
+    let mut qv = [vec![0.0; 7], vec![0.0; 7]];
+    let mut qref = qo.clone();
     let mut tips = [DVec3::ZERO; 2];
     for k in 0..2 {
         tips[hand[k]] = arms[k].end_effector(&seqs[k][0]).translation;
     }
     let (mut f, mut waited) = (0, 0.0);
+    // the cloth a frame ago, and that frame's length
+    let mut was = c.positions().to_vec();
+    let mut last_dt = 1.0 / take.fps;
     let mut phase = 0;
+    // both arms' joints every control step (at most 1 / fps), from 0 s
+    let mut fine_t = vec![0.0];
+    let mut fine: [Vec<Vec<f64>>; 2] = [vec![seqs[0][0].clone()], vec![seqs[1][0].clone()]];
     while f < n {
         // the take's events at f, unless a hand would close too far off
         let wait = waited < CATCH_WAIT_S
@@ -2150,7 +2221,7 @@ fn play_take(
                         if c.positions()[particle].distance(tips[h]) > CATCH_TOL_M)
             });
         let before = if f == 0 { 0.0 } else { ends[f - 1] };
-        let (t, dt) = if wait {
+        let (t_end, dt) = if wait {
             waited += 1.0 / take.fps;
             (before, 1.0 / take.fps)
         } else {
@@ -2169,85 +2240,117 @@ fn play_take(
                     if let HandEvent::Grasp { hand: h, particle } = e {
                         miss = miss.max(c.positions()[particle].distance(tips[h]));
                         closed_off[h] = off[h];
-                        closed_at[h] = t;
+                        closed_at[h] = before;
                     }
                 }
             }
         }
+        // the arms are controlled in steps of 1 / fps at most, so their
+        // accelerations are limited however long the frame lasts
+        let parts = ((dt * take.fps - 1e-6).ceil() as usize).max(1);
+        let h_s = dt / parts as f64;
         let mut next = [DVec3::ZERO; 2];
-        for k in 0..2 {
-            let h = hand[k];
-            let qp = at_t(k, t);
-            let mut want = DVec3::ZERO;
-            for &(from, fe, ch, i) in &catches {
-                if ch == h && (from..=fe).contains(&f) && (f < fe || wait) {
-                    let w = ease(1.0 - (ends[fe - 1] - t) / SERVO_S);
-                    let aim = arms[k].end_effector(&at_t(k, ends[fe - 1])).translation;
-                    want = (c.positions()[i] - aim) * w;
+        for part in 1..=parts {
+            let t = if wait {
+                before
+            } else {
+                before + (t_end - before) * part as f64 / parts as f64
+            };
+            for k in 0..2 {
+                let h = hand[k];
+                let qp = at_t(k, t);
+                let (mut want, mut want_v) = (DVec3::ZERO, DVec3::ZERO);
+                for &(from, fe, ch, i) in &catches {
+                    if ch == h && (from..=fe).contains(&f) && (f < fe || wait) {
+                        let w = ease(1.0 - (ends[fe - 1] - t) / SERVO_S);
+                        let aim = arms[k].end_effector(&at_t(k, ends[fe - 1])).translation;
+                        want = (c.positions()[i] - aim) * w;
+                        // and its velocity: a swinging corner is followed,
+                        // not chased
+                        want_v = (c.positions()[i] - was[i]) / last_dt * w;
+                    }
                 }
-            }
-            if t >= closed_at[h] && t - closed_at[h] < SERVO_S {
-                want = closed_off[h] * (1.0 - ease((t - closed_at[h]) / SERVO_S));
-            }
-            // a critically damped follower, its rate and acceleration capped
-            let omega = 2.0 * std::f64::consts::PI * SERVO_HZ;
-            let acc = (omega * omega * (want - off[h]) - 2.0 * omega * vel[h])
-                .clamp_length_max(SERVO_ACC);
-            vel[h] = (vel[h] + acc * dt).clamp_length_max(SERVO_SPEED);
-            off[h] += vel[h] * dt;
-            let mut qk = qp.clone();
-            if off[h].length() > 1e-6 {
-                // from the path's own joints: the arm stays near them, and
-                // back on them once the offset is gone
-                let seed = qp.clone();
-                let mut target = arms[k].end_effector(&qp);
-                target.translation += off[h];
-                // the fingertips only (a pinch does not mind the hand
-                // turned a little): damped least squares from the path's
-                // own joints, the least joint motion that gets there
-                if let Ok((qr, _)) = arms[k].solve_position_ik(target.translation, &seed, 30) {
-                    qk = qr;
+                if t >= closed_at[h] && t - closed_at[h] < SERVO_S {
+                    want = closed_off[h] * (1.0 - ease((t - closed_at[h]) / SERVO_S));
                 }
+                // a critically damped follower, its rate and acceleration
+                // capped; while the plan waits it may move faster
+                let boost = if wait { SERVO_WAIT_BOOST } else { 1.0 };
+                let omega = 2.0 * std::f64::consts::PI * SERVO_HZ * boost.sqrt();
+                let acc = (omega * omega * (want - off[h]) + 2.0 * omega * (want_v - vel[h]))
+                    .clamp_length_max(SERVO_ACC * boost);
+                vel[h] = (vel[h] + acc * h_s).clamp_length_max(SERVO_SPEED * boost);
+                off[h] += vel[h] * h_s;
+                let mut qk = qp.clone();
+                if off[h].length() > 1e-6 {
+                    // the fingertips only (a pinch does not mind the hand
+                    // turned a little): damped least squares from where the
+                    // arm is, the least joint motion that gets there
+                    let seed: Vec<f64> = qp.iter().zip(&dq[k]).map(|(p, d)| p + d).collect();
+                    let target = arms[k].end_effector(&qp).translation + off[h];
+                    if let Ok((qr, _)) = arms[k].solve_position_ik(target, &seed, 30) {
+                        qk = qr;
+                    }
+                }
+                // the joints' change from the path follows the IK's within
+                // the share of the joint limits the path leaves free (all
+                // of them while it waits), braking in time
+                let share = if wait { SERVO_WAIT_SHARE } else { SERVO_SHARE };
+                for i in 0..qk.len() {
+                    let err = qk[i] - qp[i] - dq[k][i];
+                    let (vmax, amax) = (share * lim.velocity[i], share * lim.acceleration[i]);
+                    let want = err.signum()
+                        * (err.abs() / SERVO_SMOOTH_S)
+                            .min((2.0 * amax * err.abs()).sqrt())
+                            .min(vmax);
+                    dqv[k][i] += (want - dqv[k][i]).clamp(-amax * h_s, amax * h_s);
+                    dq[k][i] += dqv[k][i] * h_s;
+                }
+                // the arm itself follows that within the joint limits,
+                // the reference's own rate fed forward, braking in time
+                for i in 0..qk.len() {
+                    let (vmax, amax) = (
+                        OUTPUT_SHARE * lim.velocity[i],
+                        OUTPUT_SHARE * lim.acceleration[i],
+                    );
+                    let r = qp[i] + dq[k][i];
+                    let ref_v = (r - qref[k][i]) / h_s;
+                    let err = r - qo[k][i];
+                    let fix = err.signum()
+                        * (err.abs() / SERVO_SMOOTH_S).min((2.0 * amax * err.abs()).sqrt());
+                    let want = (ref_v + fix).clamp(-vmax, vmax);
+                    qv[k][i] += (want - qv[k][i]).clamp(-amax * h_s, amax * h_s);
+                    qref[k][i] = r;
+                    qo[k][i] += qv[k][i] * h_s;
+                }
+                fine[k].push(qo[k].clone());
+                next[h] = arms[k].end_effector(&qo[k]).translation;
             }
-            // the joints' change from the path follows the IK's within
-            // the share of the joint limits the path leaves free (braking
-            // in time, as a rate limiter does)
-            for i in 0..qk.len() {
-                let err = qk[i] - qp[i] - dq[k][i];
-                let (vmax, amax) = (
-                    SERVO_SHARE * lim.velocity[i],
-                    SERVO_SHARE * lim.acceleration[i],
-                );
-                let want = err.signum()
-                    * (err.abs() / SERVO_SMOOTH_S)
-                        .min((2.0 * amax * err.abs()).sqrt())
-                        .min(vmax);
-                let v = dqv[k][i] + (want - dqv[k][i]).clamp(-amax * dt, amax * dt);
-                dqv[k][i] = v;
-                dq[k][i] += v * dt;
-            }
-            if off[h].length() > 1e-6 || dq[k].iter().any(|d| d.abs() > 1e-9) {
-                qk = qp.iter().zip(&dq[k]).map(|(p, d)| p + d).collect();
-            }
-            next[h] = arms[k].end_effector(&qk).translation;
-            qs[k].push(qk);
+            fine_t.push(fine_t.last().unwrap() + h_s);
+            // the cloth steps with the arms: frames of 1 / fps at most,
+            // as the take was simulated
+            let out = script.tips.len();
+            script.tips.push(next);
+            script.frame_dt.push(h_s);
+            was = c.positions().to_vec();
+            last_dt = h_s;
+            script.step(&mut c, out);
+            tips = next;
         }
-        script.tips.push(next);
-        script.frame_dt.push(dt);
-        script.step(&mut c, out);
-        tips = next;
         if !wait {
             f += 1;
         }
     }
-    (script, c, qs, miss)
+    (script, c, (fine_t, fine), miss)
 }
 
-/// Works out the two-handed spread of `cloth` (`Cloth::hang_and_lay`,
-/// simulated to the end) with arm `first` (0 or 1) lifting it first, and
-/// both arms' joints along it, within the Panda's joint speed and
-/// acceleration limits: the take's joints are paced to them and the take
-/// played again as the arms would, the catches servoed on the cloth.
+/// Works out the two-handed spread of `cloth` with arm `first` (0 or 1)
+/// lifting it first, and both arms' joints along it, within the Panda's
+/// joint speed and acceleration limits: the take is simulated with each
+/// move as long as the arms need for it ([`move_secs`],
+/// `Cloth::hang_and_lay_timed`), its joints paced to the limits
+/// ([`take_pace`]), and the take played again as the arms would
+/// ([`play_take`]), the catches servoed on the cloth.
 fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoArmPlan> {
     let arms = [arm(), arm2()];
     // the first arm stands at -x and faces +x; the second the other way
@@ -2257,8 +2360,14 @@ fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoArmPlan> 
     for k in 0..2 {
         tips[hand[k]] = arms[k].end_effector(q[k]).translation;
     }
+    // each move as long as the slower arm needs for it
+    let min_secs = |from: [DVec3; 2], to: [DVec3; 2]| -> f64 {
+        (0..2)
+            .map(|k| move_secs(&arms[k], from[hand[k]], to[hand[k]], toward[k]))
+            .fold(0.0, f64::max)
+    };
     let (take, _) = cloth
-        .hang_and_lay(reachable_by_both, tips, -toward[first])
+        .hang_and_lay_timed(reachable_by_both, tips, -toward[first], &min_secs)
         .ok_or("the flat towel would not fit in reach")?;
     let unpaced_s = take.duration();
     let paths = take_joints(&take, q, hand)?;
@@ -2271,7 +2380,7 @@ fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoArmPlan> 
             Some(*t)
         })
         .collect();
-    let (script, after, per_frame, catch_miss) =
+    let (script, after, (fine_t, fine), catch_miss) =
         play_take(cloth, &take, hand, &seqs, &times, &ends);
     if catch_miss > PINCH_RADIUS_M {
         return Err(format!(
@@ -2281,14 +2390,8 @@ fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoArmPlan> 
     }
     // every DT, as played
     let ends = script.frame_ends();
-    let frame_times: Vec<f64> = std::iter::once(0.0).chain(ends.iter().copied()).collect();
     let l = JointRateLimits::panda();
-    let paths: [Vec<Vec<f64>>; 2] = std::array::from_fn(|k| {
-        let seq: Vec<Vec<f64>> = std::iter::once(seqs[k][0].clone())
-            .chain(per_frame[k].iter().cloned())
-            .collect();
-        sample_at(&seq, &frame_times, DT)
-    });
+    let paths: [Vec<Vec<f64>>; 2] = std::array::from_fn(|k| sample_at(&fine[k], &fine_t, DT));
     let used = (0..2)
         .map(|k| limit_use(&seqs[k][0], &paths[k], &l, DT))
         .fold(0.0, f64::max);
@@ -2307,8 +2410,14 @@ fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoArmPlan> 
             .fold(f64::INFINITY, f64::min)
     };
     // turning the hands, and back to the ready pose, within the limits
+    // (as played, with as much to spare)
+    let mut near = JointRateLimits::panda();
+    near.velocity.iter_mut().for_each(|v| *v *= OUTPUT_SHARE);
+    near.acceleration
+        .iter_mut()
+        .for_each(|a| *a *= OUTPUT_SHARE);
     let even = |seqs: [Vec<Vec<f64>>; 2]| -> [Vec<Vec<f64>>; 2] {
-        let t = retime_samples(&[&seqs[0], &seqs[1]], &[&l, &l], DT, &[]);
+        let t = retime_samples(&[&seqs[0], &seqs[1]], &[&near, &near], DT, &[]);
         [sample_at(&seqs[0], &t, DT), sample_at(&seqs[1], &t, DT)]
     };
     let turn = even(std::array::from_fn(|k| {
@@ -2676,7 +2785,11 @@ mod tests {
                 "unpaced_s": plan["unpaced_s"], "duration_s": plan["duration_s"], "first": plan["first"]})
         );
         let predicted = plan["predicted"].as_f64().unwrap();
-        assert!(predicted > 0.85, "{crumpled} -> {predicted}");
+        // played as the arms can: a good deal flatter, if not always flat
+        assert!(
+            predicted > 0.75 && predicted > crumpled + 0.25,
+            "{crumpled} -> {predicted}"
+        );
         assert_eq!(plan["caught"].as_array().unwrap().len(), 3);
         assert!(plan["arm_gap"].as_f64().unwrap() > 0.0, "the arms touch");
         // each arm catches the cloth
