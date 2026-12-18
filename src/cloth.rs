@@ -34,7 +34,7 @@
 //! the cloth has no thickness between particles, so a corner can slip
 //! through a gap in another layer if it is driven hard enough.
 
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
 /// Gravity, m/s².
@@ -61,6 +61,8 @@ struct Link {
 /// The pinched particle and where it sits relative to the fingertips.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Pinch {
+    /// Which gripper holds it.
+    hand: usize,
     particle: usize,
     offset: DVec3,
     /// Where the fingertips were at the end of the last step.
@@ -84,7 +86,8 @@ pub struct Cloth {
     straights: Vec<[u32; 3]>,
     #[serde(default)]
     straight_compliance: f64,
-    pinch: Option<Pinch>,
+    #[serde(default)]
+    pinches: Vec<Pinch>,
     /// The table's height, m.
     pub ground_z: f64,
     /// Cloth thickness, m: particles rest half of it above the table and
@@ -152,7 +155,7 @@ impl Cloth {
             links: Vec::new(),
             straights: Vec::new(),
             straight_compliance: 0.0,
-            pinch: None,
+            pinches: Vec::new(),
             ground_z,
             thickness_m,
             friction: 0.6,
@@ -292,10 +295,26 @@ impl Cloth {
     /// Pinches the cloth with fingertips at `p`: the particle
     /// [`Cloth::pinchable`] picks within `radius` then follows the
     /// fingertips. Returns that particle, or `None` (nothing pinched) if
-    /// no particle is that close.
+    /// no particle is that close. The gripper is hand 0; see
+    /// [`Cloth::grasp_with`] for more than one.
     pub fn grasp(&mut self, p: DVec3, radius: f64) -> Option<usize> {
+        self.grasp_with(0, p, radius)
+    }
+
+    /// Pinches with gripper `hand` (any number; each holds at most one
+    /// particle, and two cannot hold the same one).
+    pub fn grasp_with(&mut self, hand: usize, p: DVec3, radius: f64) -> Option<usize> {
         let particle = self.pinchable(p, radius)?;
-        self.pinch = Some(Pinch {
+        if self
+            .pinches
+            .iter()
+            .any(|q| q.hand != hand && q.particle == particle)
+        {
+            return None;
+        }
+        self.pinches.retain(|q| q.hand != hand);
+        self.pinches.push(Pinch {
+            hand,
             particle,
             offset: self.positions[particle] - p,
             at: p,
@@ -304,26 +323,84 @@ impl Cloth {
         Some(particle)
     }
 
-    /// Opens the fingers: the pinched particle, if any, is free again.
-    pub fn release(&mut self) {
-        self.pinch = None;
+    /// Gripper `hand` takes particle `i` where it is, whichever layer it
+    /// is in: for catching a hanging cloth in the air, where every point
+    /// on its outline is exposed. Refused if another hand holds `i`.
+    pub fn grasp_particle(&mut self, hand: usize, i: usize) -> bool {
+        if i >= self.positions.len()
+            || self
+                .pinches
+                .iter()
+                .any(|q| q.hand != hand && q.particle == i)
+        {
+            return false;
+        }
+        self.pinches.retain(|q| q.hand != hand);
+        let at = self.positions[i];
+        self.pinches.push(Pinch {
+            hand,
+            particle: i,
+            offset: DVec3::ZERO,
+            at,
+        });
+        self.velocities[i] = DVec3::ZERO;
+        true
     }
 
-    /// The pinched particle, if any.
+    /// Opens every gripper: the pinched particles are free again.
+    pub fn release(&mut self) {
+        self.pinches.clear();
+    }
+
+    /// Opens gripper `hand`.
+    pub fn release_hand(&mut self, hand: usize) {
+        self.pinches.retain(|q| q.hand != hand);
+    }
+
+    /// The particle hand 0 holds, if any.
     #[must_use]
     pub fn pinched(&self) -> Option<usize> {
-        self.pinch.map(|p| p.particle)
+        self.pinched_by(0)
+    }
+
+    /// The particle gripper `hand` holds, if any.
+    #[must_use]
+    pub fn pinched_by(&self, hand: usize) -> Option<usize> {
+        self.pinches
+            .iter()
+            .find(|q| q.hand == hand)
+            .map(|q| q.particle)
     }
 
     /// Advances the cloth by `dt` seconds while the fingertips move in a
-    /// straight line to `fingertips` (ignored when nothing is pinched).
+    /// straight line to `fingertips` (ignored when nothing is pinched):
+    /// [`Cloth::step_hands`] with hand 0 alone.
     pub fn step(&mut self, dt: f64, fingertips: DVec3) {
+        self.step_hands(dt, &[fingertips]);
+    }
+
+    /// Advances the cloth by `dt` seconds while each gripper's fingertips
+    /// move in a straight line to `tips[hand]` (a hand with no entry, or
+    /// holding nothing, is ignored).
+    pub fn step_hands(&mut self, dt: f64, tips: &[DVec3]) {
         if dt <= 0.0 {
             return;
         }
         let n = self.substeps.max(1);
         let h = dt / n as f64;
-        let start = self.pinch.map(|p| p.at);
+        let held: Vec<(usize, DVec3, DVec3, DVec3)> = self
+            .pinches
+            .iter()
+            .map(|q| {
+                (
+                    q.particle,
+                    q.offset,
+                    q.at,
+                    *tips.get(q.hand).unwrap_or(&q.at),
+                )
+            })
+            .collect();
+        let pinned: Vec<usize> = held.iter().map(|h| h.0).collect();
         let mut grid = SpatialHash::new(self.positions.len());
         let mut pairs = Vec::new();
         // Pairs within 1.5 thicknesses, rebuilt once some particle has
@@ -346,10 +423,9 @@ impl Cloth {
                     *x += self.velocities[i] * h;
                 }
             }
-            let pinned = self.pinch.zip(start).map(|(p, from)| {
-                self.positions[p.particle] = from.lerp(fingertips, s) + p.offset;
-                p.particle
-            });
+            for &(particle, offset, from, to) in &held {
+                self.positions[particle] = from.lerp(to, s) + offset;
+            }
             let moved = built_at
                 .iter()
                 .zip(&self.positions)
@@ -360,19 +436,19 @@ impl Cloth {
                 built_at.clone_from(&self.positions);
             }
             for _ in 0..self.iterations.max(1) {
-                self.solve_links(h, pinned);
-                self.solve_straights(h, pinned);
-                self.solve_self_contact(&pairs, &mut prev, pinned);
+                self.solve_links(h, &pinned);
+                self.solve_straights(h, &pinned);
+                self.solve_self_contact(&pairs, &mut prev, &pinned);
             }
-            self.solve_ground(&mut prev, pinned);
+            self.solve_ground(&mut prev, &pinned);
             for ((v, x), p) in self.velocities.iter_mut().zip(&self.positions).zip(&prev) {
                 *v = ((*x - *p) / h).clamp_length_max(max_speed);
             }
         }
         self.set_bends(dt);
-        if let Some(p) = &mut self.pinch {
-            p.at = fingertips;
-            self.velocities[p.particle] = DVec3::ZERO;
+        for q in &mut self.pinches {
+            q.at = *tips.get(q.hand).unwrap_or(&q.at);
+            self.velocities[q.particle] = DVec3::ZERO;
         }
     }
 
@@ -424,7 +500,7 @@ impl Cloth {
     }
 
     /// Pulls each straight triple's middle toward its ends' midpoint.
-    fn solve_straights(&mut self, h: f64, pinned: Option<usize>) {
+    fn solve_straights(&mut self, h: f64, pinned: &[usize]) {
         let alpha = self.straight_compliance / (h * h);
         for t in 0..self.straights.len() {
             let [a, m, b] = self.straights[t].map(|k| k as usize);
@@ -468,15 +544,15 @@ impl Cloth {
         }
     }
 
-    fn weight(&self, i: usize, pinned: Option<usize>) -> f64 {
-        if Some(i) == pinned {
+    fn weight(&self, i: usize, pinned: &[usize]) -> f64 {
+        if pinned.contains(&i) {
             0.0
         } else {
             self.inv_mass[i]
         }
     }
 
-    fn solve_links(&mut self, h: f64, pinned: Option<usize>) {
+    fn solve_links(&mut self, h: f64, pinned: &[usize]) {
         let h2 = h * h;
         for l in 0..self.links.len() {
             let Link {
@@ -540,7 +616,7 @@ impl Cloth {
         &mut self,
         pairs: &[(u32, u32, f64)],
         prev: &mut [DVec3],
-        pinned: Option<usize>,
+        pinned: &[usize],
     ) {
         for &(a, b, min) in pairs {
             let (a, b) = (a as usize, b as usize);
@@ -581,7 +657,7 @@ impl Cloth {
         }
     }
 
-    fn solve_ground(&mut self, prev: &mut [DVec3], pinned: Option<usize>) {
+    fn solve_ground(&mut self, prev: &mut [DVec3], pinned: &[usize]) {
         let floor = self.ground_z + 0.5 * self.thickness_m;
         for (i, (x, p)) in self.positions.iter_mut().zip(prev.iter_mut()).enumerate() {
             if x.z >= floor {
@@ -592,7 +668,7 @@ impl Cloth {
             // A particle that self-contact pressed into the table comes
             // back up to it, but is not launched off it.
             p.z = p.z.max(floor);
-            if Some(i) == pinned {
+            if pinned.contains(&i) {
                 continue;
             }
             let mut slide = *x - *p;
@@ -715,6 +791,363 @@ impl ClothMove {
                     + DVec3::Z * self.lift * (std::f64::consts::PI * s).sin()
             })
             .collect()
+    }
+}
+
+/// What a gripper does at a frame of a [`TwoHandScript`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HandEvent {
+    /// Gripper `hand` closes on `particle` where it is.
+    Grasp {
+        /// Which gripper.
+        hand: usize,
+        /// The particle caught.
+        particle: usize,
+    },
+    /// Gripper `hand` opens.
+    Release {
+        /// Which gripper.
+        hand: usize,
+    },
+}
+
+/// Two grippers' fingertip paths, with when each closes on which particle
+/// and when it opens: what [`Cloth::hang_and_lay`] worked out by
+/// simulating, to be played on the cloth (and, by two arms, in the world).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TwoHandScript {
+    /// Frames a second.
+    pub fps: f64,
+    /// Both fingertips at each frame, m.
+    pub tips: Vec<[DVec3; 2]>,
+    /// `(frame, event)`, applied just before that frame is stepped.
+    pub events: Vec<(usize, HandEvent)>,
+    /// `(first frame, what happens)` of each phase.
+    pub phases: Vec<(usize, String)>,
+}
+
+impl TwoHandScript {
+    /// Applies the events falling on `frame` to `cloth`, then steps it to
+    /// the frame's fingertips.
+    pub fn step(&self, cloth: &mut Cloth, frame: usize) {
+        for (_, e) in self.events.iter().filter(|(f, _)| *f == frame) {
+            match *e {
+                HandEvent::Grasp { hand, particle } => {
+                    cloth.grasp_particle(hand, particle);
+                }
+                HandEvent::Release { hand } => cloth.release_hand(hand),
+            }
+        }
+        if let Some(t) = self.tips.get(frame) {
+            cloth.step_hands(1.0 / self.fps, t);
+        }
+    }
+
+    /// Plays the whole script on `cloth`.
+    pub fn play(&self, cloth: &mut Cloth) {
+        for f in 0..self.tips.len() {
+            self.step(cloth, f);
+        }
+    }
+
+    /// How long it takes, s.
+    #[must_use]
+    pub fn duration(&self) -> f64 {
+        self.tips.len() as f64 / self.fps
+    }
+}
+
+/// Builds a [`TwoHandScript`] while simulating it, so each step can look
+/// at the cloth as it is (closed loop, as a camera would).
+#[derive(Clone)]
+struct Recorder {
+    cloth: Cloth,
+    script: TwoHandScript,
+    tips: [DVec3; 2],
+}
+
+impl Recorder {
+    fn frames(&self, secs: f64) -> usize {
+        (secs * self.script.fps).ceil().max(1.0) as usize
+    }
+
+    fn push(&mut self, tips: [DVec3; 2]) {
+        let f = self.script.tips.len();
+        self.script.tips.push(tips);
+        self.script.step(&mut self.cloth, f);
+        self.tips = tips;
+    }
+
+    fn phase(&mut self, what: &str) {
+        self.script
+            .phases
+            .push((self.script.tips.len(), what.to_owned()));
+    }
+
+    /// Both fingertips to `to`, eased, over `secs`.
+    fn go(&mut self, to: [DVec3; 2], secs: f64) {
+        let from = self.tips;
+        let n = self.frames(secs);
+        for i in 1..=n {
+            let s = ease(i as f64 / n as f64);
+            self.push([from[0].lerp(to[0], s), from[1].lerp(to[1], s)]);
+        }
+    }
+
+    /// Fingertip `hand` closes in on particle `k` where it is each frame
+    /// (visual servoing), the other staying put, over `secs`.
+    fn servo(&mut self, hand: usize, k: usize, secs: f64) {
+        let from = self.tips[hand];
+        let n = self.frames(secs);
+        for i in 1..=n {
+            let mut t = self.tips;
+            t[hand] = from.lerp(self.cloth.positions[k], ease(i as f64 / n as f64));
+            self.push(t);
+        }
+    }
+
+    /// Fingertip `hand` closes in on particle `k` from `side` of it: to
+    /// the particle's height first (where it is), then level to `side` off
+    /// it, then onto it, all servoed on where the particle is.
+    fn approach(&mut self, hand: usize, k: usize, side: DVec3, secs: f64) {
+        let from = self.tips[hand];
+        let n = self.frames(0.35 * secs);
+        for i in 1..=n {
+            let mut t = self.tips;
+            let z = self.cloth.positions[k].z + side.z;
+            t[hand] = from.lerp(DVec3::new(from.x, from.y, z), ease(i as f64 / n as f64));
+            self.push(t);
+        }
+        let from = self.tips[hand];
+        let n = self.frames(0.35 * secs);
+        for i in 1..=n {
+            let mut t = self.tips;
+            t[hand] = from.lerp(self.cloth.positions[k] + side, ease(i as f64 / n as f64));
+            self.push(t);
+        }
+        self.servo(hand, k, 0.3 * secs);
+    }
+
+    fn event(&mut self, e: HandEvent) {
+        let f = self.script.tips.len();
+        self.script.events.push((f, e));
+        match e {
+            HandEvent::Grasp { hand, particle } => {
+                self.cloth.grasp_particle(hand, particle);
+            }
+            HandEvent::Release { hand } => self.cloth.release_hand(hand),
+        }
+    }
+}
+
+/// How far off a particle a gripper comes in from its own side (m).
+const HAND_CLEAR_M: f64 = 0.1;
+
+fn ease(s: f64) -> f64 {
+    0.5 - 0.5 * (std::f64::consts::PI * s.clamp(0.0, 1.0)).cos()
+}
+
+impl Cloth {
+    /// The two-handed way to spread a crumpled cloth: gripper 0 lifts it
+    /// by its highest point and lets it hang; gripper 1 catches the lowest
+    /// point of what hangs (a hanging cloth's lowest point is a corner or
+    /// near one) and gripper 0 lets go; gripper 0 catches a corner next to
+    /// the one now held; the two hold that edge apart so the cloth hangs
+    /// as a curtain, which they lay on the table drawing back, like a
+    /// tablecloth.
+    ///
+    /// The two grippers belong to arms facing each other across x: gripper
+    /// 0 works from the `side` of x (−1: from −x), gripper 1 from the
+    /// other; each comes in on a hanging point from its own side, the two
+    /// hold the cloth apart along x, and the edge is laid along x with
+    /// each gripper at its own end where the flat cloth then fits `keep`
+    /// (else across).
+    ///
+    /// The second catch goes for a corner by the grid's own numbering: it
+    /// stands for a corner detector the real thing would need. The flat
+    /// place is the nearest that fits `keep` (the arms' reach) around the
+    /// cloth's centre. `tips` are where the fingertips start. Returns the
+    /// script and the cloth as it leaves it, or `None` if no flat place
+    /// fits `keep`.
+    #[must_use]
+    pub fn hang_and_lay(
+        &self,
+        keep: impl Fn(DVec3) -> bool,
+        tips: [DVec3; 2],
+        side: f64,
+    ) -> Option<(TwoHandScript, Cloth)> {
+        let s0 = if side < 0.0 { -1.0 } else { 1.0 };
+        let mut r = Recorder {
+            cloth: self.clone(),
+            script: TwoHandScript {
+                fps: ROLLOUT_FPS,
+                tips: Vec::new(),
+                events: Vec::new(),
+                phases: Vec::new(),
+            },
+            tips,
+        };
+        r.cloth.release();
+        let n = self.positions.len();
+        let flat = |k: usize| {
+            DVec2::new(
+                (k % self.nx) as f64 * self.spacing,
+                (k / self.nx) as f64 * self.spacing,
+            )
+        };
+        let reach = |k: usize| {
+            (0..n)
+                .map(|j| flat(j).distance(flat(k)))
+                .fold(0.0, f64::max)
+        };
+        let centre = self.positions.iter().copied().sum::<DVec3>() / n as f64;
+        let highest =
+            |c: &Cloth| (0..n).max_by(|&a, &b| c.positions[a].z.total_cmp(&c.positions[b].z));
+        let lowest =
+            |c: &Cloth| (0..n).min_by(|&a, &b| c.positions[a].z.total_cmp(&c.positions[b].z));
+
+        // 1. lift by the highest point and let it hang
+        r.phase("catch the highest point");
+        let top = highest(&r.cloth)?;
+        let above = r.cloth.positions[top] + DVec3::Z * 0.08;
+        let to = [above, r.tips[1]];
+        let secs = (r.tips[0].distance(above) / 0.3).max(0.8);
+        r.go(to, secs);
+        r.servo(0, top, 0.5);
+        r.event(HandEvent::Grasp {
+            hand: 0,
+            particle: top,
+        });
+        r.phase("lift it and let it hang");
+        let z = (reach(top) + 0.2).min(0.7);
+        let hold = DVec3::new(centre.x + s0 * 0.08, centre.y, z);
+        r.go([hold, r.tips[1]], 1.5);
+        r.go([hold, r.tips[1]], 1.0);
+
+        // 2. the other hand takes the lowest point, from its own side;
+        // the two hold it apart along x, and the first lets go
+        r.phase("catch the lowest point");
+        let low = lowest(&r.cloth)?;
+        r.approach(1, low, DVec3::X * (-s0 * HAND_CLEAR_M), 1.6);
+        r.event(HandEvent::Grasp {
+            hand: 1,
+            particle: low,
+        });
+        r.phase("hang it from there");
+        // apart, but not further than the cloth between them reaches
+        let apart = (0.9 * flat(top).distance(flat(low))).min(0.22);
+        let beside = hold - DVec3::X * (s0 * apart);
+        r.go([hold, beside], 1.2);
+        r.event(HandEvent::Release { hand: 0 });
+        let za = (reach(low) + 0.2).min(0.7);
+        let hold1 = DVec3::new(centre.x - s0 * 0.05, centre.y, za);
+        r.go([hold + DVec3::X * (s0 * 0.1), hold1], 1.2);
+
+        // 3. the first hand takes a corner next to the one hanging
+        r.phase("catch a corner beside it");
+        let (x, y) = (self.nx - 1, self.ny - 1);
+        let (ia, ja) = (low % self.nx, low / self.nx);
+        let ci = if ia * 2 < x { 0 } else { x };
+        let cj = if ja * 2 < y { 0 } else { y };
+        let beside = [self.index(x - ci, cj), self.index(ci, y - cj)];
+        // look ahead: finish with each, keep the flatter
+        let mut best: Option<Recorder> = None;
+        for b in beside.into_iter().filter(|&k| k != low) {
+            let mut r = r.clone();
+            if self.finish_lay(&mut r, &keep, low, b, s0).is_none() {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|q| r.cloth.coverage() > q.cloth.coverage())
+            {
+                best = Some(r);
+            }
+        }
+        best.map(|r| (r.script, r.cloth))
+    }
+
+    /// Steps 3 to 5 of [`Cloth::hang_and_lay`]: gripper 0 (from the `s0`
+    /// side) catches corner `b` of the cloth hanging from `low`, and the
+    /// two lay it.
+    fn finish_lay(
+        &self,
+        r: &mut Recorder,
+        keep: &impl Fn(DVec3) -> bool,
+        low: usize,
+        b: usize,
+        s0: f64,
+    ) -> Option<()> {
+        let n = self.positions.len();
+        let flat = |k: usize| {
+            DVec2::new(
+                (k % self.nx) as f64 * self.spacing,
+                (k / self.nx) as f64 * self.spacing,
+            )
+        };
+        let centre = self.positions.iter().copied().sum::<DVec3>() / n as f64;
+        r.approach(0, b, DVec3::X * (s0 * HAND_CLEAR_M), 1.8);
+        r.event(HandEvent::Grasp {
+            hand: 0,
+            particle: b,
+        });
+
+        // 4. where it goes flat: the held edge nearest, the rest beyond;
+        // the edge along x, each arm at its own end, if that fits in
+        // `keep`, else across
+        let (fa, fb) = (flat(low), flat(b));
+        let along = (fb - fa).normalize_or_zero();
+        let perp = DVec2::new(-along.y, along.x);
+        let width = fa.distance(fb);
+        let depth = (0..n)
+            .map(|k| (flat(k) - fa).dot(perp).abs())
+            .fold(0.0, f64::max);
+        let floor = self.ground_z + 0.5 * self.thickness_m;
+        let across = if r.cloth.positions[b].y >= r.cloth.positions[low].y {
+            DVec3::Y
+        } else {
+            -DVec3::Y
+        };
+        let mut offsets: Vec<DVec2> = (-20..=20)
+            .flat_map(|i| (-20..=20).map(move |j| DVec2::new(f64::from(i), f64::from(j)) * 0.025))
+            .collect();
+        offsets.sort_by(|p, q| p.length().total_cmp(&q.length()));
+        // (edge, depth) directions: b goes to the edge end, the rest of
+        // the sheet toward the depth side
+        let (o, edge, deep) = [(DVec3::X * s0, DVec3::Y), (across, DVec3::X)]
+            .into_iter()
+            .find_map(|(edge, deep)| {
+                let place = |o: DVec3, k: usize| {
+                    let d = flat(k) - fa;
+                    o + edge * (d.dot(along) - 0.5 * width)
+                        + deep * (d.dot(perp).abs() - 0.5 * depth)
+                };
+                offsets
+                    .iter()
+                    .map(|d| DVec3::new(centre.x + d.x, centre.y + d.y, floor))
+                    .find(|o| (0..n).all(|k| keep(place(*o, k))))
+                    .map(|o| (o, edge, deep))
+            })?;
+        let place = |k: usize| {
+            let d = flat(k) - fa;
+            o + edge * (d.dot(along) - 0.5 * width) + deep * (d.dot(perp).abs() - 0.5 * depth)
+        };
+        let places = [place(b), place(low)].map(|p| p + DVec3::Z * 0.002);
+
+        // 5. hold it up as a curtain over the far side, and lay it
+        r.phase("hold it up as a curtain");
+        let up = deep * depth + DVec3::Z * (depth + 0.04);
+        let curtain = places.map(|p| p + up);
+        r.go(curtain, 1.5);
+        r.go(curtain, 0.8);
+        r.phase("lay it on the table");
+        r.go(places, (depth / 0.15).max(1.5));
+        r.event(HandEvent::Release { hand: 0 });
+        r.event(HandEvent::Release { hand: 1 });
+        r.phase("let go");
+        r.go(places.map(|p| p + DVec3::Z * 0.1), 0.6);
+        r.go(r.tips, ROLLOUT_SETTLE_S);
+        Some(())
     }
 }
 
@@ -960,7 +1393,7 @@ mod tests {
     }
 
     fn settle(c: &mut Cloth, seconds: f64) {
-        let at = c.pinch.map_or(DVec3::ZERO, |p| p.at);
+        let at = c.pinches.first().map_or(DVec3::ZERO, |p| p.at);
         for _ in 0..(seconds * FPS) as usize {
             c.step(1.0 / FPS, at);
         }
@@ -1171,6 +1604,71 @@ mod tests {
             "{crumpled} -> {}",
             c.coverage()
         );
+    }
+
+    #[test]
+    fn two_hands_share_the_cloth_but_not_a_particle() {
+        let mut c = towel();
+        let [a, b, ..] = c.corners();
+        let (pa, pb) = (c.positions()[a], c.positions()[b]);
+        assert_eq!(c.grasp_with(0, pa, 0.01), Some(a));
+        assert_eq!(c.grasp_with(1, pa, 0.01), None, "one particle, two hands");
+        assert!(c.grasp_particle(1, b));
+        assert!(!c.grasp_particle(1, a));
+        assert_eq!((c.pinched_by(0), c.pinched_by(1)), (Some(a), Some(b)));
+        // lifted by two corners the cloth hangs between the hands
+        let up = DVec3::Z * 0.35;
+        for k in 1..=60 {
+            let s = f64::from(k) / 60.0;
+            c.step_hands(1.0 / 60.0, &[pa + up * s, pb + up * s]);
+        }
+        for _ in 0..60 {
+            c.step_hands(1.0 / 60.0, &[pa + up, pb + up]);
+        }
+        assert!(c.positions()[a].distance(pa + up) < 1e-6);
+        assert!(c.positions()[b].distance(pb + up) < 1e-6);
+        assert!(c.max_stretch() < 1.1, "stretched {}", c.max_stretch());
+        assert!(c.min_z() > 0.03, "still on the table: {}", c.min_z());
+        c.release_hand(0);
+        assert_eq!((c.pinched_by(0), c.pinched_by(1)), (None, Some(b)));
+    }
+
+    #[test]
+    fn two_hands_hang_and_lay_a_crumple_flat() {
+        let mut c = towel();
+        let centre = c.positions()[c.index(13, 11)];
+        assert!(c.grasp(centre, 0.02).is_some());
+        let up: Vec<DVec3> = (1..=60)
+            .map(|k| centre + DVec3::Z * 0.4 * f64::from(k) / 60.0)
+            .collect();
+        follow(&mut c, &up);
+        c.release();
+        settle(&mut c, 2.0);
+        let crumpled = c.coverage();
+        assert!(crumpled < 0.6, "not crumpled: {crumpled}");
+        let tips = [DVec3::new(0.4, -0.2, 0.3), DVec3::new(0.4, 0.2, 0.3)];
+        // either arm may lift first: both lays help, the better spreads it
+        let (script, after) = [-1.0, 1.0]
+            .map(|side| c.hang_and_lay(keep, tips, side).expect("a place fits"))
+            .into_iter()
+            .inspect(|(_, a)| assert!(a.coverage() > crumpled + 0.1, "{}", a.coverage()))
+            .max_by(|a, b| a.1.coverage().total_cmp(&b.1.coverage()))
+            .unwrap();
+        assert!(after.coverage() > 0.9, "{crumpled} -> {}", after.coverage());
+        // the script replays to the same cloth
+        let mut again = c.clone();
+        script.play(&mut again);
+        assert!((again.coverage() - after.coverage()).abs() < 1e-9);
+        // each hand catches, and both let go
+        let caught = |h| {
+            script
+                .events
+                .iter()
+                .any(|(_, e)| matches!(e, HandEvent::Grasp { hand, .. } if *hand == h))
+        };
+        assert!(caught(0) && caught(1));
+        assert!(again.pinches.is_empty());
+        assert!(script.tips.iter().flatten().all(|p| p.z > -1e-9));
     }
 
     #[test]
