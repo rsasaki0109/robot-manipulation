@@ -61,7 +61,7 @@ pub use chain::{
     Capsule, DhParams, Joint, JointKind, JointPlacement, PoseIk, SerialChain, HULL_REFINE_M,
     ORIENTATION_LENGTH_M,
 };
-pub use cloth::{Cloth, ClothMove, SpreadChoice};
+pub use cloth::{Cloth, ClothMove, HandEvent, SpreadChoice, TwoHandScript};
 pub use grasp::{
     grasp_features, AntipodalGraspSampler, AntipodalQualityCritic, GraspCandidate,
     GraspConfigurations, GraspProblem, LearnedGraspScorer, PointCloud, ReachabilityCertifier,
