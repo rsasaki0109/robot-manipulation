@@ -824,6 +824,10 @@ pub struct TwoHandScript {
     pub events: Vec<(usize, HandEvent)>,
     /// `(first frame, what happens)` of each phase.
     pub phases: Vec<(usize, String)>,
+    /// How long each frame lasts (s) where it is not `1 / fps`: a script
+    /// slowed where the arms need more time (frames past its end last
+    /// `1 / fps`).
+    pub frame_dt: Vec<f64>,
 }
 
 impl TwoHandScript {
@@ -839,8 +843,25 @@ impl TwoHandScript {
             }
         }
         if let Some(t) = self.tips.get(frame) {
-            cloth.step_hands(1.0 / self.fps, t);
+            cloth.step_hands(self.dt(frame), t);
         }
+    }
+
+    /// How long `frame` lasts, s.
+    #[must_use]
+    pub fn dt(&self, frame: usize) -> f64 {
+        self.frame_dt.get(frame).copied().unwrap_or(1.0 / self.fps)
+    }
+
+    /// When each frame ends, s from the start.
+    #[must_use]
+    pub fn frame_ends(&self) -> Vec<f64> {
+        (0..self.tips.len())
+            .scan(0.0, |t, f| {
+                *t += self.dt(f);
+                Some(*t)
+            })
+            .collect()
     }
 
     /// Plays the whole script on `cloth`.
@@ -853,7 +874,7 @@ impl TwoHandScript {
     /// How long it takes, s.
     #[must_use]
     pub fn duration(&self) -> f64 {
-        self.tips.len() as f64 / self.fps
+        (0..self.tips.len()).map(|f| self.dt(f)).sum()
     }
 }
 
@@ -879,6 +900,12 @@ impl Recorder {
     }
 
     fn phase(&mut self, what: &str) {
+        if std::env::var("PHASES").is_ok() {
+            let c = &self.cloth;
+            let zmin = c.positions.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+            let zmax = c.positions.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+            eprintln!("    PH {what:28} f {} cov {:.3} z {zmin:.3}..{zmax:.3} speed {:.3}", self.script.tips.len(), c.coverage(), c.mean_speed());
+        }
         self.script
             .phases
             .push((self.script.tips.len(), what.to_owned()));
@@ -976,6 +1003,28 @@ impl Cloth {
         tips: [DVec3; 2],
         side: f64,
     ) -> Option<(TwoHandScript, Cloth)> {
+        self.hang_and_lay_paced(keep, tips, side, &[], None)
+    }
+
+    /// [`Cloth::hang_and_lay`] again at another pace: each frame lasts as
+    /// `frame_dt` says (`1 / fps` past its end), the same moves made over
+    /// the same frames (so frame `f` of the first take is frame `f` here),
+    /// simulated afresh, the catches servoed on the cloth as it now moves.
+    /// `corner`, if given, is the corner to catch second (no look-ahead):
+    /// the one the first take chose.
+    ///
+    /// This is how a take is slowed to what the arms can do: plan it,
+    /// work out how long each frame must last for the joints
+    /// ([`crate::retime_samples`]), and take it again at that pace.
+    #[must_use]
+    pub fn hang_and_lay_paced(
+        &self,
+        keep: impl Fn(DVec3) -> bool,
+        tips: [DVec3; 2],
+        side: f64,
+        frame_dt: &[f64],
+        corner: Option<usize>,
+    ) -> Option<(TwoHandScript, Cloth)> {
         let s0 = if side < 0.0 { -1.0 } else { 1.0 };
         let mut r = Recorder {
             cloth: self.clone(),
@@ -984,6 +1033,7 @@ impl Cloth {
                 tips: Vec::new(),
                 events: Vec::new(),
                 phases: Vec::new(),
+                frame_dt: frame_dt.to_vec(),
             },
             tips,
         };
@@ -1042,6 +1092,9 @@ impl Cloth {
         let za = (reach(low) + 0.2).min(0.7);
         let hold1 = DVec3::new(centre.x - s0 * 0.05, centre.y, za);
         r.go([hold + DVec3::X * (s0 * 0.1), hold1], 1.2);
+        if let Ok(w) = std::env::var("WAIT3") {
+            r.go(r.tips, w.parse().unwrap());
+        }
 
         // 3. the first hand takes a corner next to the one hanging
         r.phase("catch a corner beside it");
@@ -1052,7 +1105,10 @@ impl Cloth {
         let beside = [self.index(x - ci, cj), self.index(ci, y - cj)];
         // look ahead: finish with each, keep the flatter
         let mut best: Option<Recorder> = None;
-        for b in beside.into_iter().filter(|&k| k != low) {
+        for b in beside
+            .into_iter()
+            .filter(|&k| k != low && corner.is_none_or(|c| c == k))
+        {
             let mut r = r.clone();
             if self.finish_lay(&mut r, &keep, low, b, s0).is_none() {
                 continue;
@@ -1064,7 +1120,11 @@ impl Cloth {
                 best = Some(r);
             }
         }
-        best.map(|r| (r.script, r.cloth))
+        best.map(|mut r| {
+            let n = r.script.tips.len();
+            r.script.frame_dt.truncate(n);
+            (r.script, r.cloth)
+        })
     }
 
     /// Steps 3 to 5 of [`Cloth::hang_and_lay`]: gripper 0 (from the `s0`
@@ -1139,14 +1199,16 @@ impl Cloth {
         let up = deep * depth + DVec3::Z * (depth + 0.04);
         let curtain = places.map(|p| p + up);
         r.go(curtain, 1.5);
-        r.go(curtain, 0.8);
+        r.go(curtain, std::env::var("WAITC").map_or(0.8, |w| w.parse().unwrap()));
         r.phase("lay it on the table");
         r.go(places, (depth / 0.15).max(1.5));
         r.event(HandEvent::Release { hand: 0 });
         r.event(HandEvent::Release { hand: 1 });
         r.phase("let go");
         r.go(places.map(|p| p + DVec3::Z * 0.1), 0.6);
+        r.phase("END");
         r.go(r.tips, ROLLOUT_SETTLE_S);
+        r.phase("SETTLED");
         Some(())
     }
 }
@@ -1669,6 +1731,45 @@ mod tests {
         assert!(caught(0) && caught(1));
         assert!(again.pinches.is_empty());
         assert!(script.tips.iter().flatten().all(|p| p.z > -1e-9));
+    }
+
+    #[test]
+    fn probe_pace() {
+        let mut c = towel();
+        let centre = c.positions()[c.index(13, 11)];
+        assert!(c.grasp(centre, 0.02).is_some());
+        let up: Vec<DVec3> = (1..=60)
+            .map(|k| centre + DVec3::Z * 0.4 * f64::from(k) / 60.0)
+            .collect();
+        follow(&mut c, &up);
+        c.release();
+        settle(&mut c, 2.0);
+        let tips = [DVec3::new(0.4, -0.2, 0.3), DVec3::new(0.4, 0.2, 0.3)];
+        for side in [-1.0, 1.0] {
+            let (s, a) = c.hang_and_lay(keep, tips, side).unwrap();
+            let corner = s.events.iter().rev().find_map(|(_, e)| match *e { HandEvent::Grasp { particle, .. } => Some(particle), _ => None });
+            eprintln!("side {side} base {:.3}", a.coverage());
+            let _ = corner;
+            let mut line = String::new();
+            for k in [0.7, 0.85, 1.0, 1.2, 1.5, 1.75, 2.0, 2.5] {
+                let pace = vec![k / 60.0; 3000];
+                let cov = c.hang_and_lay_paced(keep, tips, side, &pace, None).map_or(0.0, |x| x.1.coverage());
+                line += &format!(" {k}:{cov:.2}");
+            }
+            eprintln!("SWEEP side {side}{line}");
+            for k in [0.5_f64] {
+                if k > 0.0 { continue; }
+                let pace = vec![k / 60.0; s.tips.len()];
+                let free = c.hang_and_lay_paced(keep, tips, side, &pace, None).map(|x| x.1.coverage());
+                let forced = c.hang_and_lay_paced(keep, tips, side, &pace, corner).map(|x| x.1.coverage());
+                // open loop: same tips, slower
+                let mut s2 = s.clone();
+                s2.frame_dt = pace.clone();
+                let mut o = c.clone();
+                s2.play(&mut o);
+                eprintln!("  pace {k}: closed {free:?} forced {forced:?} open {:.3}", o.coverage());
+            }
+        }
     }
 
     #[test]

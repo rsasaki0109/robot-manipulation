@@ -238,3 +238,263 @@ fn backtrack(parents: &[Vec<usize>], samples: &[Vec<f64>], t0: f64, dt: f64) -> 
     }
     JointTrajectory { waypoints }
 }
+
+/// Joint rate limits for [`retime_samples`], one entry per joint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JointRateLimits {
+    /// Fastest each joint may turn, rad/s.
+    pub velocity: Vec<f64>,
+    /// Fastest each joint may speed up or slow down, rad/s².
+    pub acceleration: Vec<f64>,
+}
+
+impl JointRateLimits {
+    /// The Franka Panda's, from its datasheet (jerk not included).
+    #[must_use]
+    pub fn panda() -> Self {
+        Self {
+            velocity: vec![2.175, 2.175, 2.175, 2.175, 2.61, 2.61, 2.61],
+            acceleration: vec![15.0, 7.5, 10.0, 12.5, 15.0, 20.0, 20.0],
+        }
+    }
+}
+
+/// Times (s, the first 0) at which to pass each sample of `paths`, the
+/// joint paths of arms sharing one clock (all the same length), so that
+/// sampled every `dt_s` ([`sample_at`]) every joint stays within its
+/// `limits`, starting and ending at rest.
+///
+/// The paths are never passed faster than one sample every `dt_s`, the
+/// rate they were made at, nor segment `k` (samples `k` to `k + 1`) in
+/// less than `at_least_s[k]` where given; where that is too fast,
+/// consecutive samples are spread apart. The joints move straight between samples; at each
+/// sample the velocity changes by at most `acceleration · dt_s`, so the
+/// samples taken every `dt_s` change velocity at most that much from one
+/// step to the next. Rates are only ever lowered, in forward and backward
+/// sweeps until every limit holds (time-optimal parameterization over
+/// the samples, as TOPP integrates forward and backward along a path).
+///
+/// # Panics
+///
+/// Panics if `paths` and `limits` differ in number or a path's samples do
+/// not match its limits.
+#[must_use]
+pub fn retime_samples(
+    paths: &[&[Vec<f64>]],
+    limits: &[&JointRateLimits],
+    dt_s: f64,
+    at_least_s: &[f64],
+) -> Vec<f64> {
+    assert_eq!(paths.len(), limits.len(), "a limit per path");
+    let n = paths.iter().map(|p| p.len()).min().unwrap_or(0);
+    if n < 2 {
+        return vec![0.0; n];
+    }
+    // every arm's joints side by side
+    let vmax: Vec<f64> = limits
+        .iter()
+        .flat_map(|l| l.velocity.iter().copied())
+        .collect();
+    let amax: Vec<f64> = limits
+        .iter()
+        .flat_map(|l| l.acceleration.iter().map(|a| a * dt_s))
+        .collect();
+    let d: Vec<Vec<f64>> = (0..n - 1)
+        .map(|k| {
+            let v: Vec<f64> = paths
+                .iter()
+                .flat_map(|p| p[k + 1].iter().zip(&p[k]).map(|(b, a)| b - a))
+                .collect();
+            assert_eq!(v.len(), vmax.len(), "samples match their limits");
+            v
+        })
+        .collect();
+    // rates: samples a second along each segment
+    let mut r: Vec<f64> = d
+        .iter()
+        .enumerate()
+        .map(|(k, dk)| {
+            let slowest = at_least_s.get(k).map_or(dt_s, |&t| t.max(dt_s));
+            dk.iter()
+                .zip(&vmax)
+                .filter(|(x, _)| x.abs() > 0.0)
+                .map(|(x, v)| v / x.abs())
+                .fold(1.0 / slowest, f64::min)
+        })
+        .collect();
+    let rest = |dk: &[f64], rk: &mut f64| {
+        let c = dk
+            .iter()
+            .zip(&amax)
+            .filter(|(x, _)| x.abs() > 0.0)
+            .map(|(x, a)| a / (x.abs() * *rk))
+            .fold(1.0, f64::min);
+        *rk *= c;
+    };
+    rest(&d[0], &mut r[0]);
+    rest(&d[n - 2], &mut r[n - 2]);
+    // the corner between segments k - 1 and k: lower the faster segment
+    // (the slower kept) if that can satisfy it, else both together
+    let corner = |r: &mut [f64], k: usize| -> bool {
+        let (hi, lo) = if r[k] >= r[k - 1] {
+            (k, k - 1)
+        } else {
+            (k - 1, k)
+        };
+        let violated = d[hi]
+            .iter()
+            .zip(&d[lo])
+            .zip(&amax)
+            .any(|((x, w), a)| (x * r[hi] - w * r[lo]).abs() > a * (1.0 + 1e-9));
+        if !violated {
+            return false;
+        }
+        let (mut low, mut high) = (0.0_f64, r[hi]);
+        for ((x, w), a) in d[hi].iter().zip(&d[lo]).zip(&amax) {
+            let w = w * r[lo];
+            if x.abs() > 0.0 {
+                let (p, q) = ((w - a) / x, (w + a) / x);
+                low = low.max(p.min(q));
+                high = high.min(p.max(q));
+            } else if w.abs() > *a {
+                high = -1.0;
+            }
+        }
+        if low <= high && high > 0.0 {
+            r[hi] = high;
+        } else {
+            let c = d[hi]
+                .iter()
+                .zip(&d[lo])
+                .zip(&amax)
+                .map(|((x, w), a)| a / (x * r[hi] - w * r[lo]).abs().max(1e-300))
+                .fold(1.0, f64::min);
+            r[hi] *= c;
+            r[lo] *= c;
+        }
+        true
+    };
+    for _ in 0..10_000 {
+        let mut changed = false;
+        for k in 1..n - 1 {
+            changed |= corner(&mut r, k);
+        }
+        for k in (1..n - 1).rev() {
+            changed |= corner(&mut r, k);
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut t = Vec::with_capacity(n);
+    t.push(0.0);
+    for rk in &r {
+        t.push(t.last().unwrap() + 1.0 / rk);
+    }
+    t
+}
+
+/// The joints along `path`, passed at `times` (see [`retime_samples`]),
+/// at time `t_s`: straight between samples, held before and after.
+#[must_use]
+pub fn joints_at(path: &[Vec<f64>], times: &[f64], t_s: f64) -> Vec<f64> {
+    let k = times.partition_point(|&x| x <= t_s);
+    if k == 0 {
+        return path[0].clone();
+    }
+    if k >= path.len() {
+        return path[path.len() - 1].clone();
+    }
+    let s = (t_s - times[k - 1]) / (times[k] - times[k - 1]);
+    path[k - 1]
+        .iter()
+        .zip(&path[k])
+        .map(|(a, b)| a + (b - a) * s)
+        .collect()
+}
+
+/// `path` passed at `times`, sampled every `dt_s` from `dt_s` on, the last
+/// sample at the end.
+#[must_use]
+pub fn sample_at(path: &[Vec<f64>], times: &[f64], dt_s: f64) -> Vec<Vec<f64>> {
+    let end = times.last().copied().unwrap_or(0.0);
+    let m = (end / dt_s - 1e-9).ceil().max(1.0) as usize;
+    (1..=m)
+        .map(|j| joints_at(path, times, (j as f64 * dt_s).min(end)))
+        .collect()
+}
+
+/// The largest fraction of a joint speed or acceleration limit used by
+/// joints sampled every `dt_s` (the samples after the start `from`),
+/// starting and ending at rest.
+#[must_use]
+pub fn limit_use(from: &[f64], samples: &[Vec<f64>], limits: &JointRateLimits, dt_s: f64) -> f64 {
+    let mut v: Vec<Vec<f64>> = vec![vec![0.0; from.len()]];
+    let mut prev = from;
+    for q in samples {
+        v.push(q.iter().zip(prev).map(|(b, a)| (b - a) / dt_s).collect());
+        prev = q;
+    }
+    v.push(vec![0.0; from.len()]);
+    let speed = v
+        .iter()
+        .flat_map(|x| x.iter().zip(&limits.velocity).map(|(a, b)| a.abs() / b))
+        .fold(0.0, f64::max);
+    let acc = v
+        .windows(2)
+        .flat_map(|w| {
+            w[1].iter()
+                .zip(&w[0])
+                .zip(&limits.acceleration)
+                .map(|((b, a), l)| (b - a).abs() / dt_s / l)
+        })
+        .fold(0.0, f64::max);
+    speed.max(acc)
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn retimed_samples_keep_within_the_limits() {
+        let l = JointRateLimits::panda();
+        let dt = 1.0 / 30.0;
+        // a jerky path: random steps of up to 0.3 rad a sample, with stops
+        let mut s = 7_u64;
+        let mut rnd = || {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (s >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        };
+        let mut q = vec![0.0; 7];
+        let mut path = vec![q.clone()];
+        for k in 0..300 {
+            if k % 50 > 5 {
+                q = q.iter().map(|x| x + 0.6 * rnd()).collect();
+            }
+            path.push(q.clone());
+        }
+        let other: Vec<Vec<f64>> = path
+            .iter()
+            .map(|q| q.iter().map(|x| -0.5 * x).collect())
+            .collect();
+        let t = retime_samples(&[&path, &other], &[&l, &l], dt, &[]);
+        assert_eq!(t.len(), path.len());
+        assert!(t.windows(2).all(|w| w[1] - w[0] >= dt * (1.0 - 1e-9)));
+        for p in [&path, &other] {
+            let qs = sample_at(p, &t, dt);
+            assert_eq!(qs.last(), p.last());
+            let u = limit_use(&p[0], &qs, &l, dt);
+            assert!(u <= 1.0 + 1e-6, "{u} of a limit");
+        }
+        // a slow path is left at its pace
+        let slow: Vec<Vec<f64>> = (0..60)
+            .map(|k| vec![0.001 * f64::from(k).sin(); 7])
+            .collect();
+        let t = retime_samples(&[&slow], &[&l], dt, &[]);
+        assert!((t[59] - 59.0 * dt).abs() < 1e-9);
+        // and kept at least as slow as asked
+        let t = retime_samples(&[&slow], &[&l], dt, &[0.1; 59]);
+        assert!((t[59] - 5.9).abs() < 1e-9);
+    }
+}

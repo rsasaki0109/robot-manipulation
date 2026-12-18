@@ -82,6 +82,8 @@ pub use reactive::{
     MotionEstimate, MotionFilter, MpcState, Phase, ReactiveConfig, TaskSpaceMpc, WristCamera,
 };
 pub use scene::{Aabb, ManipScene, Sphere};
-pub use timing::{time_scale_path, TimeScaling};
+pub use timing::{
+    joints_at, limit_use, retime_samples, sample_at, time_scale_path, JointRateLimits, TimeScaling,
+};
 pub use trajectory::{JointTrajectory, JointWaypoint};
 pub use urdf::UrdfError;
