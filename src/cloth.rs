@@ -12,7 +12,9 @@
 //!   (and soft shear, since a fold across a diagonal bends those too) let
 //!   it fold and drape. Their rest lengths creep toward the current shape
 //!   ([`Cloth::bend_set_s`]), so folds and crumples stay put as a towel's
-//!   do instead of springing back open.
+//!   do instead of springing back open; slowly off the table
+//!   ([`Cloth::bend_set_air_s`]), so a hanging cloth drapes out under its
+//!   own weight however slowly it is moved.
 //! - **Contact**: the table pushes particles up to half the cloth's
 //!   thickness above it, with Coulomb friction from their weight; the
 //!   cloth keeps out of itself by keeping particles a thickness apart
@@ -38,11 +40,17 @@ use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
 /// Gravity, m/s².
-/// Shear and bending compliance, m/N.
+/// Shear compliance, m/N.
 const SOFT_COMPLIANCE: f64 = 2e-2;
+/// Default bending compliance, m/N: a towel bends under its own weight.
+const BEND_COMPLIANCE: f64 = 0.5;
 
 /// Default [`Cloth::bend_set_s`], s.
 const SET_S: f64 = 0.3;
+/// Default [`Cloth::bend_set_air_s`], s.
+const SET_AIR_S: f64 = 3.0;
+/// Bends within this of the table set in [`Cloth::bend_set_s`] (m).
+const SET_BAND_M: f64 = 0.05;
 
 const GRAVITY: DVec3 = DVec3::new(0.0, 0.0, -9.81);
 
@@ -101,10 +109,15 @@ pub struct Cloth {
     pub substeps: usize,
     /// Constraint passes per substep.
     pub iterations: usize,
-    /// Seconds a bend takes to set (its rest shape creeps toward the
-    /// current one with this time constant), so a fold or a crumple
-    /// stays put the way a towel's do; infinite for an elastic cloth.
+    /// Seconds a bend takes to set where the cloth lies on the table (its
+    /// rest shape creeps toward the current one with this time constant),
+    /// so a fold or a crumple stays put the way a towel's do; infinite for
+    /// an elastic cloth.
     pub bend_set_s: f64,
+    /// Seconds a bend takes to set off the table: a hanging cloth's bends
+    /// mostly relax under its own weight before they set (a crease sets
+    /// where it is pressed, not where it hangs).
+    pub bend_set_air_s: f64,
 }
 
 impl Cloth {
@@ -161,8 +174,9 @@ impl Cloth {
             friction: 0.6,
             damping: 0.5,
             substeps: 15,
-            iterations: 2,
+            iterations: 3,
             bend_set_s: SET_S,
+            bend_set_air_s: SET_AIR_S,
         };
         // Stretch links are stiff. Shear (diagonal) and bending (two
         // apart) links are soft: a fold across a diagonal shortens the
@@ -170,7 +184,7 @@ impl Cloth {
         // would spring every diagonal fold back open.
         let stretch = 0.0;
         let shear = SOFT_COMPLIANCE;
-        let bend = SOFT_COMPLIANCE;
+        let bend = BEND_COMPLIANCE;
         for j in 0..ny {
             for i in 0..nx {
                 for (di, dj, compliance) in [
@@ -323,6 +337,21 @@ impl Cloth {
         Some(particle)
     }
 
+    /// Gripper `hand`, its fingertips at `tip`, takes particle `i` where
+    /// it is, held at its offset from them (a pinch closes on what is
+    /// between the fingers, not on where it should have been). Refused if
+    /// another hand holds `i`.
+    pub fn grasp_particle_at(&mut self, hand: usize, i: usize, tip: DVec3) -> bool {
+        if !self.grasp_particle(hand, i) {
+            return false;
+        }
+        if let Some(p) = self.pinches.iter_mut().find(|p| p.hand == hand) {
+            p.offset = self.positions[i] - tip;
+            p.at = tip;
+        }
+        true
+    }
+
     /// Gripper `hand` takes particle `i` where it is, whichever layer it
     /// is in: for catching a hanging cloth in the air, where every point
     /// on its outline is exposed. Refused if another hand holds `i`.
@@ -452,14 +481,16 @@ impl Cloth {
         }
     }
 
-    /// Sets how easily the cloth bends and shears: the XPBD compliance
-    /// (m/N) of its soft links, 0.02 by default. Smaller is stiffer (felt,
-    /// card), larger limper (silk); keep it positive, the weave's stretch
-    /// links stay rigid.
+    /// Sets how easily the cloth bends: the XPBD compliance (m/N) of its
+    /// bending links (between particles two apart), 0.5 by default.
+    /// Smaller is stiffer (felt, card), larger limper (silk); keep it
+    /// positive. The weave's stretch links stay rigid and its shear links
+    /// at 0.02.
     pub fn set_bending(&mut self, compliance: f64) {
         let c = compliance.max(1e-6);
+        let two_apart = 1.5 * self.spacing;
         for l in &mut self.links {
-            if l.compliance != 0.0 {
+            if l.compliance != 0.0 && l.flat > two_apart {
                 l.compliance = c;
             }
         }
@@ -528,19 +559,24 @@ impl Cloth {
     }
 
     /// Plastic bending: each soft link's rest length creeps toward its
-    /// length, between a thickness (folded flat) and its flat length.
+    /// length, between a thickness (folded flat) and its flat length;
+    /// quickly on the table, slowly in the air.
     fn set_bends(&mut self, dt: f64) {
         if !self.bend_set_s.is_finite() || self.bend_set_s <= 0.0 {
             return;
         }
         let rate = 1.0 - (-dt / self.bend_set_s).exp();
+        let air = 1.0 - (-dt / self.bend_set_air_s.max(self.bend_set_s)).exp();
         let lo = self.thickness_m;
+        let top = self.ground_z + SET_BAND_M;
         for l in &mut self.links {
             if l.compliance == 0.0 {
                 continue;
             }
-            let len = self.positions[l.a as usize].distance(self.positions[l.b as usize]);
-            l.rest = (l.rest + (len - l.rest) * rate).clamp(lo.min(l.flat), l.flat);
+            let (pa, pb) = (self.positions[l.a as usize], self.positions[l.b as usize]);
+            let len = pa.distance(pb);
+            let r = if pa.z < top && pb.z < top { rate } else { air };
+            l.rest = (l.rest + (len - l.rest) * r).clamp(lo.min(l.flat), l.flat);
         }
     }
 
@@ -837,7 +873,9 @@ impl TwoHandScript {
         for (_, e) in self.events.iter().filter(|(f, _)| *f == frame) {
             match *e {
                 HandEvent::Grasp { hand, particle } => {
-                    cloth.grasp_particle(hand, particle);
+                    // the fingertips where the last frame left them
+                    let tip = self.tips[frame.saturating_sub(1).min(self.tips.len() - 1)][hand];
+                    cloth.grasp_particle_at(hand, particle, tip);
                 }
                 HandEvent::Release { hand } => cloth.release_hand(hand),
             }
@@ -900,12 +938,6 @@ impl Recorder {
     }
 
     fn phase(&mut self, what: &str) {
-        if std::env::var("PHASES").is_ok() {
-            let c = &self.cloth;
-            let zmin = c.positions.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
-            let zmax = c.positions.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
-            eprintln!("    PH {what:28} f {} cov {:.3} z {zmin:.3}..{zmax:.3} speed {:.3}", self.script.tips.len(), c.coverage(), c.mean_speed());
-        }
         self.script
             .phases
             .push((self.script.tips.len(), what.to_owned()));
@@ -960,7 +992,8 @@ impl Recorder {
         self.script.events.push((f, e));
         match e {
             HandEvent::Grasp { hand, particle } => {
-                self.cloth.grasp_particle(hand, particle);
+                self.cloth
+                    .grasp_particle_at(hand, particle, self.tips[hand]);
             }
             HandEvent::Release { hand } => self.cloth.release_hand(hand),
         }
@@ -1092,9 +1125,6 @@ impl Cloth {
         let za = (reach(low) + 0.2).min(0.7);
         let hold1 = DVec3::new(centre.x - s0 * 0.05, centre.y, za);
         r.go([hold + DVec3::X * (s0 * 0.1), hold1], 1.2);
-        if let Ok(w) = std::env::var("WAIT3") {
-            r.go(r.tips, w.parse().unwrap());
-        }
 
         // 3. the first hand takes a corner next to the one hanging
         r.phase("catch a corner beside it");
@@ -1199,16 +1229,14 @@ impl Cloth {
         let up = deep * depth + DVec3::Z * (depth + 0.04);
         let curtain = places.map(|p| p + up);
         r.go(curtain, 1.5);
-        r.go(curtain, std::env::var("WAITC").map_or(0.8, |w| w.parse().unwrap()));
+        r.go(curtain, 0.8);
         r.phase("lay it on the table");
         r.go(places, (depth / 0.15).max(1.5));
         r.event(HandEvent::Release { hand: 0 });
         r.event(HandEvent::Release { hand: 1 });
         r.phase("let go");
         r.go(places.map(|p| p + DVec3::Z * 0.1), 0.6);
-        r.phase("END");
         r.go(r.tips, ROLLOUT_SETTLE_S);
-        r.phase("SETTLED");
         Some(())
     }
 }
@@ -1731,45 +1759,6 @@ mod tests {
         assert!(caught(0) && caught(1));
         assert!(again.pinches.is_empty());
         assert!(script.tips.iter().flatten().all(|p| p.z > -1e-9));
-    }
-
-    #[test]
-    fn probe_pace() {
-        let mut c = towel();
-        let centre = c.positions()[c.index(13, 11)];
-        assert!(c.grasp(centre, 0.02).is_some());
-        let up: Vec<DVec3> = (1..=60)
-            .map(|k| centre + DVec3::Z * 0.4 * f64::from(k) / 60.0)
-            .collect();
-        follow(&mut c, &up);
-        c.release();
-        settle(&mut c, 2.0);
-        let tips = [DVec3::new(0.4, -0.2, 0.3), DVec3::new(0.4, 0.2, 0.3)];
-        for side in [-1.0, 1.0] {
-            let (s, a) = c.hang_and_lay(keep, tips, side).unwrap();
-            let corner = s.events.iter().rev().find_map(|(_, e)| match *e { HandEvent::Grasp { particle, .. } => Some(particle), _ => None });
-            eprintln!("side {side} base {:.3}", a.coverage());
-            let _ = corner;
-            let mut line = String::new();
-            for k in [0.7, 0.85, 1.0, 1.2, 1.5, 1.75, 2.0, 2.5] {
-                let pace = vec![k / 60.0; 3000];
-                let cov = c.hang_and_lay_paced(keep, tips, side, &pace, None).map_or(0.0, |x| x.1.coverage());
-                line += &format!(" {k}:{cov:.2}");
-            }
-            eprintln!("SWEEP side {side}{line}");
-            for k in [0.5_f64] {
-                if k > 0.0 { continue; }
-                let pace = vec![k / 60.0; s.tips.len()];
-                let free = c.hang_and_lay_paced(keep, tips, side, &pace, None).map(|x| x.1.coverage());
-                let forced = c.hang_and_lay_paced(keep, tips, side, &pace, corner).map(|x| x.1.coverage());
-                // open loop: same tips, slower
-                let mut s2 = s.clone();
-                s2.frame_dt = pace.clone();
-                let mut o = c.clone();
-                s2.play(&mut o);
-                eprintln!("  pace {k}: closed {free:?} forced {forced:?} open {:.3}", o.coverage());
-            }
-        }
     }
 
     #[test]
