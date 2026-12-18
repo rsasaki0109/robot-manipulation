@@ -909,11 +909,12 @@ const modes = {};
   /** Steps the towel `dt` seconds with the fingertips where the arm has them. */
   function pull(dt) {
     if (scripted) {
-      // in step with the arms: their sample j is the script's frame 2j + 1
-      if (playing && playing.seg >= 1) {
-        let j = Math.floor(playing.t);
-        for (let k = 1; k < playing.seg; k++) j += playing.segments[k].q.length;
-        if (wasm.cloth_script_to(2 * j + 1) <= 0) scripted = false;
+      // in step with the arms: each of their samples names the script
+      // frame it ends with
+      const f = playing && playing.segments[playing.seg].f;
+      if (f) {
+        const j = Math.min(Math.floor(playing.t), f.length - 1);
+        if (wasm.cloth_script_to(f[j]) <= 0) scripted = false;
         show();
       }
       return;
@@ -1001,7 +1002,7 @@ const modes = {};
         ['planning time', `${ms.toFixed(1)} ms (pinch, arc and IK at every sample)`],
         ['covers', `${pct(before)} → ${pct(s.coverage)} of its flat area`],
         ['stretch', `${(100 * (s.max_stretch - 1)).toFixed(1)}% at most`],
-        ['simulation', `XPBD, ${nParticles} particles, 15 substeps × 2 passes per 1/60 s`],
+        ['simulation', `XPBD, ${nParticles} particles, 15 substeps × 3 passes per 1/60 s`],
       ]);
     } catch (err) {
       log(err.message, 'bad');
