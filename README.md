@@ -88,7 +88,9 @@ server behind it.
   click the table to touch it yourself, and watch the belief shrink.
 - **Cloth**: a towel, a napkin, a long scarf, a ribbon or a stiff felt
   sheet, simulated live by `Cloth` (XPBD: stiff stretch, soft bending and
-  shear that set so folds stay folded, table friction, self-contact; the
+  shear that set where they lie on the table so folds stay folded (slowly
+  in the air, so a hanging cloth does not set into a sail), table
+  friction, self-contact; the
   felt adds curvature constraints, `Cloth::set_stiffness`, so it hangs
   stiffer and springs back open when folded). Fold it corner to corner, in half or a corner
   to the middle, lift it and drop it, or click where to pinch and where to
@@ -97,7 +99,7 @@ server behind it.
   out-of-place points to where a flat towel would have them, each in
   simulation, and does the best (a diagonal fold goes back from 48% to
   over 90% of the flat area in two or three moves, with predictions within
-  a few points; a crumpled towel only from about 62% to 73%, since one
+  a few points; a crumple only to about 62% on average, since one
   gripper cannot reach a layer tucked under another). Only the pinch
   touches the towel: the rest of the gripper and the arm pass through it.
 - **Two arms**: *Spread with two arms* brings in a second Panda across the
@@ -107,7 +109,8 @@ server behind it.
   holds that edge up as a curtain and lays it drawing back, like a
   tablecloth. Where the flat towel fits, that edge is held along the line
   between the two arms, each hand at its own end. The whole move is
-  simulated before either arm moves, with each arm lifting first; the
+  simulated before either arm moves, with each arm lifting first, at the
+  pace the arms can keep (below); the
   page does the flatter of the two whose arms stay at least 1 cm apart
   (collision capsules, checked at every sample, `SerialChain::gap_to`),
   and refuses if the arms would touch either way. The hands come at a
@@ -117,18 +120,36 @@ server behind it.
   cloth's own grid numbering: it stands in for the corner detector a real
   robot would need.
 
-| 24 random crumples (52% of the flat area on average), simulated | mean | ≥ 90% |
+| 24 random crumples (45% of the flat area on average), simulated | mean | ≥ 90% |
 |---|---|---|
-| one arm: `choose_spread`, up to 6 moves | 71% | 0 of 24 |
-| two arms, arm 1 lifting first | 93% | 20 of 24 |
-| two arms, the better of either arm first (what the page does) | 96% | 24 of 24 (worst 94%) |
+| one arm: `choose_spread`, up to 6 moves | 62% | 0 of 24 |
+| two arms (`hang_and_lay`, fingertips only), arm 1 lifting first | 87% | 18 of 24 |
+| two arms (`hang_and_lay`, fingertips only), the better of either arm first | 93% | 22 of 24 (worst 54%) |
 
-  Planning both takes about 7–11 s in the browser. On 22 crumples of
-  every material run through the page's planner, 19 were done (towels:
-  10 of 10, 96.5% on average); 2 were refused because the arms would
-  have touched (a napkin, a scarf) and on 1 felt an arm could not follow
-  its hand. Joint paths are smooth (under 0.3 rad between samples) but
-  are not yet retimed to the Panda's joint speed limits.
+  The table moves the fingertips only. The page plans what two Pandas
+  can actually play, within their joint speed and acceleration limits:
+  `Cloth::hang_and_lay_timed` makes each move as long as the arms need
+  for it (from the IK joint path at 60% of the limits), so the cloth is
+  simulated at the robot's pace; the joint paths are retimed to the
+  limits with the arms at rest where a gripper closes; and the take is
+  played again as the arms would, the cloth stepped by their own
+  fingertips. Each catching hand is servoed onto the cloth as it now is,
+  following a swinging corner, and waits for it (up to 2 s) until it is
+  within 1 cm; each arm's joints are held to 90% of the limits all the
+  way (the check after resampling allows up to 100%). Planned at the fingertips' own pace instead, the cloth hung and
+  laid differently at the arms' pace (one take: 95% planned, 31% played),
+  so the prediction meant little.
+
+| 22 crumples of every material, through the page's planner | done | flat area after (towels) | joint limits | catch miss | move |
+|---|---|---|---|---|---|
+| fingertips only, not retimed (before; the earlier cloth model) | 19 of 22 | 10 of 10 towels, 96.5% | not checked (up to ~3× speed, ~10× acceleration) | — | ~16 s |
+| within the Panda's joint limits (now) | 12 of 22 | 8 of 10 towels, 88% (4 of 8 ≥ 90%) | ≤ 92% | ≤ 1 cm | 27–35 s |
+
+  Of the 10 refused, the arms would have touched on 6, 3 would have left
+  the cloth no flatter (a felt and a napkin already flat or nearly), and
+  on 1 felt an arm could not follow its hand. Planning both ways takes about 40 s in the
+  browser (it simulates each take and then plays it again), and the
+  page shows what it predicted against what it got.
 
 <p align="center">
   <img src="docs/two-arms.gif" alt="Two Pandas across a table: one lifts a crumpled towel by its highest point, the other catches its lowest corner, the first catches the corner beside it, they hold the edge up as a curtain and lay it flat on the table" width="540">
