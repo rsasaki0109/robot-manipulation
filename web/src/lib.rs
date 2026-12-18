@@ -24,8 +24,8 @@ use robot_manipulation::tuning::{panda, panda_scenes, static_problem};
 use robot_manipulation::{
     action_reading, aligned_by_jaws, default_motion_pipeline, Aabb, ActivePolicy,
     AntipodalGraspSampler, AntipodalQualityCritic, BarObject, Cloth, ClothMove, GraspOutcome,
-    GraspProblem, ManipAction, ObjectBelief, ObjectState, ParallelGripper, PointCloud,
-    ReachabilityCertifier, Reading, SerialChain,
+    GraspProblem, HandEvent, ManipAction, ObjectBelief, ObjectState, ParallelGripper, PointCloud,
+    ReachabilityCertifier, Reading, SerialChain, TwoHandScript,
 };
 use serde_json::{json, Value};
 
@@ -47,8 +47,20 @@ fn jaw_chain() -> SerialChain {
     arm
 }
 
+/// Where the second Panda stands (m): across the table from the first,
+/// facing it, for the Cloth tab's two-handed moves.
+const ARM2_BASE_X: f64 = 1.05;
+
+fn second_arm() -> SerialChain {
+    let mut arm = jaw_chain();
+    arm.base = DAffine3::from_translation(DVec3::new(ARM2_BASE_X, 0.0, 0.0))
+        * DAffine3::from_rotation_z(std::f64::consts::PI);
+    arm
+}
+
 thread_local! {
     static ARM: Arc<SerialChain> = Arc::new(jaw_chain());
+    static ARM2: Arc<SerialChain> = Arc::new(second_arm());
     static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
     static CLOTH: RefCell<ClothSim> = RefCell::new(ClothSim::new());
@@ -56,6 +68,10 @@ thread_local! {
 
 fn arm() -> Arc<SerialChain> {
     ARM.with(Arc::clone)
+}
+
+fn arm2() -> Arc<SerialChain> {
+    ARM2.with(Arc::clone)
 }
 
 /// A buffer of `len` bytes for a request.
@@ -121,6 +137,8 @@ pub fn handle(request: &str) -> String {
                 "cloth_plan" => cloth_plan(&req),
                 "cloth_spread" => Ok(cloth_spread()),
                 "cloth_rollout" => cloth_rollout(&req),
+                "cloth_two_plan" => cloth_two_plan(&req),
+                "cloth_two" => cloth_two(&req),
                 _ => Err(format!("unknown command {cmd:?}")),
             }
         });
@@ -399,12 +417,17 @@ fn init() -> Value {
         "hulls": hulls,
         "jaw_axis": x.to_array(),
         "open_m": OPEN_M,
+        "arm2_base": [ARM2_BASE_X, 0.0, 0.0],
         "scenes": scenes,
     })
 }
 
 fn fk(req: &Value) -> Res<Value> {
-    let arm = arm();
+    let arm = if req["arm"].as_u64() == Some(2) {
+        arm2()
+    } else {
+        arm()
+    };
     let q = joints(&req["q"], &arm)?;
     Ok(json!({
         "links": arm.link_frames(&q).iter().map(frame_json).collect::<Vec<_>>(),
@@ -1278,6 +1301,19 @@ struct ClothSim {
     /// Spreading moves offered by `cloth_spread`, and their simulated
     /// coverage once `cloth_rollout` has tried them.
     moves: Vec<(ClothMove, Option<f64>)>,
+    /// A two-handed move to play, from `cloth_two`.
+    script: Option<Scripted>,
+    /// Two-armed plans worked out by `cloth_two_plan`, for `cloth_two`.
+    two: Vec<TwoArmPlan>,
+}
+
+/// A two-handed move being played on the towel: from the towel as it was
+/// planned on, frame by frame, so it does what the plan simulated.
+struct Scripted {
+    script: TwoHandScript,
+    start: Cloth,
+    /// Next frame to step; `None` before the first.
+    frame: Option<usize>,
 }
 
 impl ClothSim {
@@ -1305,6 +1341,8 @@ impl ClothSim {
             owed: 0.0,
             still: 0,
             moves: Vec::new(),
+            script: None,
+            two: Vec::new(),
         };
         sim.copy_out();
         sim
@@ -1347,6 +1385,34 @@ impl ClothSim {
         }
         self.copy_out();
         self.cloth.pinched().map_or(-1, |i| i as i32)
+    }
+
+    /// Plays the two-handed move on to (not past) script frame `to`, at
+    /// most 30 frames a call; the frames left, or -1 when there is none.
+    fn script_to(&mut self, to: usize) -> i32 {
+        let Some(sc) = self.script.as_mut() else {
+            return -1;
+        };
+        let mut f = match sc.frame {
+            Some(f) => f,
+            None => {
+                self.cloth = sc.start.clone();
+                0
+            }
+        };
+        let end = sc.script.tips.len().min(to.saturating_add(1)).min(f + 30);
+        while f < end {
+            sc.script.step(&mut self.cloth, f);
+            f += 1;
+        }
+        sc.frame = Some(f);
+        let left = sc.script.tips.len() - f;
+        if left == 0 {
+            self.script = None;
+        }
+        self.still = 0;
+        self.copy_out();
+        left as i32
     }
 
     fn state(&self) -> Value {
@@ -1402,6 +1468,15 @@ pub extern "C" fn cloth_step(x: f64, y: f64, z: f64, closed: i32, dt: f64) -> i3
     CLOTH.with(|c| c.borrow_mut().step(DVec3::new(x, y, z), closed != 0, dt))
 }
 
+/// Raw step while a two-handed move plays: on to script frame `to` (the
+/// page's playback sample `j` is frame `2j + 1`), at most 30 frames a
+/// call. Returns the script frames left (0 once done), or -1 with none.
+#[no_mangle]
+pub extern "C" fn cloth_script_to(to: i32) -> i32 {
+    let to = usize::try_from(to).unwrap_or(0);
+    CLOTH.with(|c| c.borrow_mut().script_to(to))
+}
+
 /// The particle positions (f32 x, y, z) after the last [`cloth_step`].
 #[no_mangle]
 pub extern "C" fn cloth_ptr() -> *const f32 {
@@ -1417,6 +1492,12 @@ pub extern "C" fn cloth_len() -> usize {
 /// The arm's reach over the table for laying cloth (m).
 fn reachable(p: DVec3) -> bool {
     (0.3..0.75).contains(&p.x) && p.y.abs() < 0.35
+}
+
+/// Where both arms can lay cloth, holding it level from either side: off
+/// the first arm's base by 38 cm, where it can still turn its hand.
+fn reachable_by_both(p: DVec3) -> bool {
+    reachable(p) && p.x >= 0.38
 }
 
 /// Offers the spreading moves to try (`Cloth::spread_candidates`); the
@@ -1592,6 +1673,447 @@ fn cloth_plan(req: &Value) -> Res<Value> {
     })
 }
 
+/// Eased 0 to 1.
+fn ease(s: f64) -> f64 {
+    0.5 - 0.5 * (std::f64::consts::PI * s.clamp(0.0, 1.0)).cos()
+}
+
+/// A fingertip pose for the two-armed moves: tipped `tilt` from pointing
+/// down toward `toward` (+1: +x, the first arm; -1: -x, the second), the
+/// jaws closing in the x-z plane (the hand narrow along y).
+fn hand_pose(p: DVec3, toward: f64, tilt: f64) -> DAffine3 {
+    let z = DVec3::new(toward * tilt.sin(), 0.0, -tilt.cos());
+    let x = z.cross(DVec3::Y) * toward;
+    DAffine3 {
+        matrix3: DMat3::from_cols(x, z.cross(x), z),
+        translation: p,
+    }
+}
+
+/// The tilt a hand wants with its fingertips at `z`, `out` from its own
+/// base (horizontally): pointing down near the table, tipping over above
+/// 8 cm to point level at 22 cm and up, so each arm stays on its own side
+/// of what the two hold up; but pointing down within 35 cm of its base,
+/// where the wrist has no room to point level (level from 50 cm out).
+fn wanted_tilt(z: f64, out: f64) -> f64 {
+    let s = ((z - 0.08) / 0.14).clamp(0.0, 1.0) * ((out - 0.35) / 0.15).clamp(0.0, 1.0);
+    std::f64::consts::FRAC_PI_2 * s * s * (3.0 - 2.0 * s)
+}
+
+/// Joints following `arm`'s fingertips along `tips` from `q`, tilted as
+/// [`wanted_tilt`] asks where it can reach (less where it cannot, by at
+/// most 6° a sample), the hand free to turn about its own axis (up to 17°
+/// a sample: the pinch does not care) to keep the joints moving smoothly.
+/// `None` where they cannot follow on without a jump.
+fn track(arm: &SerialChain, q: &[f64], tips: &[DVec3], toward: f64) -> Option<Vec<Vec<f64>>> {
+    const STEP: f64 = 0.1;
+    const SPINS: [f64; 5] = [0.0, 0.15, -0.15, 0.3, -0.3];
+    let mut out = Vec::with_capacity(tips.len());
+    let mut seed = q.to_vec();
+    // start from the hand's tilt and turn as they are
+    let now = arm.end_effector(q).matrix3;
+    let mut tilt = (toward * now.z_axis.x).atan2(-now.z_axis.z).max(0.0);
+    let mut spin = {
+        let base = hand_pose(DVec3::ZERO, toward, tilt).matrix3;
+        let x = base.transpose() * now.x_axis;
+        x.y.atan2(x.x)
+    };
+    for &tip in tips {
+        let reach = (tip - arm.base.translation).truncate().length();
+        let want = wanted_tilt(tip.z, reach).clamp(tilt - STEP, tilt + STEP);
+        // the tilt wanted, else the nearest to it within a step of now,
+        // else any less
+        let mut tilts: Vec<f64> = (-4..=4)
+            .map(|i| (tilt + f64::from(i) * 0.25 * STEP).clamp(0.0, std::f64::consts::FRAC_PI_2))
+            .collect();
+        tilts.sort_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs()));
+        let lower = (tilt - STEP).max(0.0);
+        tilts.extend((1..=16).map(|i| lower * (1.0 - f64::from(i) / 16.0)));
+        let mut found = None;
+        'tilts: for t in tilts {
+            for ds in SPINS {
+                let pose = hand_pose(tip, toward, t) * DAffine3::from_rotation_z(spin + ds);
+                if let Ok(r) = arm.solve_pose_ik(pose, &seed, 100) {
+                    if r.position_error_m < 2e-3
+                        && r.orientation_error_rad < 2e-2
+                        && dist(&r.q, &seed) < 0.3
+                    {
+                        found = Some((r.q, t, spin + ds));
+                        break 'tilts;
+                    }
+                }
+            }
+        }
+        let (qk, tk, sk) = found?;
+        (tilt, spin) = (tk, sk);
+        seed = qk.clone();
+        out.push(qk);
+    }
+    Some(out)
+}
+
+/// Joint samples putting `arm`'s fingertips at each of `tips` in turn
+/// (see [`track`]), starting from `q`. The path is cut where the hand
+/// starts or stops holding (`free` is false while it holds); each stretch
+/// is followed from where the last ended if it can be, else from a fresh
+/// IK solution, the change of posture made in joint space over the free
+/// side of the cut: the cloth only feels where a holding hand is.
+fn tilted_path(
+    arm: &SerialChain,
+    q: &[f64],
+    tips: &[DVec3],
+    free: &[bool],
+    toward: f64,
+) -> Res<Vec<Vec<f64>>> {
+    const BRIDGE: usize = 20;
+    let mut out: Vec<Vec<f64>> = Vec::with_capacity(tips.len());
+    let mut start = 0;
+    while start < tips.len() {
+        let end = (start..tips.len())
+            .find(|&i| free[i] != free[start])
+            .unwrap_or(tips.len());
+        let part = &tips[start..end];
+        let last = out.last().cloned().unwrap_or_else(|| q.to_vec());
+        let mut rng = SplitMix64::new(start as u64 + 1);
+        let mut chosen = track(arm, &last, part, toward).map(|p| (p, false));
+        for k in 0..16 {
+            if chosen.is_some() {
+                break;
+            }
+            let seed: Vec<f64> = if k == 0 {
+                HOME.to_vec()
+            } else {
+                arm.joints
+                    .iter()
+                    .map(|j| rng.uniform(j.lower, j.upper))
+                    .collect()
+            };
+            for tilt in [wanted_tilt(part[0].z, 1.0), 0.0] {
+                let Ok(r) = arm.solve_pose_ik(hand_pose(part[0], toward, tilt), &seed, 300) else {
+                    continue;
+                };
+                if r.position_error_m < 1e-3 && r.orientation_error_rad < 1e-2 {
+                    if let Some(p) = track(arm, &r.q, part, toward) {
+                        chosen = Some((p, true));
+                        break;
+                    }
+                }
+            }
+        }
+        let (mut path, jumped) = chosen.ok_or_else(|| {
+            let p = part[0];
+            format!("cannot follow from ({:.2}, {:.2}, {:.2})", p.x, p.y, p.z)
+        })?;
+        if jumped {
+            if free[start] {
+                // ease from where it was into the new posture
+                let n = BRIDGE.min(path.len());
+                let to = path[n - 1].clone();
+                for (i, qi) in path.iter_mut().take(n).enumerate() {
+                    let s = ease((i + 1) as f64 / n as f64);
+                    *qi = last.iter().zip(&to).map(|(a, b)| a + (b - a) * s).collect();
+                }
+            } else {
+                // end the free stretch before in the new posture
+                let free_before = out.len() - (0..out.len()).rev().take_while(|&i| free[i]).count();
+                let n = BRIDGE.min(out.len() - free_before);
+                let j = out.len() - n;
+                let from = if j == 0 {
+                    q.to_vec()
+                } else {
+                    out[j - 1].clone()
+                };
+                let to = path[0].clone();
+                for (i, qi) in out[j..].iter_mut().enumerate() {
+                    let s = ease((i + 1) as f64 / (n + 1) as f64);
+                    *qi = from.iter().zip(&to).map(|(a, b)| a + (b - a) * s).collect();
+                }
+            }
+        }
+        out.append(&mut path);
+        start = end;
+    }
+    Ok(out)
+}
+
+/// One way to share the two-handed spread between the arms.
+struct TwoArmPlan {
+    script: TwoHandScript,
+    after: Cloth,
+    /// The script's hand that each arm is.
+    hand: [usize; 2],
+    /// Script frames sampled, every [`DT`].
+    frames: Vec<usize>,
+    /// Whether each script hand holds, per frame (and one past the end).
+    held: Vec<[bool; 2]>,
+    /// Each arm's joints at every sample.
+    paths: [Vec<Vec<f64>>; 2],
+    /// Each arm's joints on the way back to the ready pose.
+    home: [Vec<Vec<f64>>; 2],
+    /// Closest the arms come (m), on the way back too.
+    gap: f64,
+}
+
+/// Works out the two-handed spread of `cloth` (`Cloth::hang_and_lay`,
+/// simulated to the end) with arm `first` (0 or 1) lifting it first, and
+/// both arms' joints along it.
+fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoArmPlan> {
+    let arms = [arm(), arm2()];
+    // the first arm stands at -x and faces +x; the second the other way
+    let toward = [1.0, -1.0];
+    let hand = if first == 0 { [0, 1] } else { [1, 0] };
+    let mut tips = [DVec3::ZERO; 2];
+    for k in 0..2 {
+        tips[hand[k]] = arms[k].end_effector(q[k]).translation;
+    }
+    let (script, after) = cloth
+        .hang_and_lay(reachable_by_both, tips, -toward[first])
+        .ok_or("the flat towel would not fit in reach")?;
+    // samples every DT: script frame 2j + 1 is at (j + 1) DT
+    let step = (script.fps * DT).round().max(1.0) as usize;
+    let n = script.tips.len();
+    let frames: Vec<usize> = (step - 1..n).step_by(step).collect();
+    let mut held = vec![[false; 2]; n + 1];
+    for f in 0..=n {
+        if f > 0 {
+            held[f] = held[f - 1];
+        }
+        for (_, e) in script.events.iter().filter(|(g, _)| *g == f) {
+            match *e {
+                HandEvent::Grasp { hand, .. } => held[f][hand] = true,
+                HandEvent::Release { hand } => held[f][hand] = false,
+            }
+        }
+    }
+    let mut paths: [Vec<Vec<f64>>; 2] = [Vec::new(), Vec::new()];
+    for k in 0..2 {
+        let h = hand[k];
+        let along: Vec<DVec3> = frames.iter().map(|&f| script.tips[f][h]).collect();
+        let free: Vec<bool> = frames
+            .iter()
+            .map(|&f| !held[f][h] && !held[(f + 1).min(n)][h])
+            .collect();
+        paths[k] = tilted_path(&arms[k], q[k], &along, &free, toward[k])
+            .map_err(|e| format!("arm {}: {e}", k + 1))?;
+    }
+    let gap_along = |a: &[Vec<f64>], b: &[Vec<f64>]| {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| arms[0].gap_to(x, &arms[1], y))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let gap = gap_along(&paths[0], &paths[1]);
+    // back to the ready pose: up 12 cm, then home together or one after
+    // the other, whichever keeps them further apart
+    let mut up: [Vec<Vec<f64>>; 2] = [Vec::new(), Vec::new()];
+    for k in 0..2 {
+        let end = paths[k].last().cloned().unwrap_or_else(|| q[k].to_vec());
+        let at = arms[k].end_effector(&end).translation;
+        let rise: Vec<DVec3> = (1..=24)
+            .map(|i| at + DVec3::Z * (0.12 * ease(f64::from(i) / 24.0)))
+            .collect();
+        up[k] = track(&arms[k], &end, &rise, toward[k]).unwrap_or_else(|| vec![end; 24]);
+    }
+    let raised = [up[0].last().unwrap().clone(), up[1].last().unwrap().clone()];
+    // both take as long as the further needs, at most 1 rad/s per joint
+    let secs = raised
+        .iter()
+        .map(|r| {
+            r.iter()
+                .zip(HOME)
+                .map(|(a, b)| (a - b).abs())
+                .fold(1.5, f64::max)
+        })
+        .fold(1.5, f64::max);
+    let together = [
+        lerp_q(&raised[0], &HOME, secs),
+        lerp_q(&raised[1], &HOME, secs),
+    ];
+    let n = together[0].len();
+    // arm k goes home while the other waits raised, then the other
+    let after_other = |k: usize| -> [Vec<Vec<f64>>; 2] {
+        let mut out: [Vec<Vec<f64>>; 2] = [Vec::new(), Vec::new()];
+        out[k] = together[k]
+            .iter()
+            .cloned()
+            .chain(std::iter::repeat_n(HOME.to_vec(), n))
+            .collect();
+        out[1 - k] = std::iter::repeat_n(raised[1 - k].clone(), n)
+            .chain(together[1 - k].iter().cloned())
+            .collect();
+        out
+    };
+    let mut home = [together.clone(), after_other(0), after_other(1)]
+        .into_iter()
+        .max_by(|a, b| gap_along(&a[0], &a[1]).total_cmp(&gap_along(&b[0], &b[1])))
+        .expect("three ways");
+    for k in 0..2 {
+        let mut h = std::mem::take(&mut up[k]);
+        h.append(&mut home[k]);
+        home[k] = h;
+    }
+    let gap = gap.min(gap_along(&home[0], &home[1]));
+    Ok(TwoArmPlan {
+        script,
+        after,
+        hand,
+        frames,
+        held,
+        paths,
+        home,
+        gap,
+    })
+}
+
+/// Works out the two-armed spread with arm `first` (0 or 1) lifting first
+/// and keeps it for `cloth_two` (the first, 0, starts afresh): one call
+/// each, so the page can show progress.
+fn cloth_two_plan(req: &Value) -> Res<Value> {
+    let q = joints(&req["q"], &arm())?;
+    let q2 = joints(&req["q2"], &arm2())?;
+    let first = usize::from(req["first"].as_u64() == Some(1));
+    CLOTH.with(|c| {
+        let mut sim = c.borrow_mut();
+        if first == 0 {
+            sim.two.clear();
+        }
+        let plan = two_arm_plan(&sim.cloth, [&q, &q2], first);
+        let reply = match &plan {
+            Ok(p) => json!({ "predicted": p.after.coverage(), "arm_gap": finite(p.gap) }),
+            Err(e) => json!({ "failed": e }),
+        };
+        if let Ok(p) = plan {
+            sim.two.push(p);
+        }
+        Ok(reply)
+    })
+}
+
+/// Plans the two-handed spread for both arms: fingertip paths by IK at
+/// every sample, the jaws closing on the particles the script catches.
+/// Plans it with each arm lifting first and keeps the one that leaves the
+/// towel flatter with the arms at least 1 cm apart, a point of coverage
+/// traded for up to 5 cm more clearance (else the clearer);
+/// refuses if they would touch. The towel then plays the script through
+/// [`cloth_script_to`].
+fn cloth_two(req: &Value) -> Res<Value> {
+    const CLEAR_M: f64 = 0.01;
+    let q = joints(&req["q"], &arm())?;
+    let q2 = joints(&req["q2"], &arm2())?;
+    CLOTH.with(|c| {
+        let mut sim = c.borrow_mut();
+        let before = sim.cloth.coverage();
+        // either arm may lift first: simulate both (unless cloth_two_plan
+        // has), keep the flatter of those that keep the arms 1 cm apart
+        // (else the clearer)
+        let mut plans = std::mem::take(&mut sim.two);
+        let mut failed = None;
+        if plans.is_empty() {
+            for first in [0, 1] {
+                match two_arm_plan(&sim.cloth, [&q, &q2], first) {
+                    Ok(p) => plans.push(p),
+                    Err(e) => failed = failed.or(Some(e)),
+                }
+            }
+        }
+        let tried = plans.len();
+        let score = |p: &TwoArmPlan| {
+            if p.gap >= CLEAR_M {
+                // a point of coverage is worth up to 5 cm more clearance
+                1.0 + p.after.coverage() + 0.2 * p.gap.min(0.05)
+            } else {
+                p.gap
+            }
+        };
+        let p = plans
+            .into_iter()
+            .max_by(|a, b| score(a).total_cmp(&score(b)))
+            .ok_or_else(|| failed.unwrap_or_else(|| "neither way round works".into()))?;
+        if p.gap <= 0.0 {
+            return Err(format!(
+                "the arms would touch ({:.0} mm) either way round: not done",
+                -1e3 * p.gap
+            ));
+        }
+        let n = p.script.tips.len();
+        // jaw openings: shut while holding, closing over 8 frames before
+        let opening = |f: usize, h: usize| -> f64 {
+            if p.held[f][h] {
+                return 0.0;
+            }
+            let soon = (f..(f + 8).min(n + 1)).find(|&g| p.held[g][h]);
+            soon.map_or(PINCH_OPEN_M, |g| PINCH_OPEN_M * (g - f) as f64 / 8.0)
+        };
+        let [pa, pb] = &p.paths;
+        let [ha, hb] = p.hand;
+        let mut segs = vec![json!({
+            "label": "turn both hands",
+            "q": lerp_q(&q, &pa[0], 0.8),
+            "q2": lerp_q(&q2, &pb[0], 0.8),
+            "opening": [OPEN_M, PINCH_OPEN_M],
+            "opening2": [OPEN_M, PINCH_OPEN_M],
+        })];
+        for (k, (f0, label)) in p.script.phases.iter().enumerate() {
+            let f1 = p.script.phases.get(k + 1).map_or(n, |x| x.0);
+            let idx: Vec<usize> = (0..p.frames.len())
+                .filter(|&j| (*f0..f1).contains(&p.frames[j]))
+                .collect();
+            if idx.is_empty() {
+                continue;
+            }
+            let o: Vec<f64> = idx.iter().map(|&j| opening(p.frames[j], ha)).collect();
+            let o2: Vec<f64> = idx.iter().map(|&j| opening(p.frames[j], hb)).collect();
+            segs.push(json!({
+                "label": label,
+                "q": idx.iter().map(|&j| &pa[j]).collect::<Vec<_>>(),
+                "q2": idx.iter().map(|&j| &pb[j]).collect::<Vec<_>>(),
+                "opening": [o[0], *o.last().unwrap_or(&0.0)],
+                "opening2": [o2[0], *o2.last().unwrap_or(&0.0)],
+                "o": o,
+                "o2": o2,
+            }));
+        }
+        let caught: Vec<Value> = p
+            .script
+            .events
+            .iter()
+            .filter_map(|(f, e)| match *e {
+                HandEvent::Grasp { hand, particle } => Some(json!({
+                    "arm": if hand == ha { 1 } else { 2 },
+                    "particle": particle,
+                    "s": *f as f64 / p.script.fps,
+                })),
+                HandEvent::Release { .. } => None,
+            })
+            .collect();
+        segs.push(json!({
+            "label": "back to the ready pose",
+            "q": p.home[0],
+            "q2": p.home[1],
+            "opening": [PINCH_OPEN_M, OPEN_M],
+            "opening2": [PINCH_OPEN_M, OPEN_M],
+        }));
+        let reply = json!({
+            "label": "spread with two hands",
+            "segments": segs,
+            "before": before,
+            "predicted": p.after.coverage(),
+            "caught": caught,
+            "first": if ha == 0 { 1 } else { 2 },
+            "tried": tried,
+            "arm_gap": finite(p.gap),
+            "duration_s": p.script.duration(),
+        });
+        let start = sim.cloth.clone();
+        sim.script = Some(Scripted {
+            script: p.script,
+            start,
+            frame: None,
+        });
+        Ok(reply)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1687,6 +2209,65 @@ mod tests {
             cloth_step(0.0, 0.0, 1.0, 0, DT);
         }
         pinched
+    }
+
+    #[test]
+    fn two_arms_spread_a_crumpled_towel() {
+        let call = |r: Value| -> Value {
+            let v: Value = serde_json::from_str(&handle(&r.to_string())).unwrap();
+            assert!(v.get("error").is_none(), "{r}: {v}");
+            v
+        };
+        call(json!({"cmd": "cloth_reset"}));
+        assert!(play_cloth(&call(
+            json!({"cmd": "cloth_plan", "kind": "crumple", "q": HOME})
+        )));
+        let crumpled = call(json!({"cmd": "cloth_state"}))["coverage"]
+            .as_f64()
+            .unwrap();
+        let t = std::time::Instant::now();
+        let plan = call(json!({"cmd": "cloth_two", "q": HOME, "q2": HOME}));
+        eprintln!("two-handed plan in {:.1} s", t.elapsed().as_secs_f64());
+        let predicted = plan["predicted"].as_f64().unwrap();
+        assert!(predicted > 0.85, "{crumpled} -> {predicted}");
+        assert_eq!(plan["caught"].as_array().unwrap().len(), 3);
+        assert!(plan["arm_gap"].as_f64().unwrap() > 0.0, "the arms touch");
+        // each arm catches the cloth
+        for k in [1, 2] {
+            assert!(plan["caught"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["arm"] == k));
+        }
+        // every joint path is smooth (IK stayed on one branch)
+        let (a, b) = (arm(), arm2());
+        for seg in plan["segments"].as_array().unwrap() {
+            for (key, arm) in [("q", &a), ("q2", &b)] {
+                let qs: Vec<Vec<f64>> = seg[key]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|q| floats(q).unwrap())
+                    .collect();
+                for w in qs.windows(2) {
+                    assert!(dist(&w[0], &w[1]) < 0.35, "{} {key}: a jump", seg["label"]);
+                }
+                assert!(qs.iter().all(|q| q.len() == arm.dof()));
+            }
+        }
+        // the towel plays the script and ends where the plan said
+        let n = CLOTH.with(|c| c.borrow().script.as_ref().unwrap().script.tips.len());
+        assert_eq!(cloth_script_to(0), i32::try_from(n - 1).unwrap());
+        let mut to = 0;
+        while cloth_script_to(to) > 0 {
+            to += 2;
+        }
+        assert_eq!(cloth_script_to(i32::MAX), -1);
+        let got = call(json!({"cmd": "cloth_state"}))["coverage"]
+            .as_f64()
+            .unwrap();
+        assert!((got - predicted).abs() < 1e-9, "{got} vs {predicted}");
     }
 
     #[test]

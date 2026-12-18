@@ -476,6 +476,18 @@ impl SerialChain {
         }
     }
 
+    /// Closest gap (m) between this arm at `q` and `other` at `q_other`
+    /// (two arms sharing a workspace): over every pair of their collision
+    /// bodies; negative when they overlap.
+    #[must_use]
+    pub fn gap_to(&self, q: &[f64], other: &SerialChain, q_other: &[f64]) -> f64 {
+        let theirs = other.bodies(q_other);
+        self.bodies(q)
+            .iter()
+            .flat_map(|a| theirs.iter().map(move |b| a.gap(b)))
+            .fold(f64::INFINITY, f64::min)
+    }
+
     /// Self-collision clearance (m) at `q`: over
     /// [`Self::self_collision_pairs`], half the gap between the two bodies.
     /// Halved so that, like the scene clearance, it shrinks by at most `d`
@@ -970,6 +982,31 @@ mod tests {
                     assert!(inside <= 1e-9, "{inside}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn two_arms_gap_shrinks_as_their_bases_close() {
+        let a = crate::tuning::panda();
+        let mut b = a.clone();
+        let q = a
+            .joints
+            .iter()
+            .map(|j| 0.5 * (j.lower + j.upper))
+            .collect::<Vec<_>>();
+        let mut gap = |x: f64| {
+            b.base = DAffine3::from_translation(DVec3::new(x, 0.0, 0.0));
+            (a.gap_to(&q, &b, &q), b.gap_to(&q, &a, &q))
+        };
+        let (far, near, same) = (gap(2.0), gap(0.5), gap(0.0));
+        assert!(
+            far.0 > near.0 && near.0 > same.0,
+            "{far:?} {near:?} {same:?}"
+        );
+        assert!(same.0 < 0.0, "an arm overlaps its copy: {same:?}");
+        // symmetric
+        for (x, y) in [far, near, same] {
+            assert!((x - y).abs() < 1e-12);
         }
     }
 

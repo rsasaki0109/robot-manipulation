@@ -116,7 +116,8 @@ const hullGeometry = INIT.hulls.map((h) => {
 });
 
 class Arm {
-  constructor(materials, { shadows = true } = {}) {
+  constructor(materials, { shadows = true, which = 1 } = {}) {
+    this.which = which;
     this.links = [];
     this.fingers = [];
     this.group = new THREE.Group();
@@ -140,7 +141,7 @@ class Arm {
   }
 
   set(q, opening = this.opening) {
-    const fk = call({ cmd: 'fk', q });
+    const fk = call({ cmd: 'fk', q, arm: this.which });
     fk.links.forEach((f, i) => {
       if (this.links[i]) {
         this.links[i].matrix.copy(frameMatrix(f));
@@ -162,6 +163,11 @@ const linkMat = new THREE.MeshStandardMaterial({ color: 0xe8ebef, roughness: 0.4
 const darkMat = new THREE.MeshStandardMaterial({ color: 0x3a4048, roughness: 0.5, metalness: 0.2, flatShading: true });
 const arm = new Arm((h) => (h.name.includes('hand') || h.link === 7 ? darkMat : linkMat));
 arm.set(HOME);
+
+// the second arm, across the table (Cloth tab only)
+const arm2 = new Arm((h) => (h.name.includes('hand') || h.link === 7 ? darkMat : linkMat), { which: 2 });
+arm2.set(HOME);
+arm2.visible = false;
 
 const ghostMat = new THREE.MeshStandardMaterial({ color: 0x3fb950, transparent: true, opacity: 0.28,
   depthWrite: false, flatShading: true });
@@ -237,7 +243,8 @@ function stepPlayback(dt) {
 
 function applySample(s, i, obj) {
   const k = s.q.length > 1 ? (i + 1) / s.q.length : 1;
-  arm.set(s.q[i], s.opening[0] + (s.opening[1] - s.opening[0]) * k);
+  arm.set(s.q[i], s.o ? s.o[i] : s.opening[0] + (s.opening[1] - s.opening[0]) * k);
+  if (s.q2) arm2.set(s.q2[i], s.o2 ? s.o2[i] : s.opening2[0] + (s.opening2[1] - s.opening2[0]) * k);
   if (obj && s.object && s.object[i]) {
     const o = s.object[i];
     obj.position.set(o[0], o[1], o[2]);
@@ -266,13 +273,13 @@ function boxOf(m) {
 const isTable = (b) => b.max[2] <= 0.0001 && b.max[0] - b.min[0] > 0.5;
 
 // table legs (drawn only)
-function tableLegs() {
+function tableLegs(box = TABLE) {
   const g = new THREE.Group();
-  for (const x of [TABLE.min[0] + 0.05, TABLE.max[0] - 0.05])
-    for (const y of [TABLE.min[1] + 0.05, TABLE.max[1] - 0.05]) {
+  for (const x of [box.min[0] + 0.05, box.max[0] - 0.05])
+    for (const y of [box.min[1] + 0.05, box.max[1] - 0.05]) {
       const leg = new THREE.Mesh(unitBox, tableMat);
-      leg.scale.set(0.05, 0.05, TABLE.min[2] - FLOOR_Z);
-      leg.position.set(x, y, (TABLE.min[2] + FLOOR_Z) / 2);
+      leg.scale.set(0.05, 0.05, box.min[2] - FLOOR_Z);
+      leg.position.set(x, y, (box.min[2] + FLOOR_Z) / 2);
       leg.castShadow = true;
       g.add(leg);
     }
@@ -825,8 +832,12 @@ const modes = {};
   const group = new THREE.Group();
   scene.add(group);
   group.visible = false;
-  const table = boxMesh(TABLE, tableMat, false);
-  group.add(table, tableLegs());
+  // a shorter table, with the second arm's pedestal past its far end
+  const CLOTH_TABLE = { min: [TABLE.min[0], -0.55, TABLE.min[2]], max: [INIT.arm2_base[0] - 0.16, 0.55, TABLE.max[2]] };
+  const table = boxMesh(CLOTH_TABLE, tableMat, false);
+  const pedestal2 = pedestal.clone();
+  pedestal2.position.set(INIT.arm2_base[0], INIT.arm2_base[1], FLOOR_Z / 2);
+  group.add(table, tableLegs(CLOTH_TABLE), pedestal2);
 
   // a canvas texture per material
   function clothMap(paint) {
@@ -892,11 +903,27 @@ const modes = {};
   let pickAt = null;
   let pinchedOnce = false;
 
+  // a two-armed move playing: the towel follows its script, from its
+  // second segment (the first turns the hands)
+  let scripted = false;
   /** Steps the towel `dt` seconds with the fingertips where the arm has them. */
   function pull(dt) {
+    if (scripted) {
+      // in step with the arms: their sample j is the script's frame 2j + 1
+      if (playing && playing.seg >= 1) {
+        let j = Math.floor(playing.t);
+        for (let k = 1; k < playing.seg; k++) j += playing.segments[k].q.length;
+        if (wasm.cloth_script_to(2 * j + 1) <= 0) scripted = false;
+        show();
+      }
+      return;
+    }
     const t = new THREE.Vector3().setFromMatrixPosition(arm.tool);
     const p = wasm.cloth_step(t.x, t.y, t.z, arm.opening < 0.012 ? 1 : 0, dt);
     if (p >= 0) pinchedOnce = true;
+    show();
+  }
+  function show() {
     const src = new Float32Array(wasm.memory.buffer, wasm.cloth_ptr(), wasm.cloth_len());
     const pos = towel.geometry.attributes.position;
     pos.array.set(src);
@@ -1057,6 +1084,47 @@ const modes = {};
     }
     setBusy(false);
   }
+  async function twoArms() {
+    setBusy(true);
+    try {
+      const t0 = performance.now();
+      for (const first of [0, 1]) {
+        statusEl.textContent = `looking ahead: simulating the whole move with arm ${first + 1} lifting first…`;
+        await nextFrame();
+        await nextFrame();
+        const p = call({ cmd: 'cloth_two_plan', q: arm.q, q2: arm2.q, first });
+        log(p.failed ? `arm ${first + 1} first: ${p.failed}`
+          : `arm ${first + 1} first: predicted ${pct(p.predicted)}, arms ${cm(p.arm_gap)} apart at the closest`, p.failed || p.arm_gap < 0.01 ? 'bad' : '');
+      }
+      const r = call({ cmd: 'cloth_two', q: arm.q, q2: arm2.q });
+      const ms = performance.now() - t0;
+      log(`two arms: ${r.tried} ways simulated in ${(ms / 1000).toFixed(1)} s; arm ${r.first} lifts first; predicted ${pct(r.before)} → ${pct(r.predicted)}`, 'ok');
+      scripted = true;
+      await play(r.segments);
+      // whatever the arms ran ahead of (a slow frame), play out now
+      while (scripted && wasm.cloth_script_to(2 ** 30) > 0);
+      scripted = false;
+      show();
+      statusEl.textContent = 'settling…';
+      await settle();
+      statusEl.textContent = '';
+      const s = call({ cmd: 'cloth_state' });
+      stats([
+        ['action', 'spread with two arms'],
+        ['look-ahead', `${r.tried} ways (either arm first) simulated to the end in ${(ms / 1000).toFixed(1)} s`],
+        ['predicted', `${pct(r.before)} → ${pct(r.predicted)}`],
+        ['got', `${pct(s.coverage)} of its flat area`],
+        ['arms', `arm ${r.first} lifts first; ${cm(r.arm_gap)} apart at the closest (collision capsules)`],
+        ['move', `${r.duration_s.toFixed(1)} s, three catches: highest point, lowest point, the corner beside it`],
+      ]);
+    } catch (err) {
+      scripted = false;
+      log(err.message, 'bad');
+      statusEl.textContent = err.message;
+    }
+    setBusy(false);
+  }
+  $('ctwo').onclick = () => twoArms();
   $('cspread').onclick = () => spread(1);
   $('cflat').onclick = () => spread(6);
 
@@ -1074,11 +1142,13 @@ const modes = {};
   modes.cloth = {
     enter() {
       group.visible = true;
+      arm2.visible = true;
       select(null);
       if (!towel) newTowel();
     },
     leave() {
       group.visible = false;
+      arm2.visible = false;
       pickAt = null;
       pickDot.visible = placeRing.visible = false;
     },
@@ -1111,7 +1181,7 @@ const VIEWS = {
   plan: { pos: [1.75, -1.45, 1.15], target: [0.4, 0, 0.25] },
   pick: { pos: [1.5, -1.2, 0.95], target: [0.5, 0, 0.12] },
   active: { pos: [1.3, 0.62, 0.72], target: [0.48, 0, 0.04] },
-  cloth: { pos: [1.45, -0.95, 0.95], target: [0.42, 0, 0.12] },
+  cloth: { pos: [1.55, -1.25, 1.15], target: [0.52, 0, 0.18] },
 };
 function setView(m) {
   camera.position.set(...VIEWS[m].pos);

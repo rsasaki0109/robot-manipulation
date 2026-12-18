@@ -906,6 +906,28 @@ impl Recorder {
         }
     }
 
+    /// Fingertip `hand` closes in on particle `k` from `side` of it: to
+    /// the particle's height first (where it is), then level to `side` off
+    /// it, then onto it, all servoed on where the particle is.
+    fn approach(&mut self, hand: usize, k: usize, side: DVec3, secs: f64) {
+        let from = self.tips[hand];
+        let n = self.frames(0.35 * secs);
+        for i in 1..=n {
+            let mut t = self.tips;
+            let z = self.cloth.positions[k].z + side.z;
+            t[hand] = from.lerp(DVec3::new(from.x, from.y, z), ease(i as f64 / n as f64));
+            self.push(t);
+        }
+        let from = self.tips[hand];
+        let n = self.frames(0.35 * secs);
+        for i in 1..=n {
+            let mut t = self.tips;
+            t[hand] = from.lerp(self.cloth.positions[k] + side, ease(i as f64 / n as f64));
+            self.push(t);
+        }
+        self.servo(hand, k, 0.3 * secs);
+    }
+
     fn event(&mut self, e: HandEvent) {
         let f = self.script.tips.len();
         self.script.events.push((f, e));
@@ -917,6 +939,9 @@ impl Recorder {
         }
     }
 }
+
+/// How far off a particle a gripper comes in from its own side (m).
+const HAND_CLEAR_M: f64 = 0.1;
 
 fn ease(s: f64) -> f64 {
     0.5 - 0.5 * (std::f64::consts::PI * s.clamp(0.0, 1.0)).cos()
@@ -931,6 +956,13 @@ impl Cloth {
     /// as a curtain, which they lay on the table drawing back, like a
     /// tablecloth.
     ///
+    /// The two grippers belong to arms facing each other across x: gripper
+    /// 0 works from the `side` of x (−1: from −x), gripper 1 from the
+    /// other; each comes in on a hanging point from its own side, the two
+    /// hold the cloth apart along x, and the edge is laid along x with
+    /// each gripper at its own end where the flat cloth then fits `keep`
+    /// (else across).
+    ///
     /// The second catch goes for a corner by the grid's own numbering: it
     /// stands for a corner detector the real thing would need. The flat
     /// place is the nearest that fits `keep` (the arms' reach) around the
@@ -942,7 +974,9 @@ impl Cloth {
         &self,
         keep: impl Fn(DVec3) -> bool,
         tips: [DVec3; 2],
+        side: f64,
     ) -> Option<(TwoHandScript, Cloth)> {
+        let s0 = if side < 0.0 { -1.0 } else { 1.0 };
         let mut r = Recorder {
             cloth: self.clone(),
             script: TwoHandScript {
@@ -985,25 +1019,29 @@ impl Cloth {
             particle: top,
         });
         r.phase("lift it and let it hang");
-        let z = (reach(top) + 0.1).min(0.65);
-        let hold = DVec3::new(centre.x, centre.y - 0.05, z);
+        let z = (reach(top) + 0.2).min(0.7);
+        let hold = DVec3::new(centre.x + s0 * 0.08, centre.y, z);
         r.go([hold, r.tips[1]], 1.5);
         r.go([hold, r.tips[1]], 1.0);
 
-        // 2. the other hand takes the lowest point; the first lets go
+        // 2. the other hand takes the lowest point, from its own side;
+        // the two hold it apart along x, and the first lets go
         r.phase("catch the lowest point");
         let low = lowest(&r.cloth)?;
-        r.servo(1, low, 1.2);
+        r.approach(1, low, DVec3::X * (-s0 * HAND_CLEAR_M), 1.6);
         r.event(HandEvent::Grasp {
             hand: 1,
             particle: low,
         });
         r.phase("hang it from there");
-        let za = (reach(low) + 0.1).min(0.65);
-        let hold1 = DVec3::new(centre.x, centre.y + 0.05, za);
-        r.go([hold, hold1], 1.2);
+        // apart, but not further than the cloth between them reaches
+        let apart = (0.9 * flat(top).distance(flat(low))).min(0.22);
+        let beside = hold - DVec3::X * (s0 * apart);
+        r.go([hold, beside], 1.2);
         r.event(HandEvent::Release { hand: 0 });
-        r.go([hold + DVec3::new(0.0, -0.1, 0.0), hold1], 1.2);
+        let za = (reach(low) + 0.2).min(0.7);
+        let hold1 = DVec3::new(centre.x - s0 * 0.05, centre.y, za);
+        r.go([hold + DVec3::X * (s0 * 0.1), hold1], 1.2);
 
         // 3. the first hand takes a corner next to the one hanging
         r.phase("catch a corner beside it");
@@ -1016,7 +1054,7 @@ impl Cloth {
         let mut best: Option<Recorder> = None;
         for b in beside.into_iter().filter(|&k| k != low) {
             let mut r = r.clone();
-            if self.finish_lay(&mut r, &keep, low, b).is_none() {
+            if self.finish_lay(&mut r, &keep, low, b, s0).is_none() {
                 continue;
             }
             if best
@@ -1029,14 +1067,16 @@ impl Cloth {
         best.map(|r| (r.script, r.cloth))
     }
 
-    /// Steps 3 to 5 of [`Cloth::hang_and_lay`]: gripper 0 catches corner
-    /// `b` of the cloth hanging from `low`, and the two lay it.
+    /// Steps 3 to 5 of [`Cloth::hang_and_lay`]: gripper 0 (from the `s0`
+    /// side) catches corner `b` of the cloth hanging from `low`, and the
+    /// two lay it.
     fn finish_lay(
         &self,
         r: &mut Recorder,
         keep: &impl Fn(DVec3) -> bool,
         low: usize,
         b: usize,
+        s0: f64,
     ) -> Option<()> {
         let n = self.positions.len();
         let flat = |k: usize| {
@@ -1046,43 +1086,57 @@ impl Cloth {
             )
         };
         let centre = self.positions.iter().copied().sum::<DVec3>() / n as f64;
-        r.servo(0, b, 1.5);
+        r.approach(0, b, DVec3::X * (s0 * HAND_CLEAR_M), 1.8);
         r.event(HandEvent::Grasp {
             hand: 0,
             particle: b,
         });
 
-        // 4. where it goes flat: the held edge nearest, the rest beyond
+        // 4. where it goes flat: the held edge nearest, the rest beyond;
+        // the edge along x, each arm at its own end, if that fits in
+        // `keep`, else across
         let (fa, fb) = (flat(low), flat(b));
         let along = (fb - fa).normalize_or_zero();
         let perp = DVec2::new(-along.y, along.x);
         let width = fa.distance(fb);
-        let side_y = if r.cloth.positions[b].y >= r.cloth.positions[low].y {
-            1.0
-        } else {
-            -1.0
-        };
-        let local = |k: usize| {
-            let d = flat(k) - fa;
-            DVec2::new(d.dot(perp).abs(), side_y * d.dot(along))
-        };
-        let depth = (0..n).map(|k| local(k).x).fold(0.0, f64::max);
-        let mid = DVec2::new(0.5 * depth, 0.5 * side_y * width);
+        let depth = (0..n)
+            .map(|k| (flat(k) - fa).dot(perp).abs())
+            .fold(0.0, f64::max);
         let floor = self.ground_z + 0.5 * self.thickness_m;
-        let place = |o: DVec2, k: usize| (o + local(k) - mid).extend(floor);
-        let mut offsets: Vec<DVec2> = (-12..=12)
-            .flat_map(|i| (-12..=12).map(move |j| DVec2::new(f64::from(i), f64::from(j)) * 0.025))
+        let across = if r.cloth.positions[b].y >= r.cloth.positions[low].y {
+            DVec3::Y
+        } else {
+            -DVec3::Y
+        };
+        let mut offsets: Vec<DVec2> = (-20..=20)
+            .flat_map(|i| (-20..=20).map(move |j| DVec2::new(f64::from(i), f64::from(j)) * 0.025))
             .collect();
         offsets.sort_by(|p, q| p.length().total_cmp(&q.length()));
-        let o = offsets
+        // (edge, depth) directions: b goes to the edge end, the rest of
+        // the sheet toward the depth side
+        let (o, edge, deep) = [(DVec3::X * s0, DVec3::Y), (across, DVec3::X)]
             .into_iter()
-            .map(|d| centre.truncate() + d)
-            .find(|o| (0..n).all(|k| keep(place(*o, k))))?;
-        let places = [place(o, b), place(o, low)].map(|p| p + DVec3::Z * 0.002);
+            .find_map(|(edge, deep)| {
+                let place = |o: DVec3, k: usize| {
+                    let d = flat(k) - fa;
+                    o + edge * (d.dot(along) - 0.5 * width)
+                        + deep * (d.dot(perp).abs() - 0.5 * depth)
+                };
+                offsets
+                    .iter()
+                    .map(|d| DVec3::new(centre.x + d.x, centre.y + d.y, floor))
+                    .find(|o| (0..n).all(|k| keep(place(*o, k))))
+                    .map(|o| (o, edge, deep))
+            })?;
+        let place = |k: usize| {
+            let d = flat(k) - fa;
+            o + edge * (d.dot(along) - 0.5 * width) + deep * (d.dot(perp).abs() - 0.5 * depth)
+        };
+        let places = [place(b), place(low)].map(|p| p + DVec3::Z * 0.002);
 
         // 5. hold it up as a curtain over the far side, and lay it
         r.phase("hold it up as a curtain");
-        let up = DVec3::new(depth, 0.0, depth + 0.04);
+        let up = deep * depth + DVec3::Z * (depth + 0.04);
         let curtain = places.map(|p| p + up);
         r.go(curtain, 1.5);
         r.go(curtain, 0.8);
@@ -1593,7 +1647,13 @@ mod tests {
         let crumpled = c.coverage();
         assert!(crumpled < 0.6, "not crumpled: {crumpled}");
         let tips = [DVec3::new(0.4, -0.2, 0.3), DVec3::new(0.4, 0.2, 0.3)];
-        let (script, after) = c.hang_and_lay(keep, tips).expect("a place fits");
+        // either arm may lift first: both lays help, the better spreads it
+        let (script, after) = [-1.0, 1.0]
+            .map(|side| c.hang_and_lay(keep, tips, side).expect("a place fits"))
+            .into_iter()
+            .inspect(|(_, a)| assert!(a.coverage() > crumpled + 0.1, "{}", a.coverage()))
+            .max_by(|a, b| a.1.coverage().total_cmp(&b.1.coverage()))
+            .unwrap();
         assert!(after.coverage() > 0.9, "{crumpled} -> {}", after.coverage());
         // the script replays to the same cloth
         let mut again = c.clone();

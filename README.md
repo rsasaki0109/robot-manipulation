@@ -100,6 +100,39 @@ server behind it.
   a few points; a crumpled towel only from about 62% to 73%, since one
   gripper cannot reach a layer tucked under another). Only the pinch
   touches the towel: the rest of the gripper and the arm pass through it.
+- **Two arms**: *Spread with two arms* brings in a second Panda across the
+  table for what one gripper cannot do: `Cloth::hang_and_lay` lifts the
+  towel by its highest point, catches the lowest point of what hangs (a
+  corner, or near one) with the other hand, catches the corner beside it,
+  holds that edge up as a curtain and lays it drawing back, like a
+  tablecloth. Where the flat towel fits, that edge is held along the line
+  between the two arms, each hand at its own end. The whole move is
+  simulated before either arm moves, with each arm lifting first; the
+  page does the flatter of the two whose arms stay at least 1 cm apart
+  (collision capsules, checked at every sample, `SerialChain::gap_to`),
+  and refuses if the arms would touch either way. The hands come at a
+  hanging cloth level from their own side; where an arm cannot follow its
+  fingertips smoothly while holding nothing, it re-poses in joint space
+  (the cloth only feels a holding hand). The corner catch uses the
+  cloth's own grid numbering: it stands in for the corner detector a real
+  robot would need.
+
+| 24 random crumples (52% of the flat area on average), simulated | mean | ≥ 90% |
+|---|---|---|
+| one arm: `choose_spread`, up to 6 moves | 71% | 0 of 24 |
+| two arms, arm 1 lifting first | 93% | 20 of 24 |
+| two arms, the better of either arm first (what the page does) | 96% | 24 of 24 (worst 94%) |
+
+  Planning both takes about 7–11 s in the browser. On 22 crumples of
+  every material run through the page's planner, 19 were done (towels:
+  10 of 10, 96.5% on average); 2 were refused because the arms would
+  have touched (a napkin, a scarf) and on 1 felt an arm could not follow
+  its hand. Joint paths are smooth (under 0.3 rad between samples) but
+  are not yet retimed to the Panda's joint speed limits.
+
+<p align="center">
+  <img src="docs/two-arms.gif" alt="Two Pandas across a table: one lifts a crumpled towel by its highest point, the other catches its lowest corner, the first catches the corner beside it, they hold the edge up as a curtain and lay it flat on the table" width="540">
+</p>
 
 <p align="center">
   <img src="docs/web-cloth.png" alt="The Cloth tab: the Panda has pinched a corner of a white towel with blue bands and is lifting it to fold it onto the opposite corner, marked by a blue ring" width="900">

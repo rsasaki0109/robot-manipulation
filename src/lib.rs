@@ -27,7 +27,10 @@
 //!   torque while lifting).
 //! - [`Cloth`] is a towel simulated with XPBD for pinch-and-fold
 //!   manipulation, and [`Cloth::choose_spread`] spreads it out again by
-//!   trying candidate pulls in simulation first.
+//!   trying candidate pulls in simulation first; with two grippers,
+//!   [`Cloth::hang_and_lay`] hangs a crumpled one up by a corner and lays
+//!   it like a tablecloth, as a [`TwoHandScript`] simulated before it is
+//!   done ([`SerialChain::gap_to`] keeps two arms apart).
 //! - [`run_episode`] picks an object off a conveyor with perception,
 //!   estimation ([`MotionFilter`]), planning ([`TaskSpaceMpc`]) and control
 //!   running asynchronously ([`Architecture::Streaming`]), or stopping to
