@@ -1002,7 +1002,7 @@ const modes = {};
         ['planning time', `${ms.toFixed(1)} ms (pinch, arc and IK at every sample)`],
         ['covers', `${pct(before)} → ${pct(s.coverage)} of its flat area`],
         ['stretch', `${(100 * (s.max_stretch - 1)).toFixed(1)}% at most`],
-        ['simulation', `XPBD, ${nParticles} particles, 15 substeps × 2 passes per 1/60 s`],
+        ['simulation', `XPBD, ${nParticles} particles, 15 substeps × 3 passes per 1/60 s`],
       ]);
     } catch (err) {
       log(err.message, 'bad');

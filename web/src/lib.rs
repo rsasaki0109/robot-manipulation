@@ -1304,8 +1304,10 @@ struct ClothSim {
     moves: Vec<(ClothMove, Option<f64>)>,
     /// A two-handed move to play, from `cloth_two`.
     script: Option<Scripted>,
-    /// Two-armed plans worked out by `cloth_two_plan`, for `cloth_two`.
+    /// Two-armed plans worked out by `cloth_two_plan`, for `cloth_two`,
+    /// and the towel as they found it (the page simulates on meanwhile).
     two: Vec<TwoArmPlan>,
+    two_from: Option<Cloth>,
 }
 
 /// A two-handed move being played on the towel: from the towel as it was
@@ -1344,6 +1346,7 @@ impl ClothSim {
             moves: Vec::new(),
             script: None,
             two: Vec::new(),
+            two_from: None,
         };
         sim.copy_out();
         sim
@@ -1858,7 +1861,9 @@ fn tilted_path(
 /// One way to share the two-handed spread between the arms.
 struct TwoArmPlan {
     script: TwoHandScript,
-    after: Cloth,
+    /// The share of its flat area the cloth covers at the end, once it
+    /// has settled on the table.
+    settled: f64,
     /// The script's hand that each arm is.
     hand: [usize; 2],
     /// The script frame each sample of `paths` ends with.
@@ -2344,6 +2349,26 @@ fn play_take(
     (script, c, (fine_t, fine), miss)
 }
 
+/// The share of its flat area `cloth` covers once it has come to rest, as
+/// the page goes on simulating it (up to 3 s, until it has been still for
+/// half a second).
+fn settled_coverage(cloth: &Cloth) -> f64 {
+    let mut c = cloth.clone();
+    let mut still = 0;
+    for _ in 0..180 {
+        c.step(CLOTH_DT, DVec3::ZERO);
+        if c.mean_speed() < 2e-3 {
+            still += 1;
+            if still > 30 {
+                break;
+            }
+        } else {
+            still = 0;
+        }
+    }
+    c.coverage()
+}
+
 /// Works out the two-handed spread of `cloth` with arm `first` (0 or 1)
 /// lifting it first, and both arms' joints along it, within the Panda's
 /// joint speed and acceleration limits: the take is simulated with each
@@ -2481,7 +2506,7 @@ fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoArmPlan> 
         .fold(used, f64::max);
     Ok(TwoArmPlan {
         script,
-        after,
+        settled: settled_coverage(&after),
         hand,
         frames,
         held,
@@ -2504,12 +2529,14 @@ fn cloth_two_plan(req: &Value) -> Res<Value> {
     let first = usize::from(req["first"].as_u64() == Some(1));
     CLOTH.with(|c| {
         let mut sim = c.borrow_mut();
-        if first == 0 {
+        if first == 0 || sim.two_from.is_none() {
             sim.two.clear();
+            sim.two_from = Some(sim.cloth.clone());
         }
-        let plan = two_arm_plan(&sim.cloth, [&q, &q2], first);
+        let from = sim.two_from.clone().expect("set above");
+        let plan = two_arm_plan(&from, [&q, &q2], first);
         let reply = match &plan {
-            Ok(p) => json!({ "predicted": p.after.coverage(), "arm_gap": finite(p.gap) }),
+            Ok(p) => json!({ "predicted": p.settled, "arm_gap": finite(p.gap) }),
             Err(e) => json!({ "failed": e }),
         };
         if let Ok(p) = plan {
@@ -2532,15 +2559,20 @@ fn cloth_two(req: &Value) -> Res<Value> {
     let q2 = joints(&req["q2"], &arm2())?;
     CLOTH.with(|c| {
         let mut sim = c.borrow_mut();
-        let before = sim.cloth.coverage();
         // either arm may lift first: simulate both (unless cloth_two_plan
-        // has), keep the flatter of those that keep the arms 1 cm apart
-        // (else the clearer)
+        // has, from the towel as it was then), keep the flatter of those
+        // that keep the arms 1 cm apart (else the clearer)
         let mut plans = std::mem::take(&mut sim.two);
+        let from = sim
+            .two_from
+            .take()
+            .filter(|_| !plans.is_empty())
+            .unwrap_or_else(|| sim.cloth.clone());
+        let before = from.coverage();
         let mut failed = None;
         if plans.is_empty() {
             for first in [0, 1] {
-                match two_arm_plan(&sim.cloth, [&q, &q2], first) {
+                match two_arm_plan(&from, [&q, &q2], first) {
                     Ok(p) => plans.push(p),
                     Err(e) => failed = failed.or(Some(e)),
                 }
@@ -2553,7 +2585,7 @@ fn cloth_two(req: &Value) -> Res<Value> {
                 p.gap.min(0.0) - 1.0
             } else if p.gap >= CLEAR_M {
                 // a point of coverage is worth up to 5 cm more clearance
-                1.0 + p.after.coverage() + 0.2 * p.gap.min(0.05)
+                1.0 + p.settled + 0.2 * p.gap.min(0.05)
             } else {
                 p.gap
             }
@@ -2574,11 +2606,11 @@ fn cloth_two(req: &Value) -> Res<Value> {
                 100.0 * (p.limit_use - 1.0)
             ));
         }
-        if p.after.coverage() <= before {
+        if p.settled <= before {
             return Err(format!(
                 "it would leave it no flatter ({:.0}% -> {:.0}%): not done",
                 100.0 * before,
-                100.0 * p.after.coverage()
+                100.0 * p.settled
             ));
         }
         let n = p.script.tips.len();
@@ -2645,7 +2677,7 @@ fn cloth_two(req: &Value) -> Res<Value> {
             "label": "spread with two hands",
             "segments": segs,
             "before": before,
-            "predicted": p.after.coverage(),
+            "predicted": p.settled,
             "caught": caught,
             "first": if ha == 0 { 1 } else { 2 },
             "tried": tried,
@@ -2655,10 +2687,9 @@ fn cloth_two(req: &Value) -> Res<Value> {
             "catch_miss": p.catch_miss,
             "duration_s": p.script.duration(),
         });
-        let start = sim.cloth.clone();
         sim.script = Some(Scripted {
             script: p.script,
-            start,
+            start: from,
             frame: None,
         });
         Ok(reply)
@@ -2833,6 +2864,10 @@ mod tests {
             to += 2;
         }
         assert_eq!(cloth_script_to(i32::MAX), -1);
+        // and settles as predicted, the page simulating it on
+        for _ in 0..240 {
+            cloth_step(0.3, 0.0, 0.6, 0, CLOTH_DT);
+        }
         let got = call(json!({"cmd": "cloth_state"}))["coverage"]
             .as_f64()
             .unwrap();
