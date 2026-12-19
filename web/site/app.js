@@ -1089,14 +1089,16 @@ const modes = {};
     setBusy(true);
     try {
       const t0 = performance.now();
-      for (const first of [0, 1]) {
-        statusEl.textContent = `looking ahead: simulating the whole move with arm ${first + 1} lifting first…`;
+      // either arm first, then both again with the hands turned
+      for (let way = 0; way < 4; way++) {
+        const wayName = `arm ${way % 2 + 1} first${way >= 2 ? ', hands turned' : ''}`;
+        statusEl.textContent = `looking ahead: simulating the whole move, ${wayName}…`;
         await nextFrame();
         await nextFrame();
-        const p = call({ cmd: 'cloth_two_plan', q: arm.q, q2: arm2.q, first });
-        log(p.failed ? `arm ${first + 1} first: ${p.failed}`
-          : `arm ${first + 1} first: predicted ${pct(p.predicted)}, arms ${cm(p.arm_gap)} apart at the closest`, p.failed || p.arm_gap < 0.01 ? 'bad' : '');
-        // flat enough, the arms apart: no need to try the other way
+        const p = call({ cmd: 'cloth_two_plan', q: arm.q, q2: arm2.q, way });
+        log(p.failed ? `${wayName}: ${p.failed}`
+          : `${wayName}: predicted ${pct(p.predicted)}, arms ${cm(p.arm_gap)} apart at the closest`, p.failed || p.arm_gap < 0.01 ? 'bad' : '');
+        // flat enough, the arms apart: no need to try another way
         if (p.enough) break;
       }
       const r = call({ cmd: 'cloth_two', q: arm.q, q2: arm2.q });
@@ -1114,10 +1116,10 @@ const modes = {};
       const s = call({ cmd: 'cloth_state' });
       stats([
         ['action', 'spread with two arms'],
-        ['look-ahead', `${r.tried} way${r.tried > 1 ? 's' : ''} (either arm first, the second only if the first leaves it under 90%) simulated to the end in ${(ms / 1000).toFixed(1)} s`],
+        ['look-ahead', `${r.tried} way${r.tried > 1 ? 's' : ''} (either arm first, then with the hands turned; the next only while none leaves it 90% flat with the arms apart) simulated to the end in ${(ms / 1000).toFixed(1)} s`],
         ['predicted', `${pct(r.before)} → ${pct(r.predicted)}`],
         ['got', `${pct(s.coverage)} of its flat area`],
-        ['arms', `arm ${r.first} lifts first; ${cm(r.arm_gap)} apart at the closest (collision capsules)`],
+        ['arms', `arm ${r.first} lifts first${r.turned ? ', hands turned' : ''}; ${cm(r.arm_gap)} apart at the closest (collision capsules)`],
         ['move', `${r.duration_s.toFixed(1)} s, three catches: highest point, lowest point, the corner beside it`],
       ]);
     } catch (err) {

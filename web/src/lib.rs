@@ -15,7 +15,7 @@
 //! the Cloth tab is the library's `Cloth`, stepped every frame by the page
 //! through [`cloth_step`] with the fingertips wherever the arm has them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use glam::{DAffine3, DMat3, DQuat, DVec3};
@@ -1704,6 +1704,18 @@ fn wanted_tilt(z: f64, out: f64) -> f64 {
     std::f64::consts::FRAC_PI_2 * s * s * (3.0 - 2.0 * s)
 }
 
+/// How far (rad) a sample of [`track`] turns the hand toward a quarter
+/// turn from [`hand_pose`], where two hands come closest without
+/// touching, when [`TURN_HANDS`] is on (tried: toward no turn they
+/// touched more).
+const SPIN_PULL: f64 = 0.05;
+
+thread_local! {
+    /// Whether [`track`] turns the hands by [`SPIN_PULL`] a sample: on
+    /// for the two-arm plans tried after the plain ones fall short.
+    static TURN_HANDS: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Joints following `arm`'s fingertips along `tips` from `q`, tilted as
 /// [`wanted_tilt`] asks where it can reach (less where it cannot, by at
 /// most 6° a sample), the hand free to turn about its own axis (up to 17°
@@ -1736,7 +1748,16 @@ fn track(arm: &SerialChain, q: &[f64], tips: &[DVec3], toward: f64) -> Option<Ve
         tilts.extend((1..=16).map(|i| lower * (1.0 - f64::from(i) / 16.0)));
         let mut found = None;
         'tilts: for t in tilts {
-            for ds in spins {
+            // turning toward the nearest quarter turn, where two hands fit
+            let quarter = std::f64::consts::FRAC_PI_2;
+            let across =
+                ((spin - quarter) / std::f64::consts::PI).round() * std::f64::consts::PI + quarter;
+            let pull = if TURN_HANDS.get() {
+                (across - spin).clamp(-SPIN_PULL, SPIN_PULL)
+            } else {
+                0.0
+            };
+            for ds in std::iter::once(pull).chain(spins) {
                 let pose = hand_pose(tip, toward, t) * DAffine3::from_rotation_z(spin + ds);
                 if let Ok(r) = arm.solve_pose_ik(pose, &seed, 100) {
                     if r.position_error_m < 2e-3
@@ -1861,6 +1882,8 @@ fn tilted_path(
 /// One way to share the two-handed spread between the arms.
 struct TwoArmPlan {
     script: TwoHandScript,
+    /// Whether [`track`] turned the hands (see [`TURN_HANDS`]).
+    turned: bool,
     /// The share of its flat area the cloth covers at the end, once it
     /// has settled on the table.
     settled: f64,
@@ -2376,7 +2399,14 @@ fn settled_coverage(cloth: &Cloth) -> f64 {
 /// `Cloth::hang_and_lay_timed`), its joints paced to the limits
 /// ([`take_pace`]), and the take played again as the arms would
 /// ([`play_take`]), the catches servoed on the cloth.
-fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoArmPlan> {
+fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], way: usize) -> Res<TwoArmPlan> {
+    TURN_HANDS.set(way >= 2);
+    let plan = two_arm_plan_as(cloth, q, way % 2);
+    TURN_HANDS.set(false);
+    plan
+}
+
+fn two_arm_plan_as(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoArmPlan> {
     let arms = [arm(), arm2()];
     // the first arm stands at -x and faces +x; the second the other way
     let toward = [1.0, -1.0];
@@ -2505,6 +2535,7 @@ fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoArmPlan> 
         })
         .fold(used, f64::max);
     Ok(TwoArmPlan {
+        turned: TURN_HANDS.get(),
         script,
         settled: settled_coverage(&after),
         hand,
@@ -2526,26 +2557,30 @@ const CLEAR_M: f64 = 0.01;
 /// within their limits) is done without trying the other arm first.
 const GOOD_ENOUGH: f64 = 0.9;
 
-/// Whether `p` is good enough not to try the other arm first.
+/// Whether `p` is good enough not to try another way.
 fn good_enough(p: &TwoArmPlan) -> bool {
     p.limit_use <= 1.0 + 1e-6 && p.gap >= CLEAR_M && p.settled >= GOOD_ENOUGH
 }
 
-/// Works out the two-armed spread with arm `first` (0 or 1) lifting first
-/// and keeps it for `cloth_two` (the first, 0, starts afresh): one call
-/// each, so the page can show progress.
+/// The two-arm plans tried at most: either arm first, hands as they come
+/// then turned.
+const WAYS: usize = 4;
+
+/// Works out the two-armed spread `way` (below [`WAYS`]: arm `way % 2`
+/// lifting first, hands turned from 2) and keeps it for `cloth_two` (the
+/// first, 0, starts afresh): one call each, so the page can show progress.
 fn cloth_two_plan(req: &Value) -> Res<Value> {
     let q = joints(&req["q"], &arm())?;
     let q2 = joints(&req["q2"], &arm2())?;
-    let first = usize::from(req["first"].as_u64() == Some(1));
+    let way = req["way"].as_u64().unwrap_or(0).min(WAYS as u64 - 1) as usize;
     CLOTH.with(|c| {
         let mut sim = c.borrow_mut();
-        if first == 0 || sim.two_from.is_none() {
+        if way == 0 || sim.two_from.is_none() {
             sim.two.clear();
             sim.two_from = Some(sim.cloth.clone());
         }
         let from = sim.two_from.clone().expect("set above");
-        let plan = two_arm_plan(&from, [&q, &q2], first);
+        let plan = two_arm_plan(&from, [&q, &q2], way);
         let reply = match &plan {
             Ok(p) => json!({
                 "predicted": p.settled,
@@ -2563,8 +2598,9 @@ fn cloth_two_plan(req: &Value) -> Res<Value> {
 
 /// Plans the two-handed spread for both arms: fingertip paths by IK at
 /// every sample, the jaws closing on the particles the script catches.
-/// Plans it with each arm lifting first (the second only if the first is
-/// not [`good_enough`]) and keeps the one that leaves the
+/// Plans it with each arm lifting first, then both again with the hands
+/// turned (see [`SPIN_PULL`]), stopping at the first [`good_enough`]
+/// plan, and keeps the one that leaves the
 /// towel flatter with the arms at least 1 cm apart, a point of coverage
 /// traded for up to 5 cm more clearance (else the clearer);
 /// refuses if they would touch. The towel then plays the script through
@@ -2574,9 +2610,10 @@ fn cloth_two(req: &Value) -> Res<Value> {
     let q2 = joints(&req["q2"], &arm2())?;
     CLOTH.with(|c| {
         let mut sim = c.borrow_mut();
-        // either arm may lift first: simulate both (unless cloth_two_plan
-        // has, from the towel as it was then), keep the flatter of those
-        // that keep the arms 1 cm apart (else the clearer)
+        // either arm may lift first, the hands as they come or turned:
+        // simulate the ways (unless cloth_two_plan has, from the towel as
+        // it was then), keep the flattest of those that keep the arms 1 cm
+        // apart (else the clearest)
         let mut plans = std::mem::take(&mut sim.two);
         let from = sim
             .two_from
@@ -2586,8 +2623,8 @@ fn cloth_two(req: &Value) -> Res<Value> {
         let before = from.coverage();
         let mut failed = None;
         if plans.is_empty() {
-            for first in [0, 1] {
-                match two_arm_plan(&from, [&q, &q2], first) {
+            for way in 0..WAYS {
+                match two_arm_plan(&from, [&q, &q2], way) {
                     Ok(p) => {
                         let enough = good_enough(&p);
                         plans.push(p);
@@ -2702,6 +2739,7 @@ fn cloth_two(req: &Value) -> Res<Value> {
             "caught": caught,
             "first": if ha == 0 { 1 } else { 2 },
             "tried": tried,
+            "turned": p.turned,
             "arm_gap": finite(p.gap),
             "limit_use": p.limit_use,
             "unpaced_s": p.unpaced_s,
