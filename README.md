@@ -109,8 +109,9 @@ server behind it.
   holds that edge up as a curtain and lays it drawing back, like a
   tablecloth. Where the flat towel fits, that edge is held along the line
   between the two arms, each hand at its own end. The whole move is
-  simulated before either arm moves, with each arm lifting first, at the
-  pace the arms can keep (below); the
+  simulated before either arm moves, at the pace the arms can keep
+  (below), with one arm lifting first and, unless that leaves it at least
+  90% flat with the arms apart, with the other; the
   page does the flatter of the two whose arms stay at least 1 cm apart
   (collision capsules, checked at every sample, `SerialChain::gap_to`),
   and refuses if the arms would touch either way. The hands come at a
@@ -118,7 +119,8 @@ server behind it.
   fingertips smoothly while holding nothing, it re-poses in joint space
   (the cloth only feels a holding hand). The corner catch uses the
   cloth's own grid numbering: it stands in for the corner detector a real
-  robot would need.
+  robot would need. The hands hold up only an edge at least 15 cm long
+  between them, so a 10 × 60 cm scarf is held by its long edge.
 
 | 24 random crumples (45% of the flat area on average), simulated | mean | ≥ 90% |
 |---|---|---|
@@ -143,13 +145,18 @@ server behind it.
 | 22 crumples of every material, through the page's planner | done | flat area after (towels) | joint limits | catch miss | move |
 |---|---|---|---|---|---|
 | fingertips only, not retimed (before; the earlier cloth model) | 19 of 22 | 10 of 10 towels, 96.5% | not checked (up to ~3× speed, ~10× acceleration) | — | ~16 s |
-| within the Panda's joint limits (now) | 12 of 22 | 8 of 10 towels, 88% (4 of 8 ≥ 90%) | ≤ 92% | ≤ 1 cm | 27–35 s |
+| within the Panda's joint limits | 12 of 22 | 8 of 10 towels, 88% (4 of 8 ≥ 90%) | ≤ 92% | ≤ 1 cm | 27–35 s |
+| and a scarf by its long edge (now) | 15 of 22 (all 4 scarves) | 8 of 10 towels, 88% | ≤ 92% | ≤ 1 cm | 27–43 s |
 
-  Of the 10 refused, the arms would have touched on 6, 3 would have left
-  the cloth no flatter (a felt and a napkin already flat or nearly), and
-  on 1 felt an arm could not follow its hand. Planning both ways takes about 40 s in the
-  browser (it simulates each take and then plays it again), and the
-  page shows what it predicted against what it got.
+  Of the 7 refused, the arms would have touched on 3 (a towel, whose
+  lowest point hung under the other hand, and two 20 cm napkins, too
+  small for two Panda hands to hold apart), 3 would have left the cloth
+  no flatter (a felt and a napkin already flat or nearly), and on 1 felt
+  an arm could not follow its hand. Planning takes about 20 s in the
+  browser when the first way is good enough, about 40 s when both are
+  tried (each take is simulated and then played again; the cloth's
+  solver is most of it), and the page shows what it predicted against
+  what it got.
 
 <p align="center">
   <img src="docs/two-arms.gif" alt="Two Pandas across a table: one lifts a crumpled towel by its highest point, the other catches its lowest corner, the first catches the corner beside it, they hold the edge up as a curtain and lay it flat on the table" width="540">

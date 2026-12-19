@@ -1013,6 +1013,9 @@ impl Recorder<'_> {
     }
 }
 
+/// The shortest edge (m) the two hands hold up between them.
+const HANDS_APART_M: f64 = 0.15;
+
 /// How far off a particle a gripper comes in from its own side (m).
 const HAND_CLEAR_M: f64 = 0.1;
 
@@ -1035,6 +1038,10 @@ impl Cloth {
     /// hold the cloth apart along x, and the edge is laid along x with
     /// each gripper at its own end where the flat cloth then fits `keep`
     /// (else across).
+    ///
+    /// Of the two corners beside the hanging one, the hands only hold up
+    /// an edge at least 15 cm long between them (a scarf by its long
+    /// edge).
     ///
     /// The second catch goes for a corner by the grid's own numbering: it
     /// stands for a corner detector the real thing would need. The flat
@@ -1189,6 +1196,10 @@ impl Cloth {
         let along = (fb - fa).normalize_or_zero();
         let perp = DVec2::new(-along.y, along.x);
         let width = fa.distance(fb);
+        if width < HANDS_APART_M {
+            // two hands cannot hold so short an edge apart
+            return None;
+        }
         let depth = (0..n)
             .map(|k| (flat(k) - fa).dot(perp).abs())
             .fold(0.0, f64::max);
