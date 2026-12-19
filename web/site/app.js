@@ -1096,10 +1096,12 @@ const modes = {};
         const p = call({ cmd: 'cloth_two_plan', q: arm.q, q2: arm2.q, first });
         log(p.failed ? `arm ${first + 1} first: ${p.failed}`
           : `arm ${first + 1} first: predicted ${pct(p.predicted)}, arms ${cm(p.arm_gap)} apart at the closest`, p.failed || p.arm_gap < 0.01 ? 'bad' : '');
+        // flat enough, the arms apart: no need to try the other way
+        if (p.enough) break;
       }
       const r = call({ cmd: 'cloth_two', q: arm.q, q2: arm2.q });
       const ms = performance.now() - t0;
-      log(`two arms: ${r.tried} ways simulated in ${(ms / 1000).toFixed(1)} s; arm ${r.first} lifts first; predicted ${pct(r.before)} → ${pct(r.predicted)}`, 'ok');
+      log(`two arms: ${r.tried} way${r.tried > 1 ? 's' : ''} simulated in ${(ms / 1000).toFixed(1)} s; arm ${r.first} lifts first; predicted ${pct(r.before)} → ${pct(r.predicted)}`, 'ok');
       scripted = true;
       await play(r.segments);
       // whatever the arms ran ahead of (a slow frame), play out now
@@ -1112,7 +1114,7 @@ const modes = {};
       const s = call({ cmd: 'cloth_state' });
       stats([
         ['action', 'spread with two arms'],
-        ['look-ahead', `${r.tried} ways (either arm first) simulated to the end in ${(ms / 1000).toFixed(1)} s`],
+        ['look-ahead', `${r.tried} way${r.tried > 1 ? 's' : ''} (either arm first, the second only if the first leaves it under 90%) simulated to the end in ${(ms / 1000).toFixed(1)} s`],
         ['predicted', `${pct(r.before)} → ${pct(r.predicted)}`],
         ['got', `${pct(s.coverage)} of its flat area`],
         ['arms', `arm ${r.first} lifts first; ${cm(r.arm_gap)} apart at the closest (collision capsules)`],

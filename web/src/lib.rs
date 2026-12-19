@@ -2520,6 +2520,17 @@ fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoArmPlan> 
     })
 }
 
+/// The least the arms keep apart in a two-armed plan (m).
+const CLEAR_M: f64 = 0.01;
+/// A two-armed plan leaving the cloth this flat (with the arms apart and
+/// within their limits) is done without trying the other arm first.
+const GOOD_ENOUGH: f64 = 0.9;
+
+/// Whether `p` is good enough not to try the other arm first.
+fn good_enough(p: &TwoArmPlan) -> bool {
+    p.limit_use <= 1.0 + 1e-6 && p.gap >= CLEAR_M && p.settled >= GOOD_ENOUGH
+}
+
 /// Works out the two-armed spread with arm `first` (0 or 1) lifting first
 /// and keeps it for `cloth_two` (the first, 0, starts afresh): one call
 /// each, so the page can show progress.
@@ -2536,7 +2547,11 @@ fn cloth_two_plan(req: &Value) -> Res<Value> {
         let from = sim.two_from.clone().expect("set above");
         let plan = two_arm_plan(&from, [&q, &q2], first);
         let reply = match &plan {
-            Ok(p) => json!({ "predicted": p.settled, "arm_gap": finite(p.gap) }),
+            Ok(p) => json!({
+                "predicted": p.settled,
+                "arm_gap": finite(p.gap),
+                "enough": good_enough(p),
+            }),
             Err(e) => json!({ "failed": e }),
         };
         if let Ok(p) = plan {
@@ -2548,13 +2563,13 @@ fn cloth_two_plan(req: &Value) -> Res<Value> {
 
 /// Plans the two-handed spread for both arms: fingertip paths by IK at
 /// every sample, the jaws closing on the particles the script catches.
-/// Plans it with each arm lifting first and keeps the one that leaves the
+/// Plans it with each arm lifting first (the second only if the first is
+/// not [`good_enough`]) and keeps the one that leaves the
 /// towel flatter with the arms at least 1 cm apart, a point of coverage
 /// traded for up to 5 cm more clearance (else the clearer);
 /// refuses if they would touch. The towel then plays the script through
 /// [`cloth_script_to`].
 fn cloth_two(req: &Value) -> Res<Value> {
-    const CLEAR_M: f64 = 0.01;
     let q = joints(&req["q"], &arm())?;
     let q2 = joints(&req["q2"], &arm2())?;
     CLOTH.with(|c| {
@@ -2573,7 +2588,13 @@ fn cloth_two(req: &Value) -> Res<Value> {
         if plans.is_empty() {
             for first in [0, 1] {
                 match two_arm_plan(&from, [&q, &q2], first) {
-                    Ok(p) => plans.push(p),
+                    Ok(p) => {
+                        let enough = good_enough(&p);
+                        plans.push(p);
+                        if enough {
+                            break;
+                        }
+                    }
                     Err(e) => failed = failed.or(Some(e)),
                 }
             }
