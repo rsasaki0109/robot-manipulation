@@ -1,6 +1,7 @@
 // Interactive simulation: the robot_manipulation planner (WebAssembly,
 // built from ../src) drives a Franka Panda drawn from its collision hulls.
 import * as THREE from 'three';
+import { RoomEnvironment } from './vendor/three/RoomEnvironment.js';
 import { OrbitControls } from './vendor/three/OrbitControls.js';
 import { TransformControls } from './vendor/three/TransformControls.js';
 
@@ -76,12 +77,23 @@ const POST = INIT.scenes[1].boxes[1];
 const view = document.getElementById('view');
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.87;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 view.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x0d1117);
+scene.background = new THREE.Color(0xdce2e7);
+scene.fog = new THREE.Fog(scene.background, 3.6, 10);
+const room = new RoomEnvironment();
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(room, 0.04).texture;
+scene.environmentRotation.x = Math.PI / 2;
+scene.environmentIntensity = 0.65;
+room.dispose();
+pmrem.dispose();
 const camera = new THREE.PerspectiveCamera(42, 1, 0.01, 30);
 camera.up.set(0, 0, 1);
 camera.position.set(1.75, -1.45, 1.15);
@@ -90,28 +102,69 @@ orbit.target.set(0.4, 0, 0.25);
 orbit.enableDamping = true;
 orbit.update();
 
-scene.add(new THREE.HemisphereLight(0xdde6f0, 0x20242c, 1.6));
-const sun = new THREE.DirectionalLight(0xffffff, 2.2);
-sun.position.set(1.5, -1.0, 2.5);
+const fillLight = new THREE.DirectionalLight(0xdceaff, 0.75);
+fillLight.position.set(-2, -1, 1);
+scene.add(fillLight);
+const sun = new THREE.DirectionalLight(0xfffaf3, 2.5);
+sun.position.set(2.4, 0.7, 3);
+sun.target.position.set(0.4, 0, 0);
+scene.add(sun.target);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 Object.assign(sun.shadow.camera, { left: -1.5, right: 1.5, top: 1.5, bottom: -1.5, near: 0.5, far: 6 });
-sun.shadow.bias = -0.0005;
+// Keep shadows close to thin fabric without self-shadowing the hulls.
+sun.shadow.bias = -0.00008;
+sun.shadow.normalBias = 0.001;
+sun.shadow.camera.updateProjectionMatrix();
 scene.add(sun);
 
 const FLOOR_Z = -0.75;
-const floor = new THREE.Mesh(new THREE.PlaneGeometry(8, 8),
-  new THREE.MeshStandardMaterial({ color: 0x1a1f27, roughness: 0.95 }));
+function surfaceMap(size, paint) {
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  paint(c.getContext('2d'));
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  return t;
+}
+
+const epoxy = surfaceMap(512, (g) => {
+  const img = g.createImageData(512, 512);
+  let seed = 17;
+  for (let i = 0; i < img.data.length; i += 4) {
+    seed = (1664525 * seed + 1013904223) >>> 0;
+    const grey = 185 + (seed >>> 27);
+    img.data.fill(grey, i, i + 3);
+    img.data[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+});
+epoxy.wrapS = epoxy.wrapT = THREE.RepeatWrapping;
+epoxy.repeat.set(20, 20);
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(32, 32),
+  new THREE.MeshStandardMaterial({ color: 0xc1cad2, map: epoxy, roughness: 0.52 }));
 floor.position.z = FLOOR_Z;
 floor.receiveShadow = true;
 scene.add(floor);
+
+// Back-facing walls leave the work area visible when orbiting outside.
+const walls = new THREE.Mesh(new THREE.BoxGeometry(7, 8, 5),
+  new THREE.MeshStandardMaterial({ color: 0xdbe1e6, side: THREE.BackSide }));
+walls.position.z = FLOOR_Z + 2.49;
+scene.add(walls);
+const skirting = new THREE.Mesh(new THREE.BoxGeometry(6.98, 7.98, 0.14),
+  new THREE.MeshStandardMaterial({ color: 0x788693, side: THREE.BackSide }));
+skirting.position.z = FLOOR_Z + 0.06;
+scene.add(skirting);
 const grid = new THREE.GridHelper(8, 32, 0x30363d, 0x22272e);
 grid.rotation.x = Math.PI / 2;
 grid.position.z = FLOOR_Z + 0.001;
+grid.visible = false;
 scene.add(grid);
 // pedestal under the arm (drawn only: it is below the base)
 const pedestal = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, -FLOOR_Z, 32),
-  new THREE.MeshStandardMaterial({ color: 0x2d333b, roughness: 0.6 }));
+  new THREE.MeshStandardMaterial({ color: 0x65717e, roughness: 0.34, metalness: 0.7 }));
 pedestal.rotation.x = Math.PI / 2;
 pedestal.position.z = FLOOR_Z / 2;
 pedestal.castShadow = pedestal.receiveShadow = true;
@@ -145,9 +198,8 @@ const hullGeometry = INIT.hulls.map((h) => {
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
   g.setIndex(faces);
-  const flat = g.toNonIndexed();
-  flat.computeVertexNormals();
-  return flat;
+  g.computeVertexNormals();
+  return g;
 });
 
 class Arm {
@@ -194,8 +246,10 @@ class Arm {
   set visible(v) { this.group.visible = v; }
 }
 
-const linkMat = new THREE.MeshStandardMaterial({ color: 0xe8ebef, roughness: 0.45, metalness: 0.05, flatShading: true });
-const darkMat = new THREE.MeshStandardMaterial({ color: 0x3a4048, roughness: 0.5, metalness: 0.2, flatShading: true });
+const linkMat = new THREE.MeshPhysicalMaterial({
+  color: 0xf3f4f5, roughness: 0.36, metalness: 0.09, clearcoat: 0.28, clearcoatRoughness: 0.24,
+});
+const darkMat = new THREE.MeshStandardMaterial({ color: 0x202329, roughness: 0.46, metalness: 0.18 });
 const arm = new Arm((h) => (h.name.includes('hand') || h.link === 7 ? darkMat : linkMat));
 arm.set(HOME);
 
@@ -290,7 +344,20 @@ function applySample(s, i, obj) {
 // ------------------------------------------------------------------ boxes
 
 const obstacleMat = new THREE.MeshStandardMaterial({ color: 0x8b5a3c, roughness: 0.8 });
-const tableMat = new THREE.MeshStandardMaterial({ color: 0x5c4030, roughness: 0.85 });
+const tableMat = new THREE.MeshStandardMaterial({ color: 0xd2cec3, roughness: 0.48 });
+const aluminium = new THREE.MeshStandardMaterial({ color: 0xcad1d7, roughness: 0.32, metalness: 0.76 });
+// Box side UVs run along the extrusion, so one strip describes all four slots.
+const profile = new THREE.MeshStandardMaterial({
+  metalness: 0.72, roughness: 0.38,
+  map: surfaceMap(128, (g) => {
+    g.fillStyle = '#cbd1d5';
+    g.fillRect(0, 0, 128, 128);
+    g.fillStyle = '#ffffff';
+    g.fillRect(48, 0, 32, 128);
+    g.fillStyle = '#343941';
+    g.fillRect(52, 0, 24, 128);
+  }),
+});
 const unitBox = new THREE.BoxGeometry(1, 1, 1);
 
 function boxMesh(b, mat, editable) {
@@ -310,12 +377,19 @@ const isTable = (b) => b.max[2] <= 0.0001 && b.max[0] - b.min[0] > 0.5;
 // table legs (drawn only)
 function tableLegs(box = TABLE) {
   const g = new THREE.Group();
+  const edge = new THREE.Mesh(unitBox, aluminium);
+  edge.scale.copy(v3(box.max).sub(v3(box.min)));
+  edge.scale.z = 0.008;
+  edge.position.copy(v3(box.max).add(v3(box.min)).multiplyScalar(0.5));
+  edge.position.z = box.min[2] - 0.004;
+  edge.receiveShadow = true;
+  g.add(edge);
   for (const x of [box.min[0] + 0.05, box.max[0] - 0.05])
     for (const y of [box.min[1] + 0.05, box.max[1] - 0.05]) {
-      const leg = new THREE.Mesh(unitBox, tableMat);
+      const leg = new THREE.Mesh(unitBox, profile);
       leg.scale.set(0.05, 0.05, box.min[2] - FLOOR_Z);
       leg.position.set(x, y, (box.min[2] + FLOOR_Z) / 2);
-      leg.castShadow = true;
+      leg.castShadow = leg.receiveShadow = true;
       g.add(leg);
     }
   return g;
@@ -876,22 +950,20 @@ const modes = {};
 
   // a canvas texture per material
   function clothMap(paint) {
-    const c = document.createElement('canvas');
-    c.width = c.height = 256;
-    const g = c.getContext('2d');
-    paint(g);
-    const img = g.getImageData(0, 0, 256, 256);
-    for (let i = 0; i < img.data.length; i += 4) {
-      const n = (Math.random() - 0.5) * 18;
-      img.data[i] += n;
-      img.data[i + 1] += n;
-      img.data[i + 2] += n;
-    }
-    g.putImageData(img, 0, 0);
-    const t = new THREE.CanvasTexture(c);
-    t.colorSpace = THREE.SRGBColorSpace;
-    t.anisotropy = 4;
-    return t;
+    return surfaceMap(256, (g) => {
+      paint(g);
+      const img = g.getImageData(0, 0, 256, 256);
+      for (let i = 0; i < img.data.length; i += 4) {
+        const x = (i / 4) % 256, y = i >> 10;
+        // Alternate which thread passes over at each crossing.
+        const thread = ((x ^ y) & 4) ? x : y;
+        const n = (Math.random() - 0.5) * 24 + ((thread & 3) === 0 ? -18 : 6);
+        img.data[i] += n;
+        img.data[i + 1] += n;
+        img.data[i + 2] += n;
+      }
+      g.putImageData(img, 0, 0);
+    });
   }
   const fill = (g, color, x, y, w, h) => { g.fillStyle = color; g.fillRect(x, y, w, h); };
   const LOOKS = {
@@ -921,7 +993,10 @@ const modes = {};
   const matOf = (name) => {
     if (!mats[name]) {
       const look = LOOKS[name] ?? LOOKS.towel;
-      mats[name] = new THREE.MeshStandardMaterial({ map: clothMap(look.paint), roughness: look.roughness, side: THREE.DoubleSide });
+      const map = clothMap(look.paint);
+      mats[name] = new THREE.MeshStandardMaterial({
+        map, bumpMap: map, bumpScale: 0.00035, roughness: look.roughness, side: THREE.DoubleSide,
+      });
     }
     return mats[name];
   };
@@ -988,7 +1063,7 @@ const modes = {};
     geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
     geo.setIndex(info.triangles);
     towel = new THREE.Mesh(geo, matOf(info.material));
-    towel.castShadow = true;
+    towel.castShadow = towel.receiveShadow = true;
     group.add(towel);
     pull(0);
     pickAt = null;
