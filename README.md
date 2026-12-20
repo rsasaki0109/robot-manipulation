@@ -168,6 +168,25 @@ server behind it.
   refused (18 of 22 against 19). All 22 took 816 s to plan one way after
   another natively, against 634 s.
 
+  **In air, at real fabric weights.** The page's cloths weighed what
+  their bending had been tuned at, 500–900 g/m², and fell as if in a
+  vacuum but for a damping that slowed them every way alike. They now
+  weigh what such fabrics do (towel 400 g/m², napkin 200, scarf 150,
+  felt 900, ribbon 100) and move through air: each particle's patch of
+  cloth meets quadratic drag across it, ½ ρ C_d A v² (ρ = 1.2 kg/m³, a
+  flat plate's C_d = 1.2), so a light cloth falls and swings slower,
+  broadside, and less so edge-on (`Cloth::air_density`, off by default:
+  the library's own results above are unchanged). The lighter cloth keeps
+  how it drapes (`Cloth::set_mass_keeping_drape` softens every compliant
+  constraint in proportion: a towel held by its middle hangs within a
+  millimetre of before, felt within 2 cm). Dropped from 30 cm, a ribbon
+  now takes 1.3 s to settle instead of 0.4 s, and a towel lands more
+  crumpled. The crumples differ in air, so the rows are not the same 22
+  starting states. A known limit: a crumpled scarf can end in a tangle
+  that friction (between layers and on the table) holds 12% stretched,
+  where real cloth would slip; capping the table's friction by the weight
+  on it did not free it.
+
   The slower move takes longer to simulate, so the page simulates the
   ways side by side, either arm first in a planning worker of its own
   (a Web Worker, one per core), each keeping its cloth take for the
@@ -182,7 +201,8 @@ server behind it.
 | and a scarf by its long edge | 15 of 22 (all 4 scarves) | 8 of 10 towels, 88% | ≤ 92% | ≤ 1 cm | 27–43 s |
 | and the hands turned where the plain ways fall short | 18 of 22 (3 of 4 napkins) | 9 of 10 towels, 86% (6 of 9 ≥ 90%) | ≤ 93% | ≤ 1 cm | 29–43 s |
 | and the take shared by the turned ways | 19 of 22 (all 10 towels; the 2 felts already flat) | 10 of 10 towels, 86% (5 of 10 ≥ 90%) | ≤ 95% | ≤ 1 cm | 28–43 s |
-| at a real cell's pace (now, below) | 18 of 22 (all 4 scarves, 3 of 4 napkins; the 2 felts already flat) | 9 of 10 towels, 87% (4 of 9 ≥ 90%) | ≤ 100% of the cell's (≤ 50% / 30% of the datasheet) | ≤ 1 cm | 61–90 s |
+| at a real cell's pace (below) | 18 of 22 (all 4 scarves, 3 of 4 napkins; the 2 felts already flat) | 9 of 10 towels, 87% (4 of 9 ≥ 90%) | ≤ 100% of the cell's (≤ 50% / 30% of the datasheet) | ≤ 1 cm | 61–90 s |
+| and in air, at real fabric weights (now, below) | 19 of 22 (none refused but 3 already flat) | 10 of 10 towels, 87% (4 of 10 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 51–123 s |
 
   At the earlier pace (the row before last): none is refused for
   touching arms. The turned hands took 2 of the 3

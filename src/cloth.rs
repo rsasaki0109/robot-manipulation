@@ -53,6 +53,11 @@ const SET_AIR_S: f64 = 3.0;
 const SET_BAND_M: f64 = 0.05;
 
 const GRAVITY: DVec3 = DVec3::new(0.0, 0.0, -9.81);
+/// Sea-level air (kg/m³), for [`Cloth::air_density`].
+pub const AIR_DENSITY: f64 = 1.2;
+/// Drag coefficient of a cloth face moving broadside through air: a flat
+/// plate's (about 1.2 at the Reynolds numbers of a falling towel).
+pub const AIR_DRAG_COEFFICIENT: f64 = 1.2;
 
 /// A distance constraint between two particles.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -103,8 +108,14 @@ pub struct Cloth {
     pub thickness_m: f64,
     /// Coulomb friction coefficient against the table and between layers.
     pub friction: f64,
-    /// Fraction of velocity lost per second (air drag).
+    /// Fraction of velocity lost per second, every way alike (the
+    /// cloth's own internal friction, and air drag where `air_density`
+    /// is 0).
     pub damping: f64,
+    /// Density of the air (kg/m³) pressing on the cloth's faces as they
+    /// move through it ([`AIR_DRAG_COEFFICIENT`]); 0, the default, for none.
+    #[serde(default)]
+    pub air_density: f64,
     /// Substeps per [`Cloth::step`].
     pub substeps: usize,
     /// Constraint passes per substep.
@@ -173,6 +184,7 @@ impl Cloth {
             thickness_m,
             friction: 0.6,
             damping: 0.5,
+            air_density: 0.0,
             substeps: 15,
             iterations: 3,
             bend_set_s: SET_S,
@@ -445,6 +457,9 @@ impl Cloth {
         for k in 0..n {
             let s = (k + 1) as f64 / n as f64;
             prev.copy_from_slice(&self.positions);
+            if self.air_density > 0.0 {
+                self.air_drag(h);
+            }
             for (i, x) in self.positions.iter_mut().enumerate() {
                 if self.inv_mass[i] > 0.0 {
                     self.velocities[i] =
@@ -479,6 +494,50 @@ impl Cloth {
             q.at = *tips.get(q.hand).unwrap_or(&q.at);
             self.velocities[q.particle] = DVec3::ZERO;
         }
+    }
+
+    /// Air pressing on each particle's patch of cloth as it moves through
+    /// still air, for `h` seconds: quadratic drag on the velocity across
+    /// the patch, ½ ρ C_d A v², never more than stops it.
+    fn air_drag(&mut self, h: f64) {
+        let (nx, ny) = (self.nx, self.ny);
+        let k = 0.5 * self.air_density * AIR_DRAG_COEFFICIENT * self.spacing * self.spacing;
+        for j in 0..ny {
+            for i in 0..nx {
+                let m = self.index(i, j);
+                if self.inv_mass[m] <= 0.0 {
+                    continue;
+                }
+                let p = |i: usize, j: usize| self.positions[self.index(i, j)];
+                let along_x = p((i + 1).min(nx - 1), j) - p(i.saturating_sub(1), j);
+                let along_y = p(i, (j + 1).min(ny - 1)) - p(i, j.saturating_sub(1));
+                let normal = along_x.cross(along_y).normalize_or_zero();
+                // an edge particle's patch is half as large, a corner's a quarter
+                let edge = |c: usize, n: usize| if c == 0 || c + 1 == n { 0.5 } else { 1.0 };
+                let area = edge(i, nx) * edge(j, ny);
+                let v = self.velocities[m];
+                let across = v.dot(normal);
+                let dv = (k * area * across * across * self.inv_mass[m] * h).min(across.abs());
+                self.velocities[m] = v - normal * across.signum() * dv;
+            }
+        }
+    }
+
+    /// Sets the cloth's mass, keeping how it drapes: every compliant
+    /// constraint softened (or stiffened) in proportion, so the same
+    /// shape holds the lighter (or heavier) cloth up under gravity. A real
+    /// fabric's weight then only shows where air or speed matter.
+    pub fn set_mass_keeping_drape(&mut self, mass_kg: f64) {
+        let n = self.positions.len() as f64;
+        let old = n / self.inv_mass[0];
+        let scale = old / mass_kg.max(1e-6);
+        self.inv_mass
+            .iter_mut()
+            .for_each(|w| *w = n / mass_kg.max(1e-6));
+        for l in &mut self.links {
+            l.compliance *= scale;
+        }
+        self.straight_compliance *= scale;
     }
 
     /// Sets how easily the cloth bends: the XPBD compliance (m/N) of its
