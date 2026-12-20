@@ -114,6 +114,10 @@ server behind it.
   with the hands turned a little each sample toward a quarter turn,
   where two Panda hands come closer without touching; it stops at the
   first way that leaves it at least 90% flat with the arms apart. The
+  turned ways replay the cloth's take worked out for the plain ones
+  (simulating it afresh only where the turned hands cannot play it), and
+  a way whose joint paths run more than 3 cm into each other is not
+  played through. A cloth already 98% flat is left alone. The
   page does the flattest whose arms stay at least 1 cm apart
   (collision capsules, checked at every sample, `SerialChain::gap_to`),
   and refuses if the arms would touch every way. The hands come at a
@@ -149,19 +153,22 @@ server behind it.
 | fingertips only, not retimed (before; the earlier cloth model) | 19 of 22 | 10 of 10 towels, 96.5% | not checked (up to ~3× speed, ~10× acceleration) | — | ~16 s |
 | within the Panda's joint limits | 12 of 22 | 8 of 10 towels, 88% (4 of 8 ≥ 90%) | ≤ 92% | ≤ 1 cm | 27–35 s |
 | and a scarf by its long edge | 15 of 22 (all 4 scarves) | 8 of 10 towels, 88% | ≤ 92% | ≤ 1 cm | 27–43 s |
-| and the hands turned where the plain ways fall short (now) | 18 of 22 (3 of 4 napkins) | 9 of 10 towels, 86% (6 of 9 ≥ 90%) | ≤ 93% | ≤ 1 cm | 29–43 s |
+| and the hands turned where the plain ways fall short | 18 of 22 (3 of 4 napkins) | 9 of 10 towels, 86% (6 of 9 ≥ 90%) | ≤ 93% | ≤ 1 cm | 29–43 s |
+| and the take shared by the turned ways (now) | 19 of 22 (all 10 towels; the 2 felts already flat) | 10 of 10 towels, 86% (5 of 10 ≥ 90%) | ≤ 95% | ≤ 1 cm | 28–43 s |
 
-  The turned hands took 2 of the 3 that collided before (a towel, whose
-  lowest point hung under the other hand, spread only to 59%, and a
-  20 cm napkin; the other napkin now keeps the arms apart but is left no
-  flatter) and a napkin the plain ways left no flatter, and lifted 2
-  towels from 86% to 90% and 88% to 96%. None of the 4 refused is for touching arms
-  now: 3 would have left the cloth no flatter (a towel, a napkin, and a
-  felt already flat), and on 1 felt an arm could not follow its hand.
+  None is refused for touching arms. The turned hands took 2 of the 3
+  that collided before (a towel, whose lowest point hung under the
+  other hand, spread only to 59%, and a 20 cm napkin); the third, a
+  napkin, keeps the arms apart but would be left no flatter (66% → 37%;
+  one arm leaves it at 66% too), the one refused. Sharing the take
+  changes which way wins on some: a towel refused before is spread to
+  87%, a towel from 85% to 94%, a napkin from 85% to 96%; two towels
+  go from 96% and 90% to 88%.
   Planning a way natively takes 10–20 s (each take is simulated and then
   played again; the cloth's solver is most of it): about 1–20 s in all
   when the first way is good enough, up to about 70 s when all four are
-  tried. The page shows what it predicted against what it got.
+  tried; all 22 took 634 s against 790 s before sharing the take. The
+  page shows what it predicted against what it got.
 
 <p align="center">
   <img src="docs/two-arms.gif" alt="Two Pandas across a table: one lifts a crumpled towel by its highest point, the other catches its lowest corner, the first catches the corner beside it, they hold the edge up as a curtain and lay it flat on the table" width="540">

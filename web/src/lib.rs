@@ -1308,6 +1308,8 @@ struct ClothSim {
     /// and the towel as they found it (the page simulates on meanwhile).
     two: Vec<TwoArmPlan>,
     two_from: Option<Cloth>,
+    /// The takes worked out from `two_from` so far.
+    two_takes: Takes,
 }
 
 /// A two-handed move being played on the towel: from the towel as it was
@@ -1347,6 +1349,7 @@ impl ClothSim {
             script: None,
             two: Vec::new(),
             two_from: None,
+            two_takes: [None, None],
         };
         sim.copy_out();
         sim
@@ -2399,33 +2402,87 @@ fn settled_coverage(cloth: &Cloth) -> f64 {
 /// `Cloth::hang_and_lay_timed`), its joints paced to the limits
 /// ([`take_pace`]), and the take played again as the arms would
 /// ([`play_take`]), the catches servoed on the cloth.
-fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], way: usize) -> Res<TwoArmPlan> {
+fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], way: usize, takes: &mut Takes) -> Res<TwoArmPlan> {
+    let first = way % 2;
+    // the cloth's own take, paced for the hands as they come, is the same
+    // with the hands turned; where the turned hands cannot play it, a
+    // take paced for them
+    let take = takes[first]
+        .get_or_insert_with(|| two_arm_take(cloth, q, first))
+        .clone();
     TURN_HANDS.set(way >= 2);
-    let plan = two_arm_plan_as(cloth, q, way % 2);
+    let mut plan = take.and_then(|t| two_arm_plan_as(cloth, q, first, t));
+    if way >= 2 && plan.is_err() {
+        plan = two_arm_take(cloth, q, first).and_then(|t| two_arm_plan_as(cloth, q, first, t));
+    }
     TURN_HANDS.set(false);
     plan
 }
 
-fn two_arm_plan_as(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoArmPlan> {
+/// The two-arm take each arm lifting first leads to, worked out once
+/// for all the ways that arm lifts first.
+type Takes = [Option<Res<TwoHandScript>>; 2];
+
+/// The script hand each arm is, with arm `first` lifting first.
+fn hands(first: usize) -> [usize; 2] {
+    if first == 0 {
+        [0, 1]
+    } else {
+        [1, 0]
+    }
+}
+
+/// The first arm stands at -x and faces +x; the second the other way.
+const TOWARD: [f64; 2] = [1.0, -1.0];
+
+/// The cloth's two-handed take with arm `first` lifting first, each move
+/// as long as the slower arm needs for it (the hands turned as
+/// [`TURN_HANDS`] says).
+fn two_arm_take(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoHandScript> {
     let arms = [arm(), arm2()];
-    // the first arm stands at -x and faces +x; the second the other way
-    let toward = [1.0, -1.0];
-    let hand = if first == 0 { [0, 1] } else { [1, 0] };
+    let hand = hands(first);
     let mut tips = [DVec3::ZERO; 2];
     for k in 0..2 {
         tips[hand[k]] = arms[k].end_effector(q[k]).translation;
     }
-    // each move as long as the slower arm needs for it
     let min_secs = |from: [DVec3; 2], to: [DVec3; 2]| -> f64 {
         (0..2)
-            .map(|k| move_secs(&arms[k], from[hand[k]], to[hand[k]], toward[k]))
+            .map(|k| move_secs(&arms[k], from[hand[k]], to[hand[k]], TOWARD[k]))
             .fold(0.0, f64::max)
     };
     let (take, _) = cloth
-        .hang_and_lay_timed(reachable_by_both, tips, -toward[first], &min_secs)
+        .hang_and_lay_timed(reachable_by_both, tips, -TOWARD[first], &min_secs)
         .ok_or("the flat towel would not fit in reach")?;
+    Ok(take)
+}
+
+/// Joint paths this far into each other (m) at the take's own samples
+/// are not played through to see how far: as played they came within
+/// 2.3 cm of it (8 crumples), and a plan whose arms touch is never done.
+const SURE_TOUCH_M: f64 = 0.03;
+
+fn two_arm_plan_as(
+    cloth: &Cloth,
+    q: [&[f64]; 2],
+    first: usize,
+    take: TwoHandScript,
+) -> Res<TwoArmPlan> {
+    let arms = [arm(), arm2()];
+    let toward = TOWARD;
+    let hand = hands(first);
     let unpaced_s = take.duration();
     let paths = take_joints(&take, q, hand)?;
+    let planned_gap = paths[0]
+        .iter()
+        .zip(&paths[1])
+        .map(|(x, y)| arms[0].gap_to(x, &arms[1], y))
+        .fold(f64::INFINITY, f64::min);
+    if planned_gap < -SURE_TOUCH_M {
+        return Err(format!(
+            "the arms would touch ({:.0} mm)",
+            -1e3 * planned_gap
+        ));
+    }
     let (times, pace) = take_pace(&take, &paths);
     let seqs = paths.each_ref().map(|p| with_start(p));
     let ends: Vec<f64> = pace
@@ -2562,6 +2619,22 @@ fn good_enough(p: &TwoArmPlan) -> bool {
     p.limit_use <= 1.0 + 1e-6 && p.gap >= CLEAR_M && p.settled >= GOOD_ENOUGH
 }
 
+/// A cloth covering this share of its flat area is already spread: the
+/// two arms do not plan to spread it.
+const ALREADY_FLAT: f64 = 0.98;
+
+/// Refuses at once a cloth that is already spread.
+fn not_flat_yet(cloth: &Cloth) -> Res<()> {
+    let c = cloth.coverage();
+    if c >= ALREADY_FLAT {
+        return Err(format!(
+            "it is already {:.0}% flat: nothing to spread",
+            100.0 * c
+        ));
+    }
+    Ok(())
+}
+
 /// The two-arm plans tried at most: either arm first, hands as they come
 /// then turned.
 const WAYS: usize = 4;
@@ -2577,10 +2650,12 @@ fn cloth_two_plan(req: &Value) -> Res<Value> {
         let mut sim = c.borrow_mut();
         if way == 0 || sim.two_from.is_none() {
             sim.two.clear();
+            sim.two_takes = [None, None];
             sim.two_from = Some(sim.cloth.clone());
         }
         let from = sim.two_from.clone().expect("set above");
-        let plan = two_arm_plan(&from, [&q, &q2], way);
+        not_flat_yet(&from)?;
+        let plan = two_arm_plan(&from, [&q, &q2], way, &mut sim.two_takes);
         let reply = match &plan {
             Ok(p) => json!({
                 "predicted": p.settled,
@@ -2620,11 +2695,13 @@ fn cloth_two(req: &Value) -> Res<Value> {
             .take()
             .filter(|_| !plans.is_empty())
             .unwrap_or_else(|| sim.cloth.clone());
+        not_flat_yet(&from)?;
         let before = from.coverage();
         let mut failed = None;
         if plans.is_empty() {
+            let mut takes: Takes = [None, None];
             for way in 0..WAYS {
-                match two_arm_plan(&from, [&q, &q2], way) {
+                match two_arm_plan(&from, [&q, &q2], way, &mut takes) {
                     Ok(p) => {
                         let enough = good_enough(&p);
                         plans.push(p);
