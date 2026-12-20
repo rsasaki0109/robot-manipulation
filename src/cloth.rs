@@ -540,6 +540,12 @@ impl Cloth {
         self.straight_compliance *= scale;
     }
 
+    /// Moves the whole cloth by `by` (m), as it is: where it really lies
+    /// when it was seen `by` off.
+    pub fn shift(&mut self, by: DVec3) {
+        self.positions.iter_mut().for_each(|p| *p += by);
+    }
+
     /// Sets how easily the cloth bends: the XPBD compliance (m/N) of its
     /// bending links (between particles two apart), 0.5 by default.
     /// Smaller is stiffer (felt, card), larger limper (silk); keep it

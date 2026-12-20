@@ -141,6 +141,7 @@ pub fn handle(request: &str) -> String {
                 "cloth_two_plan" => cloth_two_plan(&req),
                 "cloth_two_begin" => cloth_two_begin(),
                 "cloth_two_add" => cloth_two_add(&req),
+                "cloth_two_check" => cloth_two_check(&req),
                 "cloth_two" => cloth_two(&req),
                 _ => Err(format!("unknown command {cmd:?}")),
             }
@@ -1903,6 +1904,12 @@ fn tilted_path(
 #[derive(serde::Serialize, serde::Deserialize)]
 struct TwoArmPlan {
     script: TwoHandScript,
+    /// The way it is ([`WAYS`]), and whether its take was simulated afresh
+    /// for the turned hands (see [`two_arm_plan`]).
+    #[serde(default)]
+    way: usize,
+    #[serde(default)]
+    fresh_take: bool,
     /// Whether [`track`] turned the hands (see [`TURN_HANDS`]).
     turned: bool,
     /// The share of its flat area the cloth covers at the end, once it
@@ -2499,10 +2506,64 @@ fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], way: usize, takes: &mut Takes) ->
     TURN_HANDS.set(way >= 2);
     let mut plan = take.and_then(|t| two_arm_plan_as(cloth, q, first, t));
     if way >= 2 && plan.is_err() {
-        plan = two_arm_take(cloth, q, first).and_then(|t| two_arm_plan_as(cloth, q, first, t));
+        plan = two_arm_take(cloth, q, first)
+            .and_then(|t| two_arm_plan_as(cloth, q, first, t))
+            .map(|p| TwoArmPlan {
+                fresh_take: true,
+                ..p
+            });
     }
     TURN_HANDS.set(false);
-    plan
+    plan.map(|p| TwoArmPlan { way, ..p })
+}
+
+/// What a real cell does not know exactly, for [`cloth_two_check`]: the
+/// cloth as the robot plays on it, against the one it planned on.
+const CHECKS: [(&str, f64, [f64; 2]); 4] = [
+    ("a slipperier table (friction ×0.5)", 0.5, [0.0, 0.0]),
+    ("a grippier table (friction ×1.5)", 1.5, [0.0, 0.0]),
+    (
+        "the cloth 1 cm off in x from where it was seen",
+        1.0,
+        [0.01, 0.0],
+    ),
+    (
+        "the cloth 1 cm off in y from where it was seen",
+        1.0,
+        [0.0, 0.01],
+    ),
+];
+
+/// Plays the plan `way` (its take simulated afresh where `fresh`) on the
+/// cloth as [`CHECKS`] `check` has it, instead of as it was planned on:
+/// the same joint paths, the catches servoed onto the cloth as it is.
+fn two_arm_check(
+    cloth: &Cloth,
+    q: [&[f64]; 2],
+    way: usize,
+    fresh: bool,
+    takes: &mut Takes,
+    check: usize,
+) -> Res<f64> {
+    let (_, friction, off) = CHECKS[check];
+    let mut played = cloth.clone();
+    played.friction *= friction;
+    played.shift(DVec3::new(off[0], off[1], 0.0));
+    let first = way % 2;
+    TURN_HANDS.set(way >= 2);
+    let take = if fresh {
+        two_arm_take(cloth, q, first)
+    } else {
+        TURN_HANDS.set(false);
+        let t = takes[first]
+            .get_or_insert_with(|| two_arm_take(cloth, q, first))
+            .clone();
+        TURN_HANDS.set(way >= 2);
+        t
+    };
+    let plan = take.and_then(|t| two_arm_plan_as(&played, q, first, t));
+    TURN_HANDS.set(false);
+    plan.map(|p| p.settled)
 }
 
 /// The two-arm take each arm lifting first leads to, worked out once
@@ -2692,6 +2753,8 @@ fn two_arm_plan_as(
         })
         .fold(used, f64::max);
     Ok(TwoArmPlan {
+        way: 0,
+        fresh_take: false,
         turned: TURN_HANDS.get(),
         script,
         settled: settled_coverage(&after),
@@ -2792,6 +2855,29 @@ fn cloth_two_begin() -> Res<Value> {
         sim.two_from = Some(sim.cloth.clone());
         let cloth = serde_json::to_value(&sim.cloth).map_err(|e| e.to_string())?;
         Ok(json!({ "cloth": cloth }))
+    })
+}
+
+/// How the plan `way` (see [`two_arm_check`]) does on the cloth as
+/// [`CHECKS`] `check` has it, for a planning worker while the arms play it:
+/// from the worker's own cloth and takes ([`cloth_two_plan`]).
+fn cloth_two_check(req: &Value) -> Res<Value> {
+    let q = joints(&req["q"], &arm())?;
+    let q2 = joints(&req["q2"], &arm2())?;
+    let way = req["way"].as_u64().unwrap_or(0).min(WAYS as u64 - 1) as usize;
+    let check = req["check"]
+        .as_u64()
+        .unwrap_or(0)
+        .min(CHECKS.len() as u64 - 1) as usize;
+    let fresh = req["fresh"].as_bool() == Some(true);
+    CLOTH.with(|c| {
+        let mut sim = c.borrow_mut();
+        let from = sim.two_from.clone().ok_or("no spread planned here")?;
+        let got = two_arm_check(&from, [&q, &q2], way, fresh, &mut sim.two_takes, check);
+        Ok(match got {
+            Ok(s) => json!({ "check": CHECKS[check].0, "settled": s }),
+            Err(e) => json!({ "check": CHECKS[check].0, "failed": e }),
+        })
     })
 }
 
@@ -2976,6 +3062,9 @@ fn cloth_two(req: &Value) -> Res<Value> {
             "first": if ha == 0 { 1 } else { 2 },
             "tried": tried,
             "turned": p.turned,
+            "way": p.way,
+            "fresh_take": p.fresh_take,
+            "checks": CHECKS.len(),
             "arm_gap": finite(p.gap),
             "limit_use": p.limit_use,
             "unpaced_s": p.unpaced_s,
@@ -3140,6 +3229,33 @@ mod tests {
             .as_f64()
             .unwrap();
         assert!((got - predicted).abs() < 1e-9, "{got} vs {predicted}");
+    }
+
+    #[test]
+    fn a_plan_is_checked_against_what_the_cell_does_not_know() {
+        let call = |r: Value| -> Value {
+            let v: Value = serde_json::from_str(&handle(&r.to_string())).unwrap();
+            assert!(v.get("error").is_none(), "{r}: {v}");
+            v
+        };
+        call(json!({"cmd": "cloth_reset"}));
+        assert!(play_cloth(&call(
+            json!({"cmd": "cloth_plan", "kind": "crumple", "q": HOME})
+        )));
+        let plan = call(json!({"cmd": "cloth_two_plan", "q": HOME, "q2": HOME, "way": 0}));
+        let t = std::time::Instant::now();
+        for check in 0..CHECKS.len() {
+            let r = call(
+                json!({"cmd": "cloth_two_check", "q": HOME, "q2": HOME, "way": 0, "check": check}),
+            );
+            eprintln!("{} -> {}", plan["predicted"], r);
+            let s = r["settled"].as_f64();
+            assert!(
+                r["failed"].is_string() || s.is_some_and(|s| (0.0..=1.01).contains(&s)),
+                "{r}"
+            );
+        }
+        eprintln!("checked in {:.1} s", t.elapsed().as_secs_f64());
     }
 
     #[test]

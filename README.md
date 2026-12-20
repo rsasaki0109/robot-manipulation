@@ -71,8 +71,16 @@ a Franka Panda planned live by this crate compiled to WebAssembly, with no
 server behind it.
 
 <p align="center">
-  <a href="https://rsasaki0109.github.io/robot-manipulation/"><img src="docs/web.png" alt="The interactive simulation's active-grasp tab: a Panda over a bar on a table, blue and orange dots for where the robot believes the bar and its centre of mass are, a grey marker where a touch found nothing, and the panel with P(lift), the uncertainties and a log of actions" width="900"></a>
+  <a href="docs/features.mp4"><picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/features.png">
+    <img src="docs/features.gif" alt="A montage of the page, captured from it: Plan, the Panda goes around a post on a planned path; Pick and place, a cube is grasped, carried and set down; Active manipulation, the arm touches beside a bar twice, finds it, hefts it, then grasps it over its heavy end and lifts it; Cloth, a towel is crumpled; then two Pandas look ahead by simulating the whole move, lift the towel by its highest point, catch its lowest corner and the corner beside it, hold it up as a curtain and lay it flat at a real cell's pace; the closing card shows 93% predicted, 93% got, and 63 to 84% if the table's friction is half or one and a half times what was assumed or the towel is 1 cm off" width="900">
+  </picture></a>
 </p>
+
+<p align="center"><sub>Captured from the page (<a href="docs/features.mp4">MP4</a>). Each frame
+advances the page by exactly 1/30 s, so the motion plays at the page's own pace;
+the parts marked sped up are sped up in the video only. The look-ahead was slower
+on the capture machine than the page reports, so that part says only "sped up".</sub></p>
 
 - **Plan**: drag the goal gripper and the obstacles; the ghost arm is the
   pose IK solution (red when it collides), and *Plan & move* runs
@@ -167,6 +175,19 @@ server behind it.
   scarves less so (79% on average, 88% before), and one more crumple is
   refused (18 of 22 against 19). All 22 took 816 s to plan one way after
   another natively, against 634 s.
+
+  **Checked against what the cell does not know.** A planner that only
+  plans collision-free paths cannot say how a cloth will come out; this
+  one predicts it, and then asks how far to trust that. While the arms
+  play the chosen plan, the two planning workers play the very same joint
+  paths (the catches servoed onto the cloth as it is) on four cells it
+  might really be: the table half or one and a half times as grippy, and
+  the cloth 1 cm off, in x or in y, from where it was seen. The page shows
+  the range beside the prediction and what it got. On one towel: 73%
+  predicted, 50–82% across the four, the worst a 1 cm error across the
+  table; on another, 85% predicted and got, 38–92%, the worst a grippier
+  table. (Shown, not yet used to choose: choosing by the worst case would
+  cost four plays a way.)
 
   **In air, at real fabric weights.** The page's cloths weighed what
   their bending had been tuned at, 500–900 g/m², and fell as if in a
