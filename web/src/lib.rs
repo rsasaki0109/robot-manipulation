@@ -139,6 +139,8 @@ pub fn handle(request: &str) -> String {
                 "cloth_spread" => Ok(cloth_spread()),
                 "cloth_rollout" => cloth_rollout(&req),
                 "cloth_two_plan" => cloth_two_plan(&req),
+                "cloth_two_begin" => cloth_two_begin(),
+                "cloth_two_add" => cloth_two_add(&req),
                 "cloth_two" => cloth_two(&req),
                 _ => Err(format!("unknown command {cmd:?}")),
             }
@@ -1798,7 +1800,7 @@ fn tilted_path(
     // samples an eased change of posture from a to b needs to keep within
     // 70% of the Panda's joint speed and acceleration limits
     let needs = |a: &[f64], b: &[f64]| -> usize {
-        let l = JointRateLimits::panda();
+        let l = cell_limits();
         let t = a
             .iter()
             .zip(b)
@@ -1882,7 +1884,9 @@ fn tilted_path(
     Ok(out)
 }
 
-/// One way to share the two-handed spread between the arms.
+/// One way to share the two-handed spread between the arms (passed as
+/// JSON from the page's planning workers).
+#[derive(serde::Serialize, serde::Deserialize)]
 struct TwoArmPlan {
     script: TwoHandScript,
     /// Whether [`track`] turned the hands (see [`TURN_HANDS`]).
@@ -1934,7 +1938,31 @@ fn holding(script: &TwoHandScript) -> Vec<[bool; 2]> {
 /// frames `STEP - 1`, `2 STEP - 1`, ...
 const STEP: usize = 2;
 
-/// Fraction of the Panda's joint limits a take is planned and paced to:
+/// The share of the Panda's datasheet joint speed and acceleration limits
+/// a real cell would run it at (as MoveIt scales a plan's speed and
+/// acceleration; its generated configs default to 10%). Everything the two
+/// arms do is held within these "cell limits".
+const VELOCITY_SCALING: f64 = 0.5;
+const ACCELERATION_SCALING: f64 = 0.3;
+/// The fastest a fingertip moves (m/s): the reduced speed of ISO 10218-1
+/// for a robot working beside people.
+const TIP_SPEED: f64 = 0.25;
+/// Seconds the Franka Hand takes to close on a pinch or open from one, the
+/// arms still meanwhile: [`PINCH_OPEN_M`] at 50 mm/s per finger.
+const GRIP_S: f64 = PINCH_OPEN_M / 2.0 / 0.05;
+
+/// The Panda's joint limits as a real cell runs it ([`VELOCITY_SCALING`],
+/// [`ACCELERATION_SCALING`]).
+fn cell_limits() -> JointRateLimits {
+    let mut l = JointRateLimits::panda();
+    l.velocity.iter_mut().for_each(|v| *v *= VELOCITY_SCALING);
+    l.acceleration
+        .iter_mut()
+        .for_each(|a| *a *= ACCELERATION_SCALING);
+    l
+}
+
+/// Fraction of the cell's joint limits a take is planned and paced to:
 /// the rest is left for the catching hands' servoing.
 const PACE_MARGIN: f64 = 0.6;
 /// Seconds over which a catching hand closes in on its particle as the
@@ -2056,11 +2084,27 @@ fn smooth(from: &[f64], path: &[Vec<f64>]) -> Vec<Vec<f64>> {
 /// Panda's joint limits, from rest to rest, and how long each frame of
 /// `script` then lasts.
 fn take_pace(script: &TwoHandScript, paths: &[Vec<Vec<f64>>; 2]) -> (Vec<f64>, Vec<f64>) {
-    let mut l = JointRateLimits::panda();
+    let mut l = cell_limits();
     l.velocity.iter_mut().for_each(|v| *v *= PACE_MARGIN);
     l.acceleration.iter_mut().for_each(|a| *a *= PACE_MARGIN);
     let seqs = paths.each_ref().map(|p| with_start(p));
     let m = seqs[0].len();
+    // the fingertips within their share of [`TIP_SPEED`]
+    let arms = [arm(), arm2()];
+    let tips: [Vec<DVec3>; 2] = std::array::from_fn(|k| {
+        seqs[k]
+            .iter()
+            .map(|q| arms[k].end_effector(q).translation)
+            .collect()
+    });
+    let at_least: Vec<f64> = (0..m - 1)
+        .map(|i| {
+            (0..2)
+                .map(|k| tips[k][i].distance(tips[k][i + 1]))
+                .fold(0.0, f64::max)
+                / (PACE_MARGIN * TIP_SPEED)
+        })
+        .collect();
     // the arms come to rest where a gripper closes: the catch can then
     // wait on the cloth without a jolt
     let mut cuts: Vec<usize> = script
@@ -2080,7 +2124,7 @@ fn take_pace(script: &TwoHandScript, paths: &[Vec<Vec<f64>>; 2]) -> (Vec<f64>, V
             &[&seqs[0][from..=to], &seqs[1][from..=to]],
             &[&l, &l],
             DT,
-            &[],
+            &at_least[from..to],
         );
         let base = *t.last().unwrap();
         t.extend(piece[1..].iter().map(|x| base + x));
@@ -2136,10 +2180,11 @@ fn move_secs(arm: &SerialChain, from: DVec3, to: DVec3, toward: f64) -> f64 {
     let qs: Vec<&[f64]> = std::iter::once(start.q.as_slice())
         .chain(path.iter().map(Vec::as_slice))
         .collect();
-    let l = JointRateLimits::panda();
+    let l = cell_limits();
     let n = N as f64;
     let half_pi = std::f64::consts::FRAC_PI_2;
-    let mut secs: f64 = 0.0;
+    // the fingertips, eased, peak at pi / 2 their mean speed
+    let mut secs: f64 = half_pi * from.distance(to) / (PACE_MARGIN * TIP_SPEED);
     for i in 0..7 {
         let (v, a) = (PACE_MARGIN * l.velocity[i], PACE_MARGIN * l.acceleration[i]);
         // the joint's rate and curvature along the line (per unit of it)
@@ -2226,7 +2271,7 @@ fn play_take(
     let mut miss: f64 = 0.0;
     let mut dq = [vec![0.0; 7], vec![0.0; 7]];
     let mut dqv = [vec![0.0; 7], vec![0.0; 7]];
-    let lim = JointRateLimits::panda();
+    let lim = cell_limits();
     // each arm's joints as played, their rates, and what they follow
     let mut qo = [seqs[0][0].clone(), seqs[1][0].clone()];
     let mut qv = [vec![0.0; 7], vec![0.0; 7]];
@@ -2236,6 +2281,9 @@ fn play_take(
         tips[hand[k]] = arms[k].end_effector(&seqs[k][0]).translation;
     }
     let (mut f, mut waited) = (0, 0.0);
+    // the frame whose events are out, the frame the hand has closed in
+    // for, and how long (s) the arms still hold for the gripper
+    let (mut emitted, mut closed_for, mut grip_left) = (usize::MAX, usize::MAX, 0.0);
     // the cloth a frame ago, and that frame's length
     let mut was = c.positions().to_vec();
     let mut last_dt = 1.0 / take.fps;
@@ -2244,23 +2292,28 @@ fn play_take(
     let mut fine_t = vec![0.0];
     let mut fine: [Vec<Vec<f64>>; 2] = [vec![seqs[0][0].clone()], vec![seqs[1][0].clone()]];
     while f < n {
-        // the take's events at f, unless a hand would close too far off
-        let wait = waited < CATCH_WAIT_S
+        // the take's events at f, unless a hand would close too far off;
+        // the arms still while a hand closes, and after one opens
+        let catching = emitted != f
+            && waited < CATCH_WAIT_S
             && take.events.iter().any(|&(g, e)| {
                 g == f
                     && matches!(e, HandEvent::Grasp { hand: h, particle }
                         if c.positions()[particle].distance(tips[h]) > CATCH_TOL_M)
             });
-        let before = if f == 0 { 0.0 } else { ends[f - 1] };
-        let (t_end, dt) = if wait {
-            waited += 1.0 / take.fps;
-            (before, 1.0 / take.fps)
-        } else {
-            waited = 0.0;
-            (ends[f], ends[f] - before)
+        let grasp_at = |f: usize| {
+            take.events
+                .iter()
+                .any(|&(g, e)| g == f && matches!(e, HandEvent::Grasp { .. }))
         };
+        if !catching && emitted != f && closed_for != f && grasp_at(f) {
+            closed_for = f;
+            grip_left = GRIP_S;
+        }
+        let before = if f == 0 { 0.0 } else { ends[f - 1] };
         let out = script.tips.len();
-        if !wait {
+        if !catching && grip_left <= 1e-9 && emitted != f {
+            emitted = f;
             while phase < take.phases.len() && take.phases[phase].0 <= f {
                 script.phases.push((out, take.phases[phase].1.clone()));
                 phase += 1;
@@ -2273,9 +2326,24 @@ fn play_take(
                         closed_off[h] = off[h];
                         closed_at[h] = before;
                     }
+                    if let HandEvent::Release { .. } = e {
+                        grip_left = GRIP_S;
+                    }
                 }
             }
         }
+        let gripping = grip_left > 1e-9;
+        let wait = catching || gripping;
+        let (t_end, dt) = if gripping {
+            grip_left -= 1.0 / take.fps;
+            (before, 1.0 / take.fps)
+        } else if catching {
+            waited += 1.0 / take.fps;
+            (before, 1.0 / take.fps)
+        } else {
+            waited = 0.0;
+            (ends[f], ends[f] - before)
+        };
         // the arms are controlled in steps of 1 / fps at most, so their
         // accelerations are limited however long the frame lasts
         let parts = ((dt * take.fps - 1e-6).ceil() as usize).max(1);
@@ -2306,7 +2374,7 @@ fn play_take(
                 }
                 // a critically damped follower, its rate and acceleration
                 // capped; while the plan waits it may move faster
-                let boost = if wait { SERVO_WAIT_BOOST } else { 1.0 };
+                let boost = if catching { SERVO_WAIT_BOOST } else { 1.0 };
                 let omega = 2.0 * std::f64::consts::PI * SERVO_HZ * boost.sqrt();
                 let acc = (omega * omega * (want - off[h]) + 2.0 * omega * (want_v - vel[h]))
                     .clamp_length_max(SERVO_ACC * boost);
@@ -2326,7 +2394,11 @@ fn play_take(
                 // the joints' change from the path follows the IK's within
                 // the share of the joint limits the path leaves free (all
                 // of them while it waits), braking in time
-                let share = if wait { SERVO_WAIT_SHARE } else { SERVO_SHARE };
+                let share = if catching {
+                    SERVO_WAIT_SHARE
+                } else {
+                    SERVO_SHARE
+                };
                 for i in 0..qk.len() {
                     let err = qk[i] - qp[i] - dq[k][i];
                     let (vmax, amax) = (share * lim.velocity[i], share * lim.acceleration[i]);
@@ -2502,7 +2574,7 @@ fn two_arm_plan_as(
     }
     // every DT, as played
     let ends = script.frame_ends();
-    let l = JointRateLimits::panda();
+    let l = cell_limits();
     let paths: [Vec<Vec<f64>>; 2] = std::array::from_fn(|k| sample_at(&fine[k], &fine_t, DT));
     let used = (0..2)
         .map(|k| limit_use(&seqs[k][0], &paths[k], &l, DT))
@@ -2523,13 +2595,27 @@ fn two_arm_plan_as(
     };
     // turning the hands, and back to the ready pose, within the limits
     // (as played, with as much to spare)
-    let mut near = JointRateLimits::panda();
+    let mut near = cell_limits();
     near.velocity.iter_mut().for_each(|v| *v *= OUTPUT_SHARE);
     near.acceleration
         .iter_mut()
         .for_each(|a| *a *= OUTPUT_SHARE);
     let even = |seqs: [Vec<Vec<f64>>; 2]| -> [Vec<Vec<f64>>; 2] {
-        let t = retime_samples(&[&seqs[0], &seqs[1]], &[&near, &near], DT, &[]);
+        // the fingertips within the same share of TIP_SPEED
+        let at_least: Vec<f64> = (1..seqs[0].len())
+            .map(|i| {
+                (0..2)
+                    .map(|k| {
+                        arms[k]
+                            .end_effector(&seqs[k][i])
+                            .translation
+                            .distance(arms[k].end_effector(&seqs[k][i - 1]).translation)
+                    })
+                    .fold(0.0, f64::max)
+                    / (OUTPUT_SHARE * TIP_SPEED)
+            })
+            .collect();
+        let t = retime_samples(&[&seqs[0], &seqs[1]], &[&near, &near], DT, &at_least);
         [sample_at(&seqs[0], &t, DT), sample_at(&seqs[1], &t, DT)]
     };
     let turn = even(std::array::from_fn(|k| {
@@ -2640,23 +2726,30 @@ fn not_flat_yet(cloth: &Cloth) -> Res<()> {
 const WAYS: usize = 4;
 
 /// Works out the two-armed spread `way` (below [`WAYS`]: arm `way % 2`
-/// lifting first, hands turned from 2) and keeps it for `cloth_two` (the
-/// first, 0, starts afresh): one call each, so the page can show progress.
+/// lifting first, hands turned from 2) and keeps it for `cloth_two`: one
+/// call each, so the page can show progress. It starts afresh from the
+/// cloth now with way 0, or from `cloth` where given (a planning worker's
+/// copy of [`cloth_two_begin`]'s), and with `export` replies with the plan
+/// itself, for [`cloth_two_add`].
 fn cloth_two_plan(req: &Value) -> Res<Value> {
     let q = joints(&req["q"], &arm())?;
     let q2 = joints(&req["q2"], &arm2())?;
     let way = req["way"].as_u64().unwrap_or(0).min(WAYS as u64 - 1) as usize;
+    let given: Option<Cloth> = match req.get("cloth") {
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| format!("cloth: {e}"))?),
+        None => None,
+    };
     CLOTH.with(|c| {
         let mut sim = c.borrow_mut();
-        if way == 0 || sim.two_from.is_none() {
+        if given.is_some() || way == 0 || sim.two_from.is_none() {
             sim.two.clear();
             sim.two_takes = [None, None];
-            sim.two_from = Some(sim.cloth.clone());
+            sim.two_from = Some(given.unwrap_or_else(|| sim.cloth.clone()));
         }
         let from = sim.two_from.clone().expect("set above");
         not_flat_yet(&from)?;
         let plan = two_arm_plan(&from, [&q, &q2], way, &mut sim.two_takes);
-        let reply = match &plan {
+        let mut reply = match &plan {
             Ok(p) => json!({
                 "predicted": p.settled,
                 "arm_gap": finite(p.gap),
@@ -2665,9 +2758,41 @@ fn cloth_two_plan(req: &Value) -> Res<Value> {
             Err(e) => json!({ "failed": e }),
         };
         if let Ok(p) = plan {
+            if req["export"].as_bool() == Some(true) {
+                reply["plan"] = serde_json::to_value(&p).map_err(|e| e.to_string())?;
+            }
             sim.two.push(p);
         }
         Ok(reply)
+    })
+}
+
+/// Starts planning the two-armed spread from the cloth as it is now, for
+/// planning workers: the cloth, for [`cloth_two_plan`]'s `cloth`.
+fn cloth_two_begin() -> Res<Value> {
+    CLOTH.with(|c| {
+        let mut sim = c.borrow_mut();
+        not_flat_yet(&sim.cloth)?;
+        sim.two.clear();
+        sim.two_takes = [None, None];
+        sim.two_from = Some(sim.cloth.clone());
+        let cloth = serde_json::to_value(&sim.cloth).map_err(|e| e.to_string())?;
+        Ok(json!({ "cloth": cloth }))
+    })
+}
+
+/// Keeps a plan a planning worker worked out (from [`cloth_two_begin`]'s
+/// cloth) for `cloth_two`.
+fn cloth_two_add(req: &Value) -> Res<Value> {
+    let p: TwoArmPlan =
+        serde_json::from_value(req["plan"].clone()).map_err(|e| format!("plan: {e}"))?;
+    CLOTH.with(|c| {
+        let mut sim = c.borrow_mut();
+        if sim.two_from.is_none() {
+            return Err("no spread being planned".to_string());
+        }
+        sim.two.push(p);
+        Ok(json!({ "plans": sim.two.len() }))
     })
 }
 
@@ -2750,12 +2875,32 @@ fn cloth_two(req: &Value) -> Res<Value> {
         }
         let n = p.script.tips.len();
         // jaw openings: shut while holding, closing over 8 frames before
+        // the hand closes over the GRIP_S before it holds, and opens over
+        // the GRIP_S after it lets go (the arms still meanwhile)
+        let frame_ends = p.script.frame_ends();
+        let at = |f: usize| {
+            if f == 0 {
+                0.0
+            } else {
+                frame_ends[(f - 1).min(n - 1)]
+            }
+        };
         let opening = |f: usize, h: usize| -> f64 {
             if p.held[f][h] {
                 return 0.0;
             }
-            let soon = (f..(f + 8).min(n + 1)).find(|&g| p.held[g][h]);
-            soon.map_or(PINCH_OPEN_M, |g| PINCH_OPEN_M * (g - f) as f64 / 8.0)
+            let t = at(f);
+            let soon = (f..=n)
+                .take_while(|&g| at(g) - t < GRIP_S)
+                .find(|&g| p.held[g][h])
+                .map(|g| at(g) - t);
+            let since = (0..f)
+                .rev()
+                .take_while(|&g| t - at(g) < GRIP_S)
+                .find(|&g| p.held[g][h])
+                .map(|g| t - at(g + 1));
+            let gap = soon.into_iter().chain(since).fold(GRIP_S, f64::min);
+            PINCH_OPEN_M * (gap / GRIP_S).clamp(0.0, 1.0)
         };
         let [pa, pb] = &p.paths;
         let [ha, hb] = p.hand;
@@ -2930,6 +3075,60 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_from_a_planning_worker_plays_as_predicted() {
+        let call = |r: Value| -> Value {
+            let v: Value = serde_json::from_str(&handle(&r.to_string())).unwrap();
+            assert!(v.get("error").is_none(), "{r}: {v}");
+            v
+        };
+        call(json!({"cmd": "cloth_reset"}));
+        assert!(play_cloth(&call(
+            json!({"cmd": "cloth_plan", "kind": "crumple", "q": HOME})
+        )));
+        let cloth = call(json!({"cmd": "cloth_two_begin"}))["cloth"].clone();
+        // a worker: another thread, its own planner
+        let reply: Value = std::thread::spawn(move || {
+            let r = json!({"cmd": "cloth_two_plan", "q": HOME, "q2": HOME, "way": 0,
+                "export": true, "cloth": cloth});
+            serde_json::from_str(&handle(&r.to_string())).unwrap()
+        })
+        .join()
+        .unwrap();
+        assert!(reply.get("plan").is_some(), "{}", reply["failed"]);
+        // as the page itself would plan it
+        let here = call(json!({"cmd": "cloth_two_plan", "q": HOME, "q2": HOME, "way": 0}));
+        assert_eq!(here["predicted"], reply["predicted"], "{here}");
+        call(json!({"cmd": "cloth_two_begin"}));
+        // the page goes on simulating meanwhile
+        for _ in 0..30 {
+            cloth_step(0.3, 0.0, 0.6, 0, CLOTH_DT);
+        }
+        call(json!({"cmd": "cloth_two_add", "plan": reply["plan"]}));
+        let plan: Value = serde_json::from_str(&handle(
+            &json!({"cmd": "cloth_two", "q": HOME, "q2": HOME}).to_string(),
+        ))
+        .unwrap();
+        if plan.get("error").is_some() {
+            // refused (no flatter): nothing to play
+            return;
+        }
+        assert_eq!(plan["tried"], 1);
+        let predicted = plan["predicted"].as_f64().unwrap();
+        assert_eq!(predicted, reply["predicted"].as_f64().unwrap());
+        let mut to = 0;
+        while cloth_script_to(to) > 0 {
+            to += 2;
+        }
+        for _ in 0..240 {
+            cloth_step(0.3, 0.0, 0.6, 0, CLOTH_DT);
+        }
+        let got = call(json!({"cmd": "cloth_state"}))["coverage"]
+            .as_f64()
+            .unwrap();
+        assert!((got - predicted).abs() < 1e-9, "{got} vs {predicted}");
+    }
+
+    #[test]
     fn two_arms_spread_a_crumpled_towel() {
         let call = |r: Value| -> Value {
             let v: Value = serde_json::from_str(&handle(&r.to_string())).unwrap();
@@ -2969,7 +3168,7 @@ mod tests {
         }
         // both arms keep within the Panda's joint speed and acceleration
         // limits all the way, from rest to rest
-        let l = JointRateLimits::panda();
+        let l = cell_limits();
         for key in ["q", "q2"] {
             let qs: Vec<Vec<f64>> = plan["segments"]
                 .as_array()

@@ -148,15 +148,44 @@ server behind it.
   laid differently at the arms' pace (one take: 95% planned, 31% played),
   so the prediction meant little.
 
+  **A real cell's pace.** Held to 90% of the Panda's datasheet limits,
+  the arms moved the fingertips at up to 0.45 m/s and the wrist joints at
+  90% of their top speed, and each hand closed in an instant while its
+  arm moved on: faster than a Panda working beside people would run (a
+  move took about 37 s). The limits are now a real cell's, everything
+  else held to its shares of them as before:
+
+  | | before | now |
+  |---|---|---|
+  | joint speed / acceleration | 100% of the datasheet | 50% / 30% (MoveIt scales a plan's the same way; its generated configs default to 10%) |
+  | fingertip speed | not limited (up to 0.45 m/s) | 0.25 m/s at most, the reduced speed of ISO 10218-1 (0.15 m/s planned, the rest for the catch servo) |
+  | the gripper | closes in an instant, the arm moving | closes (or opens) in 0.3 s, both arms still: 15 mm at 50 mm/s per finger, the Franka Hand's speed |
+  | one spread | 28–43 s | 61–90 s |
+
+  At this pace the cloth hangs and lays differently: of the 22 crumples
+  above, the towels came out about as flat (87% against 86%), but the
+  scarves less so (79% on average, 88% before), and one more crumple is
+  refused (18 of 22 against 19). All 22 took 816 s to plan one way after
+  another natively, against 634 s.
+
+  The slower move takes longer to simulate, so the page simulates the
+  ways side by side, either arm first in a planning worker of its own
+  (a Web Worker, one per core), each keeping its cloth take for the
+  turned hands; the cloth goes to the workers as JSON, parsed back
+  exactly (`float_roundtrip`), so what a worker predicts is what the page
+  gets.
+
 | 22 crumples of every material, through the page's planner | done | flat area after (towels) | joint limits | catch miss | move |
 |---|---|---|---|---|---|
 | fingertips only, not retimed (before; the earlier cloth model) | 19 of 22 | 10 of 10 towels, 96.5% | not checked (up to ~3× speed, ~10× acceleration) | — | ~16 s |
 | within the Panda's joint limits | 12 of 22 | 8 of 10 towels, 88% (4 of 8 ≥ 90%) | ≤ 92% | ≤ 1 cm | 27–35 s |
 | and a scarf by its long edge | 15 of 22 (all 4 scarves) | 8 of 10 towels, 88% | ≤ 92% | ≤ 1 cm | 27–43 s |
 | and the hands turned where the plain ways fall short | 18 of 22 (3 of 4 napkins) | 9 of 10 towels, 86% (6 of 9 ≥ 90%) | ≤ 93% | ≤ 1 cm | 29–43 s |
-| and the take shared by the turned ways (now) | 19 of 22 (all 10 towels; the 2 felts already flat) | 10 of 10 towels, 86% (5 of 10 ≥ 90%) | ≤ 95% | ≤ 1 cm | 28–43 s |
+| and the take shared by the turned ways | 19 of 22 (all 10 towels; the 2 felts already flat) | 10 of 10 towels, 86% (5 of 10 ≥ 90%) | ≤ 95% | ≤ 1 cm | 28–43 s |
+| at a real cell's pace (now, below) | 18 of 22 (all 4 scarves, 3 of 4 napkins; the 2 felts already flat) | 9 of 10 towels, 87% (4 of 9 ≥ 90%) | ≤ 100% of the cell's (≤ 50% / 30% of the datasheet) | ≤ 1 cm | 61–90 s |
 
-  None is refused for touching arms. The turned hands took 2 of the 3
+  At the earlier pace (the row before last): none is refused for
+  touching arms. The turned hands took 2 of the 3
   that collided before (a towel, whose lowest point hung under the
   other hand, spread only to 59%, and a 20 cm napkin); the third, a
   napkin, keeps the arms apart but would be left no flatter (66% → 37%;
@@ -164,11 +193,10 @@ server behind it.
   changes which way wins on some: a towel refused before is spread to
   87%, a towel from 85% to 94%, a napkin from 85% to 96%; two towels
   go from 96% and 90% to 88%.
-  Planning a way natively takes 10–20 s (each take is simulated and then
-  played again; the cloth's solver is most of it): about 1–20 s in all
-  when the first way is good enough, up to about 70 s when all four are
-  tried; all 22 took 634 s against 790 s before sharing the take. The
-  page shows what it predicted against what it got.
+  Planning a way natively took 10–20 s at that pace (each take is
+  simulated and then played again; the cloth's solver is most of it),
+  about twice as long at a real cell's (below), where the page plans two
+  ways at a time. The page shows what it predicted against what it got.
 
 <p align="center">
   <img src="docs/two-arms.gif" alt="Two Pandas across a table: one lifts a crumpled towel by its highest point, the other catches its lowest corner, the first catches the corner beside it, they hold the edge up as a curtain and lay it flat on the table" width="540">

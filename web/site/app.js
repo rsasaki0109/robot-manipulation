@@ -19,6 +19,41 @@ const wasm = await loadWasm();
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
+/** Two planning workers (their own planners, one per core), or null
+ * where the browser has no workers or fewer than two cores. */
+let plannerPool;
+function planners() {
+  if (plannerPool !== undefined) return plannerPool;
+  plannerPool = null;
+  if (typeof Worker === 'undefined' || (navigator.hardwareConcurrency || 1) < 2) return null;
+  try {
+    plannerPool = [0, 1].map(() => {
+      const w = new Worker('planner.js');
+      const waiting = new Map();
+      let next = 0;
+      w.onmessage = (e) => {
+        const { id, reply } = e.data;
+        const p = waiting.get(id);
+        waiting.delete(id);
+        if (reply.error) p.reject(new Error(reply.error));
+        else p.resolve(reply);
+      };
+      return {
+        ask(req) {
+          return new Promise((resolve, reject) => {
+            const id = next++;
+            waiting.set(id, { resolve, reject });
+            w.postMessage({ id, req });
+          });
+        },
+      };
+    });
+  } catch {
+    plannerPool = null;
+  }
+  return plannerPool;
+}
+
 /** Sends one request to the planner; throws its error. */
 function call(req) {
   const bytes = enc.encode(JSON.stringify(req));
@@ -1089,17 +1124,38 @@ const modes = {};
     setBusy(true);
     try {
       const t0 = performance.now();
-      // either arm first, then both again with the hands turned
-      for (let way = 0; way < 4; way++) {
-        const wayName = `arm ${way % 2 + 1} first${way >= 2 ? ', hands turned' : ''}`;
-        statusEl.textContent = `looking ahead: simulating the whole move, ${wayName}…`;
-        await nextFrame();
-        await nextFrame();
-        const p = call({ cmd: 'cloth_two_plan', q: arm.q, q2: arm2.q, way });
-        log(p.failed ? `${wayName}: ${p.failed}`
-          : `${wayName}: predicted ${pct(p.predicted)}, arms ${cm(p.arm_gap)} apart at the closest`, p.failed || p.arm_gap < 0.01 ? 'bad' : '');
-        // flat enough, the arms apart: no need to try another way
-        if (p.enough) break;
+      const wayName = (way) => `arm ${way % 2 + 1} first${way >= 2 ? ', hands turned' : ''}`;
+      const report = (way, p) => log(p.failed ? `${wayName(way)}: ${p.failed}`
+        : `${wayName(way)}: predicted ${pct(p.predicted)}, arms ${cm(p.arm_gap)} apart at the closest`, p.failed || p.arm_gap < 0.01 ? 'bad' : '');
+      // either arm first, then both again with the hands turned, until one
+      // is flat enough with the arms apart
+      const workers = planners();
+      if (workers) {
+        // each arm first on its own core (each keeps its take for the
+        // turned hands)
+        const { cloth } = call({ cmd: 'cloth_two_begin' });
+        for (const [round, ways] of [[0, [0, 1]], [1, [2, 3]]]) {
+          statusEl.textContent = round === 0
+            ? 'looking ahead: simulating the whole move with either arm first, side by side…'
+            : 'looking ahead: and again with the hands turned…';
+          const replies = await Promise.all(ways.map((way, i) => workers[i].ask({
+            cmd: 'cloth_two_plan', q: arm.q, q2: arm2.q, way, export: true, ...(round === 0 ? { cloth } : {}),
+          })));
+          replies.forEach((p, i) => {
+            report(ways[i], p);
+            if (p.plan) call({ cmd: 'cloth_two_add', plan: p.plan });
+          });
+          if (replies.some((p) => p.enough)) break;
+        }
+      } else {
+        for (let way = 0; way < 4; way++) {
+          statusEl.textContent = `looking ahead: simulating the whole move, ${wayName(way)}…`;
+          await nextFrame();
+          await nextFrame();
+          const p = call({ cmd: 'cloth_two_plan', q: arm.q, q2: arm2.q, way });
+          report(way, p);
+          if (p.enough) break;
+        }
       }
       const r = call({ cmd: 'cloth_two', q: arm.q, q2: arm2.q });
       const ms = performance.now() - t0;
@@ -1116,7 +1172,7 @@ const modes = {};
       const s = call({ cmd: 'cloth_state' });
       stats([
         ['action', 'spread with two arms'],
-        ['look-ahead', `${r.tried} way${r.tried > 1 ? 's' : ''} (either arm first, then with the hands turned; the next only while none leaves it 90% flat with the arms apart) simulated to the end in ${(ms / 1000).toFixed(1)} s`],
+        ['look-ahead', `${r.tried} way${r.tried > 1 ? 's' : ''} (either arm first, side by side where the browser has two cores, then with the hands turned only while none leaves it 90% flat with the arms apart) simulated to the end in ${(ms / 1000).toFixed(1)} s`],
         ['predicted', `${pct(r.before)} → ${pct(r.predicted)}`],
         ['got', `${pct(s.coverage)} of its flat area`],
         ['arms', `arm ${r.first} lifts first${r.turned ? ', hands turned' : ''}; ${cm(r.arm_gap)} apart at the closest (collision capsules)`],
