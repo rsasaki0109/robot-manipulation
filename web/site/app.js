@@ -1232,9 +1232,23 @@ const modes = {};
           if (p.enough) break;
         }
       }
-      const r = call({ cmd: 'cloth_two', q: arm.q, q2: arm2.q });
+      const q0 = arm.q.slice(), q20 = arm2.q.slice();
+      const r = call({ cmd: 'cloth_two', q: q0, q2: q20 });
       const ms = performance.now() - t0;
       log(`two arms: ${r.tried} way${r.tried > 1 ? 's' : ''} simulated in ${(ms / 1000).toFixed(1)} s; arm ${r.first} lifts first; predicted ${pct(r.before)} → ${pct(r.predicted)}`, 'ok');
+      // while the arms play it, the workers play the same plan on the cloth
+      // as a real cell might have it instead: what it does not know exactly
+      let checks = null;
+      if (workers) {
+        const own = r.way % 2;
+        checks = Promise.all([...Array(r.checks).keys()].map((check) =>
+          workers[check < 2 ? own : 1 - own].ask({
+            cmd: 'cloth_two_check', q: q0, q2: q20, way: r.way, fresh: r.fresh_take, check,
+          }).then((c) => {
+            log(c.failed ? `if ${c.check}: ${c.failed}` : `if ${c.check}: ${pct(c.settled)}`, c.failed || c.settled < r.predicted - 0.1 ? 'bad' : '');
+            return c;
+          })));
+      }
       scripted = true;
       await play(r.segments);
       // whatever the arms ran ahead of (a slow frame), play out now
@@ -1243,6 +1257,13 @@ const modes = {};
       show();
       statusEl.textContent = 'settling…';
       await settle();
+      let band = null;
+      if (checks) {
+        statusEl.textContent = 'checking the plan against what the cell does not know…';
+        const cs = await checks;
+        const got = cs.map((c) => (c.failed ? 0 : c.settled));
+        band = `${pct(Math.min(...got))}–${pct(Math.max(...got))} on ${cs.length} cells it might really be (table friction ×0.5 / ×1.5, the cloth 1 cm off where it was seen in x / y); worst: ${cs[got.indexOf(Math.min(...got))].check}`;
+      }
       statusEl.textContent = '';
       const s = call({ cmd: 'cloth_state' });
       stats([
@@ -1250,6 +1271,7 @@ const modes = {};
         ['look-ahead', `${r.tried} way${r.tried > 1 ? 's' : ''} (either arm first, side by side where the browser has two cores, then with the hands turned only while none leaves it 90% flat with the arms apart) simulated to the end in ${(ms / 1000).toFixed(1)} s`],
         ['predicted', `${pct(r.before)} → ${pct(r.predicted)}`],
         ['got', `${pct(s.coverage)} of its flat area`],
+        ...(band ? [['if the cell is off', band]] : []),
         ['arms', `arm ${r.first} lifts first${r.turned ? ', hands turned' : ''}; ${cm(r.arm_gap)} apart at the closest (collision capsules)`],
         ['move', `${r.duration_s.toFixed(1)} s, three catches: highest point, lowest point, the corner beside it`],
       ]);
