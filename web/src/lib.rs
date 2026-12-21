@@ -2711,6 +2711,21 @@ fn two_arm_check(
     check: usize,
 ) -> Res<f64> {
     let (_, friction, off) = CHECKS[check];
+    two_arm_replay(cloth, q, way, fresh, takes, friction, off)
+}
+
+/// Plays the plan `way` (its take simulated afresh where `fresh`) on the
+/// cloth with the table's friction times `friction` and the cloth moved
+/// by `off` (m, in x and y) from where it was planned on.
+fn two_arm_replay(
+    cloth: &Cloth,
+    q: [&[f64]; 2],
+    way: usize,
+    fresh: bool,
+    takes: &mut Takes,
+    friction: f64,
+    off: [f64; 2],
+) -> Res<f64> {
     let mut played = cloth.clone();
     played.friction *= friction;
     played.shift(DVec3::new(off[0], off[1], 0.0));
@@ -3528,8 +3543,7 @@ mod tests {
             let c = coverage();
             assert!((lo..hi).contains(&c), "{kind}: coverage {c}");
             let s = call(json!({"cmd": "cloth_state"}));
-            // a pile still settling stretches a little more than a fold
-            assert!(s["max_stretch"].as_f64().unwrap() < 1.15, "{kind}: {s}");
+            assert!(s["max_stretch"].as_f64().unwrap() < 1.05, "{kind}: {s}");
         }
         // a click-chosen fold, then a second fold on top of the first
         call(json!({"cmd": "cloth_reset"}));
@@ -3625,10 +3639,9 @@ mod tests {
                 assert!(play_cloth(&plan), "{name} {kind}: nothing pinched");
                 let s = call(json!({"cmd": "cloth_state"}));
                 let stretch = s["max_stretch"].as_f64().unwrap();
-                // a crumpled scarf, light in air, can end in a tangle that
-                // friction (between layers and on the table) holds 12%
-                // stretched: a known limit of the solver's friction
-                assert!(stretch.is_finite() && stretch < 1.2, "{name} {kind}: {s}");
+                // nothing is left held stretched (layer friction does not
+                // grow with the cloth's own tension)
+                assert!(stretch.is_finite() && stretch < 1.05, "{name} {kind}: {s}");
                 covers.push((name.to_owned(), kind, s["coverage"].as_f64().unwrap()));
             }
         }
@@ -3732,20 +3745,43 @@ mod tests {
             assert!(v.get("error").is_none(), "{r}: {v}");
             v
         };
-        let cover = || call(json!({"cmd": "cloth_state"}))["coverage"].as_f64().unwrap();
+        let cover = || {
+            call(json!({"cmd": "cloth_state"}))["coverage"]
+                .as_f64()
+                .unwrap()
+        };
         let (mut errs, mut finals) = (Vec::new(), Vec::new());
         for start in ["diagonal", "corner", "half", "crumple"] {
             call(json!({"cmd": "cloth_reset"}));
-            play_cloth(&call(json!({"cmd": "cloth_plan", "kind": start, "q": HOME})));
+            play_cloth(&call(
+                json!({"cmd": "cloth_plan", "kind": start, "q": HOME}),
+            ));
             let first = cover();
             let mut now = first;
             for _ in 0..4 {
-                let n = call(json!({"cmd": "cloth_spread"}))["moves"].as_array().unwrap().len();
+                let n = call(json!({"cmd": "cloth_spread"}))["moves"]
+                    .as_array()
+                    .unwrap()
+                    .len();
                 let Some((best, predicted)) = (0..n)
-                    .map(|i| (i, call(json!({"cmd": "cloth_rollout", "index": i}))["coverage"].as_f64().unwrap()))
-                    .max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
-                if predicted < now + 0.01 { break; }
-                play_cloth(&call(json!({"cmd": "cloth_plan", "kind": "spread", "index": best, "q": HOME})));
+                    .map(|i| {
+                        (
+                            i,
+                            call(json!({"cmd": "cloth_rollout", "index": i}))["coverage"]
+                                .as_f64()
+                                .unwrap(),
+                        )
+                    })
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                else {
+                    break;
+                };
+                if predicted < now + 0.01 {
+                    break;
+                }
+                play_cloth(&call(
+                    json!({"cmd": "cloth_plan", "kind": "spread", "index": best, "q": HOME}),
+                ));
                 now = cover();
                 errs.push(now - predicted);
             }
@@ -3755,6 +3791,135 @@ mod tests {
         let mae = errs.iter().map(|e: &f64| e.abs()).sum::<f64>() / errs.len().max(1) as f64;
         let worst = errs.iter().fold(0.0_f64, |a, e| a.max(e.abs()));
         let mean = finals.iter().sum::<f64>() / finals.len() as f64;
-        eprintln!("SUMMARY moves {} |pred-got| mean {mae:.3} worst {worst:.3} final mean {mean:.3}", errs.len());
+        eprintln!(
+            "SUMMARY moves {} |pred-got| mean {mae:.3} worst {worst:.3} final mean {mean:.3}",
+            errs.len()
+        );
+    }
+    /// Probe: would choosing among the ways by [`CHECKS`] do better on
+    /// deviations the checks never try? Prints one JSON line per crumple.
+    #[test]
+    #[ignore]
+    fn probe_choose_by_check() {
+        const HELD_OUT: [(f64, [f64; 2]); 4] = [
+            (0.7, [0.0, 0.0]),
+            (1.3, [0.0, 0.0]),
+            (1.0, [-0.01, 0.0]),
+            (1.0, [0.0, -0.01]),
+        ];
+        let mut rng = SplitMix64::new(5);
+        let mut cloths = Vec::new();
+        for (m, trials) in [
+            ("towel", 10),
+            ("napkin", 4),
+            ("scarf", 4),
+            ("felt", 2),
+            ("ribbon", 2),
+        ] {
+            for t in 0..trials {
+                handle(&json!({"cmd": "cloth_reset", "material": m}).to_string());
+                let c = CLOTH.with(|c| {
+                    let c = &mut c.borrow_mut().cloth;
+                    let n = c.positions().len();
+                    for _ in 0..(1 + t % 2) {
+                        let k = rng.uniform(0.0, n as f64 - 0.01) as usize;
+                        let p = c.positions()[k];
+                        if c.grasp_particle(0, k) {
+                            let h = rng.uniform(0.2, 0.45);
+                            for i in 1..=60 {
+                                let s = f64::from(i) / 60.0;
+                                c.step(1.0 / 60.0, p + DVec3::Z * h * s);
+                            }
+                            c.release();
+                            for _ in 0..120 {
+                                c.step(1.0 / 60.0, DVec3::ZERO);
+                            }
+                        }
+                    }
+                    c.clone()
+                });
+                cloths.push((format!("{m}{t}"), c));
+            }
+        }
+        let only: Option<String> = std::env::var("PICK").ok();
+        let cloths: Vec<_> = cloths
+            .into_iter()
+            .filter(|(n, _)| only.as_ref().is_none_or(|o| o.split(',').any(|x| x == n)))
+            .collect();
+        let queue = std::sync::Mutex::new(cloths);
+        std::thread::scope(|sc| {
+            for _ in 0..4 {
+                sc.spawn(|| loop {
+                    let Some((name, cloth)) = queue.lock().unwrap().pop() else {
+                        break;
+                    };
+                    if cloth.coverage() >= ALREADY_FLAT {
+                        println!("{}", json!({"name": name, "flat": true}));
+                        continue;
+                    }
+                    let q = [&HOME[..], &HOME[..]];
+                    let mut takes: Takes = [None, None];
+                    let mut ways = Vec::new();
+                    for way in 0..WAYS {
+                        let Ok(p) = two_arm_plan(&cloth, q, way, &mut takes) else {
+                            ways.push(json!(null));
+                            continue;
+                        };
+                        let usable = p.limit_use <= 1.0 + 1e-6 && p.gap >= CLEAR_M;
+                        let (mut checks, mut held) = (Vec::new(), Vec::new());
+                        if usable {
+                            for k in 0..CHECKS.len() {
+                                checks.push(
+                                    two_arm_check(&cloth, q, way, p.fresh_take, &mut takes, k)
+                                        .unwrap_or(0.0),
+                                );
+                            }
+                            for (f, off) in HELD_OUT {
+                                held.push(
+                                    two_arm_replay(
+                                        &cloth,
+                                        q,
+                                        way,
+                                        p.fresh_take,
+                                        &mut takes,
+                                        f,
+                                        off,
+                                    )
+                                    .unwrap_or(0.0),
+                                );
+                            }
+                        }
+                        ways.push(json!({"settled": p.settled, "gap": p.gap,
+                            "limit_use": p.limit_use, "usable": usable,
+                            "enough": good_enough(&p), "checks": checks, "held": held}));
+                    }
+                    println!(
+                        "{}",
+                        json!({"name": name, "before": cloth.coverage(), "ways": ways})
+                    );
+                });
+            }
+        });
+    }
+    /// Probe: the stretch each material ends with, and 10 s later.
+    #[test]
+    #[ignore]
+    fn probe_stretch() {
+        let call = |r: Value| -> Value { serde_json::from_str(&handle(&r.to_string())).unwrap() };
+        let list = call(json!({"cmd": "cloth_materials"}));
+        for m in list.as_array().unwrap() {
+            let name = m["name"].as_str().unwrap();
+            for kind in ["diagonal", "half", "crumple"] {
+                call(json!({"cmd": "cloth_reset", "material": name}));
+                let plan = call(json!({"cmd": "cloth_plan", "kind": kind, "q": HOME}));
+                play_cloth(&plan);
+                let s = call(json!({"cmd": "cloth_state"}));
+                for _ in 0..300 { cloth_step(0.0, 0.0, 1.0, 0, DT); }
+                let l = call(json!({"cmd": "cloth_state"}));
+                eprintln!("STRETCH {name:7} {kind:9} {:.3} -> {:.3}  cover {:.2} -> {:.2}",
+                    s["max_stretch"].as_f64().unwrap(), l["max_stretch"].as_f64().unwrap(),
+                    s["coverage"].as_f64().unwrap(), l["coverage"].as_f64().unwrap());
+            }
+        }
     }
 }

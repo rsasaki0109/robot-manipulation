@@ -450,6 +450,7 @@ impl Cloth {
         let reach = 1.5 * self.thickness_m;
         let mut built_at: Vec<DVec3> = Vec::new();
         let mut prev = vec![DVec3::ZERO; self.positions.len()];
+        let mut inertial = vec![DVec3::ZERO; self.positions.len()];
         let drag = (1.0 - self.damping * h).clamp(0.0, 1.0);
         // No particle moves more than a fifth of the thickness in a
         // substep, so none tunnels through another layer (Müller's cap).
@@ -470,6 +471,11 @@ impl Cloth {
             for &(particle, offset, from, to) in &held {
                 self.positions[particle] = from.lerp(to, s) + offset;
             }
+            // what each particle brings this substep on its own (momentum,
+            // gravity, a hand): all that presses layers together
+            for ((m, x), p) in inertial.iter_mut().zip(&self.positions).zip(&prev) {
+                *m = *x - *p;
+            }
             let moved = built_at
                 .iter()
                 .zip(&self.positions)
@@ -482,7 +488,7 @@ impl Cloth {
             for _ in 0..self.iterations.max(1) {
                 self.solve_links(h, &pinned);
                 self.solve_straights(h, &pinned);
-                self.solve_self_contact(&pairs, &mut prev, &pinned);
+                self.solve_self_contact(&pairs, &mut prev, &inertial, &pinned);
             }
             self.solve_ground(&mut prev, &pinned);
             for ((v, x), p) in self.velocities.iter_mut().zip(&self.positions).zip(&prev) {
@@ -712,11 +718,16 @@ impl Cloth {
         }
     }
 
-    /// Keeps the `pairs` apart, with friction between the layers.
+    /// Keeps the `pairs` apart, with friction between the layers: as much
+    /// as the layers press together of themselves (`inertial`, each
+    /// particle's motion this substep before any constraint), so the
+    /// cloth's own tension, pulling one layer into another, does not hold
+    /// it where it is.
     fn solve_self_contact(
         &mut self,
         pairs: &[(u32, u32, f64)],
         prev: &mut [DVec3],
+        inertial: &[DVec3],
         pinned: &[usize],
     ) {
         for &(a, b, min) in pairs {
@@ -750,7 +761,8 @@ impl Cloth {
                 let tangential = slide - g * slide.dot(g);
                 let tl = tangential.length();
                 if tl > 1e-12 {
-                    let cut = tangential * (self.friction * push / tl).min(1.0);
+                    let pressed = (-(inertial[a] - inertial[b]).dot(g)).clamp(0.0, push);
+                    let cut = tangential * (self.friction * pressed / tl).min(1.0);
                     self.positions[a] -= cut * (wa / w);
                     self.positions[b] += cut * (wb / w);
                 }
