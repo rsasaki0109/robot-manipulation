@@ -1378,7 +1378,7 @@ impl ClothSim {
             script: None,
             two: Vec::new(),
             two_from: None,
-            two_takes: [None, None],
+            two_takes: Default::default(),
         };
         sim.copy_out();
         sim
@@ -1819,6 +1819,12 @@ fn wanted_tilt(z: f64, out: f64) -> f64 {
 /// touching, when [`TURN_HANDS`] is on (tried: toward no turn they
 /// touched more).
 const SPIN_PULL: f64 = 0.05;
+
+thread_local! {
+    /// Whether two-arm catches close the pads on a patch (else they hold
+    /// the one particle): off only for probes.
+    static AIR_PADS: Cell<bool> = const { Cell::new(true) };
+}
 
 thread_local! {
     /// Whether [`track`] turns the hands by [`SPIN_PULL`] a sample: on
@@ -2433,6 +2439,7 @@ fn play_take(
         events: Vec::new(),
         phases: Vec::new(),
         frame_dt: Vec::with_capacity(n),
+        jaws: Vec::new(),
     };
     let at_t = |k: usize, t: f64| joints_at(&seqs[k], times, t);
     // (first frame of the servoing, frame it closes, its hand, particle)
@@ -2518,6 +2525,12 @@ fn play_take(
                 if g == f {
                     script.events.push((out, e));
                     if let HandEvent::Grasp { hand: h, particle } = e {
+                        // the pads close as the hand is turned now
+                        let k = usize::from(hand[1] == h);
+                        let m = arms[k].end_effector(&qo[k]).matrix3;
+                        if AIR_PADS.get() {
+                            script.jaws.push((out, h, [m.x_axis, m.z_axis]));
+                        }
                         miss = miss.max(c.positions()[particle].distance(tips[h]));
                         closed_off[h] = off[h];
                         closed_at[h] = before;
@@ -2713,17 +2726,17 @@ impl Rest {
 /// ([`take_pace`]), and the take played again as the arms would
 /// ([`play_take`]), the catches servoed on the cloth.
 fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], way: usize, takes: &mut Takes) -> Res<TwoArmPlan> {
-    let first = way % 2;
+    let (first, between) = (way % 2, way >= FIRST_WAYS);
     // the cloth's own take, paced for the hands as they come, is the same
     // with the hands turned; where the turned hands cannot play it, a
     // take paced for them
-    let take = takes[first]
-        .get_or_insert_with(|| two_arm_take(cloth, q, first))
+    let take = takes[take_of(way)]
+        .get_or_insert_with(|| two_arm_take(cloth, q, first, between))
         .clone();
-    TURN_HANDS.set(way >= 2);
+    TURN_HANDS.set(turned(way));
     let mut plan = take.and_then(|t| two_arm_plan_as(cloth, q, first, t));
-    if way >= 2 && plan.is_err() {
-        plan = two_arm_take(cloth, q, first)
+    if turned(way) && plan.is_err() {
+        plan = two_arm_take(cloth, q, first, between)
             .and_then(|t| two_arm_plan_as(cloth, q, first, t))
             .map(|p| TwoArmPlan {
                 fresh_take: true,
@@ -2781,16 +2794,16 @@ fn two_arm_replay(
     let mut played = cloth.clone();
     played.friction *= friction;
     played.shift(DVec3::new(off[0], off[1], 0.0));
-    let first = way % 2;
-    TURN_HANDS.set(way >= 2);
+    let (first, between) = (way % 2, way >= FIRST_WAYS);
+    TURN_HANDS.set(turned(way));
     let take = if fresh {
-        two_arm_take(cloth, q, first)
+        two_arm_take(cloth, q, first, between)
     } else {
         TURN_HANDS.set(false);
-        let t = takes[first]
-            .get_or_insert_with(|| two_arm_take(cloth, q, first))
+        let t = takes[take_of(way)]
+            .get_or_insert_with(|| two_arm_take(cloth, q, first, between))
             .clone();
-        TURN_HANDS.set(way >= 2);
+        TURN_HANDS.set(turned(way));
         t
     };
     let plan = take.and_then(|t| two_arm_plan_as(&played, q, first, t));
@@ -2798,9 +2811,10 @@ fn two_arm_replay(
     plan.map(|p| p.settled)
 }
 
-/// The two-arm take each arm lifting first leads to, worked out once
-/// for all the ways that arm lifts first.
-type Takes = [Option<Res<TwoHandScript>>; 2];
+/// The two-arm take each arm lifting first leads to (indexed by
+/// [`take_of`]), worked out once for all the ways that arm lifts first
+/// and holds the cloth up where they do.
+type Takes = [Option<Res<TwoHandScript>>; 4];
 
 /// The script hand each arm is, with arm `first` lifting first.
 fn hands(first: usize) -> [usize; 2] {
@@ -2817,7 +2831,7 @@ const TOWARD: [f64; 2] = [1.0, -1.0];
 /// The cloth's two-handed take with arm `first` lifting first, each move
 /// as long as the slower arm needs for it (the hands turned as
 /// [`TURN_HANDS`] says).
-fn two_arm_take(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoHandScript> {
+fn two_arm_take(cloth: &Cloth, q: [&[f64]; 2], first: usize, between: bool) -> Res<TwoHandScript> {
     let arms = [arm(), arm2()];
     let hand = hands(first);
     let mut tips = [DVec3::ZERO; 2];
@@ -2830,7 +2844,7 @@ fn two_arm_take(cloth: &Cloth, q: [&[f64]; 2], first: usize) -> Res<TwoHandScrip
             .fold(0.0, f64::max)
     };
     let (take, _) = cloth
-        .hang_and_lay_timed(reachable_by_both, tips, -TOWARD[first], &min_secs)
+        .hang_and_lay_held(reachable_by_both, tips, -TOWARD[first], &min_secs, between)
         .ok_or("the flat towel would not fit in reach")?;
     Ok(take)
 }
@@ -3031,8 +3045,31 @@ fn not_flat_yet(cloth: &Cloth) -> Res<()> {
 }
 
 /// The two-arm plans tried at most: either arm first, hands as they come
-/// then turned.
-const WAYS: usize = 4;
+/// then turned, the cloth held up over where it lay; then, only where
+/// none of those keeps the arms [`CLEAR_M`] apart and leaves it flatter
+/// ([`usable`]), the same four with it held up between the arms.
+const WAYS: usize = 8;
+/// The ways tried first, holding the cloth up over where it lay: held
+/// between the arms instead, 17 of 22 crumples were done as before (two
+/// others refused), but they kept less flat as the checks played them
+/// (worst of four, mean 0.65 against 0.70).
+const FIRST_WAYS: usize = 4;
+
+/// Whether way `way` turns the hands.
+fn turned(way: usize) -> bool {
+    way % 4 >= 2
+}
+
+/// Which take of [`Takes`] way `way` plays.
+fn take_of(way: usize) -> usize {
+    way % 2 + 2 * usize::from(way >= FIRST_WAYS)
+}
+
+/// Whether `p` may be done on a cloth `before` flat: the arms
+/// [`CLEAR_M`] apart, within their limits, and the cloth left flatter.
+fn usable(p: &TwoArmPlan, before: f64) -> bool {
+    p.limit_use <= 1.0 + 1e-6 && p.gap >= CLEAR_M && p.settled > before
+}
 
 /// Works out the two-armed spread `way` (below [`WAYS`]: arm `way % 2`
 /// lifting first, hands turned from 2) and keeps it for `cloth_two`: one
@@ -3052,7 +3089,7 @@ fn cloth_two_plan(req: &Value) -> Res<Value> {
         let mut sim = c.borrow_mut();
         if given.is_some() || way == 0 || sim.two_from.is_none() {
             sim.two.clear();
-            sim.two_takes = [None, None];
+            sim.two_takes = Default::default();
             sim.two_from = Some(given.unwrap_or_else(|| sim.cloth.clone()));
         }
         let from = sim.two_from.clone().expect("set above");
@@ -3063,6 +3100,7 @@ fn cloth_two_plan(req: &Value) -> Res<Value> {
                 "predicted": p.settled,
                 "arm_gap": finite(p.gap),
                 "enough": good_enough(p),
+                "usable": usable(p, from.coverage()),
             }),
             Err(e) => json!({ "failed": e }),
         };
@@ -3083,7 +3121,7 @@ fn cloth_two_begin() -> Res<Value> {
         let mut sim = c.borrow_mut();
         not_flat_yet(&sim.cloth)?;
         sim.two.clear();
-        sim.two_takes = [None, None];
+        sim.two_takes = Default::default();
         sim.two_from = Some(sim.cloth.clone());
         let cloth = serde_json::to_value(&sim.cloth).map_err(|e| e.to_string())?;
         Ok(json!({ "cloth": cloth }))
@@ -3156,8 +3194,11 @@ fn cloth_two(req: &Value) -> Res<Value> {
         let before = from.coverage();
         let mut failed = None;
         if plans.is_empty() {
-            let mut takes: Takes = [None, None];
+            let mut takes: Takes = Default::default();
             for way in 0..WAYS {
+                if way == FIRST_WAYS && plans.iter().any(|p| usable(p, before)) {
+                    break;
+                }
                 match two_arm_plan(&from, [&q, &q2], way, &mut takes) {
                     Ok(p) => {
                         let enough = good_enough(&p);
@@ -3858,17 +3899,8 @@ mod tests {
             errs.len()
         );
     }
-    /// Probe: would choosing among the ways by [`CHECKS`] do better on
-    /// deviations the checks never try? Prints one JSON line per crumple.
-    #[test]
-    #[ignore]
-    fn probe_choose_by_check() {
-        const HELD_OUT: [(f64, [f64; 2]); 4] = [
-            (0.7, [0.0, 0.0]),
-            (1.3, [0.0, 0.0]),
-            (1.0, [-0.01, 0.0]),
-            (1.0, [0.0, -0.01]),
-        ];
+    /// The 22 crumples of every material the README's tables use.
+    fn crumples() -> Vec<(String, Cloth)> {
         let mut rng = SplitMix64::new(5);
         let mut cloths = Vec::new();
         for (m, trials) in [
@@ -3903,6 +3935,171 @@ mod tests {
                 cloths.push((format!("{m}{t}"), c));
             }
         }
+        cloths
+    }
+
+    /// Probe: where a two-arm take loses flatness with the pads.
+    #[test]
+    #[ignore]
+    fn probe_pad_loss() {
+        let name = std::env::var("PICK").unwrap_or_else(|_| "towel0".into());
+        let (_, cloth) = crumples().into_iter().find(|(n, _)| *n == name).unwrap();
+        let q = [&HOME[..], &HOME[..]];
+        for pads in [true, false] {
+            AIR_PADS.set(pads);
+            let mut takes: Takes = Default::default();
+            let p = two_arm_plan(&cloth, q, 0, &mut takes).unwrap();
+            let mut c = cloth.clone();
+            c.release();
+            let mut phase = 0;
+            for f in 0..p.script.tips.len() {
+                while phase < p.script.phases.len() && p.script.phases[phase].0 <= f {
+                    let held: Vec<usize> = (0..2).map(|h| c.held_by(h).len()).collect();
+                    eprintln!(
+                        "PAD {pads} f{f} {:<28} coverage {:.3} held {held:?}",
+                        p.script.phases[phase].1,
+                        c.coverage()
+                    );
+                    phase += 1;
+                }
+                p.script.step(&mut c, f);
+            }
+            let fl = c.ground_z + 0.5 * c.thickness_m;
+            let up = c
+                .positions()
+                .iter()
+                .filter(|x| x.z > fl + 2.0 * c.thickness_m)
+                .count();
+            let nx = (c.positions().len() as f64).sqrt() as usize;
+            for j in 0..nx {
+                let row: String = (0..nx)
+                    .map(|i| {
+                        let z = c.positions()[j * nx + i].z - fl;
+                        if z > 1.5 * c.thickness_m {
+                            '#'
+                        } else if z > 0.5 * c.thickness_m {
+                            '+'
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect();
+                eprintln!("PAD {row}");
+            }
+            eprintln!(
+                "PAD {pads} end coverage {:.3}, {up} of {} particles off the table; settled {:.3}",
+                c.coverage(),
+                c.positions().len(),
+                p.settled
+            );
+        }
+        AIR_PADS.set(true);
+    }
+
+    /// Probe: two-arm catches with the pads against at one particle.
+    #[test]
+    #[ignore]
+    fn probe_air_pads() {
+        let queue = std::sync::Mutex::new(crumples());
+        std::thread::scope(|sc| {
+            for _ in 0..4 {
+                sc.spawn(|| loop {
+                    let Some((name, cloth)) = queue.lock().unwrap().pop() else {
+                        break;
+                    };
+                    if cloth.coverage() >= ALREADY_FLAT {
+                        continue;
+                    }
+                    let q = [&HOME[..], &HOME[..]];
+                    let mut row = Vec::new();
+                    for pads in [true, false] {
+                        AIR_PADS.set(pads);
+                        let mut takes: Takes = Default::default();
+                        for way in 0..2 {
+                            row.push(two_arm_plan(&cloth, q, way, &mut takes).map_or(
+                                json!(null),
+                                |p| json!({"settled": p.settled, "gap": p.gap}),
+                            ));
+                        }
+                    }
+                    println!("{}", json!({"name": name, "before": cloth.coverage(), "pads": [row[0], row[1]], "point": [row[2], row[3]]}));
+                });
+            }
+        });
+    }
+
+    /// Probe: where the arms come closest, way by way, on crumple `PICK`.
+    #[test]
+    #[ignore]
+    fn probe_where_arms_meet() {
+        let name = std::env::var("PICK").unwrap_or_else(|_| "towel6".into());
+        let (_, cloth) = crumples().into_iter().find(|(n, _)| *n == name).unwrap();
+        let (a, b) = (arm(), arm2());
+        let q = [&HOME[..], &HOME[..]];
+        let mut takes: Takes = Default::default();
+        for way in 0..WAYS {
+            let p = match two_arm_plan(&cloth, q, way, &mut takes) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("MEET way {way}: {e}");
+                    continue;
+                }
+            };
+            let gaps = |x: &[Vec<f64>], y: &[Vec<f64>]| -> Vec<f64> {
+                x.iter().zip(y).map(|(u, v)| a.gap_to(u, &b, v)).collect()
+            };
+            let g = gaps(&p.paths[0], &p.paths[1]);
+            let (j, gmin) = g
+                .iter()
+                .copied()
+                .enumerate()
+                .min_by(|x, y| x.1.total_cmp(&y.1))
+                .unwrap();
+            let f = p.frames[j];
+            let phase = p
+                .script
+                .phases
+                .iter()
+                .rev()
+                .find(|ph| ph.0 <= f)
+                .map_or("", |ph| ph.1.as_str());
+            let close = g.iter().filter(|&&x| x < CLEAR_M).count();
+            let ta = a.end_effector(&p.paths[0][j]).translation;
+            let tb = b.end_effector(&p.paths[1][j]).translation;
+            let fr = |q: &[f64], c: &robot_manipulation::SerialChain| -> Vec<String> {
+                c.link_frames(q)
+                    .iter()
+                    .map(|f| format!("{:.2}", f.translation))
+                    .collect()
+            };
+            eprintln!(
+                "MEET   tips {ta:.3} {tb:.3}\nMEET   A {:?}\nMEET   B {:?}",
+                fr(&p.paths[0][j], &a),
+                fr(&p.paths[1][j], &b)
+            );
+            let tg = gaps(&p.turn[0], &p.turn[1])
+                .into_iter()
+                .fold(f64::INFINITY, f64::min);
+            let hg = gaps(&p.home[0], &p.home[1])
+                .into_iter()
+                .fold(f64::INFINITY, f64::min);
+            eprintln!("MEET way {way}: settled {:.2} gap {:.4}; move min {gmin:.4} at sample {j}/{} ({phase}), {close} samples under 1 cm; turn {tg:.4}; home {hg:.4}",
+                p.settled, p.gap, g.len());
+        }
+    }
+
+    /// Probe: would choosing among the ways by [`CHECKS`] do better on
+    /// deviations the checks never try? Prints one JSON line per crumple.
+    #[test]
+    #[ignore]
+    fn probe_choose_by_check() {
+        const HELD_OUT: [(f64, [f64; 2]); 4] = [
+            (0.7, [0.0, 0.0]),
+            (1.3, [0.0, 0.0]),
+            (1.0, [-0.01, 0.0]),
+            (1.0, [0.0, -0.01]),
+        ];
+        let cloths = crumples();
         let only: Option<String> = std::env::var("PICK").ok();
         let cloths: Vec<_> = cloths
             .into_iter()
@@ -3920,13 +4117,18 @@ mod tests {
                         continue;
                     }
                     let q = [&HOME[..], &HOME[..]];
-                    let mut takes: Takes = [None, None];
+                    let mut takes: Takes = Default::default();
                     let mut ways = Vec::new();
+                    let mut found = false;
                     for way in 0..WAYS {
+                        if way == FIRST_WAYS && found {
+                            break;
+                        }
                         let Ok(p) = two_arm_plan(&cloth, q, way, &mut takes) else {
                             ways.push(json!(null));
                             continue;
                         };
+                        found |= super::usable(&p, cloth.coverage());
                         let usable = p.limit_use <= 1.0 + 1e-6 && p.gap >= CLEAR_M;
                         let (mut checks, mut held) = (Vec::new(), Vec::new());
                         if usable {

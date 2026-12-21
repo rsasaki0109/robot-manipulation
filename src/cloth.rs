@@ -328,15 +328,8 @@ impl Cloth {
     #[must_use]
     pub fn between_jaws(&self, tip: DVec3, closing: DVec3) -> Vec<usize> {
         let c = DVec3::new(closing.x, closing.y, 0.0).normalize_or(DVec3::X);
-        let w = DVec3::Z.cross(c);
-        let below = self.thickness_m.max(0.005);
         let inside: Vec<usize> = (0..self.positions.len())
-            .filter(|&i| {
-                let d = self.positions[i] - tip;
-                d.dot(c).abs() <= 0.5 * JAWS_OPEN_M
-                    && d.dot(w).abs() <= 0.5 * PAD_WIDTH_M
-                    && (-below..=PAD_HEIGHT_M).contains(&d.z)
-            })
+            .filter(|&i| self.in_jaws(i, tip, c, DVec3::NEG_Z))
             .collect();
         let top = inside
             .iter()
@@ -364,6 +357,57 @@ impl Cloth {
             .collect();
         caught.sort_by(|&a, &b| near(a, b));
         caught
+    }
+
+    /// Whether particle `i` lies between the pads of jaws at `tip`,
+    /// closing along `closing`, the fingers pointing along `pointing`
+    /// (unit, across each other): within the open jaws, the pad width
+    /// across, and from just past the fingertips back [`PAD_HEIGHT_M`].
+    fn in_jaws(&self, i: usize, tip: DVec3, closing: DVec3, pointing: DVec3) -> bool {
+        let d = self.positions[i] - tip;
+        let past = self.thickness_m.max(0.005);
+        d.dot(closing).abs() <= 0.5 * JAWS_OPEN_M
+            && d.dot(pointing.cross(closing)).abs() <= 0.5 * PAD_WIDTH_M
+            && (-PAD_HEIGHT_M..=past).contains(&d.dot(pointing))
+    }
+
+    /// Gripper `hand`, its fingertips at `tip`, closes its pads on
+    /// particle `i` wherever it is (a hanging cloth caught in the air),
+    /// the jaws closing along `closing` with the fingers pointing along
+    /// `pointing`: it holds `i` and its neighbours in the weave (within two
+    /// particles) that lie between the pads, a patch, each where it is
+    /// against the fingertips, but none another hand holds. Refused if
+    /// another hand holds `i`.
+    pub fn grasp_patch_at(
+        &mut self,
+        hand: usize,
+        i: usize,
+        tip: DVec3,
+        closing: DVec3,
+        pointing: DVec3,
+    ) -> bool {
+        if !self.grasp_particle_at(hand, i, tip) {
+            return false;
+        }
+        let a = pointing.normalize_or(DVec3::NEG_Z);
+        let c = (closing - a * closing.dot(a)).normalize_or(a.any_orthonormal_vector());
+        let (ci, cj) = (i % self.nx, i / self.nx);
+        let more: Vec<usize> = (cj.saturating_sub(2)..(cj + 3).min(self.ny))
+            .flat_map(|j| (ci.saturating_sub(2)..(ci + 3).min(self.nx)).map(move |k| (k, j)))
+            .map(|(k, j)| self.index(k, j))
+            .filter(|&m| m != i && self.in_jaws(m, tip, c, a))
+            .filter(|&m| !self.pinches.iter().any(|q| q.particle == m))
+            .collect();
+        for m in more {
+            self.pinches.push(Pinch {
+                hand,
+                particle: m,
+                offset: self.positions[m] - tip,
+                at: tip,
+            });
+            self.velocities[m] = DVec3::ZERO;
+        }
+        true
     }
 
     /// Gripper `hand` closes its pads on the cloth: every particle
@@ -480,6 +524,16 @@ impl Cloth {
     #[must_use]
     pub fn pinched(&self) -> Option<usize> {
         self.pinched_by(0)
+    }
+
+    /// Every particle gripper `hand` holds, the one it closed on first.
+    #[must_use]
+    pub fn held_by(&self, hand: usize) -> Vec<usize> {
+        self.pinches
+            .iter()
+            .filter(|q| q.hand == hand)
+            .map(|q| q.particle)
+            .collect()
     }
 
     /// The particle gripper `hand` holds, if any.
@@ -1049,6 +1103,13 @@ pub struct TwoHandScript {
     /// slowed where the arms need more time (frames past its end last
     /// `1 / fps`).
     pub frame_dt: Vec<f64>,
+    /// `(frame, hand, [closing, pointing])`: how a hand's jaws were turned
+    /// when it closed at that frame (the axis they close along, the way
+    /// the fingers point). A hand closing with its jaws given holds what
+    /// lies between its pads ([`Cloth::grasp_patch_at`]); without, the
+    /// particle alone.
+    #[serde(default)]
+    pub jaws: Vec<(usize, usize, [DVec3; 2])>,
 }
 
 impl TwoHandScript {
@@ -1060,7 +1121,14 @@ impl TwoHandScript {
                 HandEvent::Grasp { hand, particle } => {
                     // the fingertips where the last frame left them
                     let tip = self.tips[frame.saturating_sub(1).min(self.tips.len() - 1)][hand];
-                    cloth.grasp_particle_at(hand, particle, tip);
+                    match self.jaws.iter().find(|j| j.0 == frame && j.1 == hand) {
+                        Some(&(_, _, [closing, pointing])) => {
+                            cloth.grasp_patch_at(hand, particle, tip, closing, pointing);
+                        }
+                        None => {
+                            cloth.grasp_particle_at(hand, particle, tip);
+                        }
+                    }
                 }
                 HandEvent::Release { hand } => cloth.release_hand(hand),
             }
@@ -1256,6 +1324,24 @@ impl Cloth {
         side: f64,
         min_secs: &dyn Fn([DVec3; 2], [DVec3; 2]) -> f64,
     ) -> Option<(TwoHandScript, Cloth)> {
+        self.hang_and_lay_held(keep, tips, side, min_secs, false)
+    }
+
+    /// [`Cloth::hang_and_lay_timed`], the cloth held up over where it
+    /// lay or, `between` the hands, midway between where they start.
+    /// Held over a cloth lying on one arm's side, the other arm catches
+    /// so near its own base that its hand points down and its wrist comes
+    /// up into the holding hand; held between them, the catches keep
+    /// apart.
+    #[must_use]
+    pub fn hang_and_lay_held(
+        &self,
+        keep: impl Fn(DVec3) -> bool,
+        tips: [DVec3; 2],
+        side: f64,
+        min_secs: &dyn Fn([DVec3; 2], [DVec3; 2]) -> f64,
+        between: bool,
+    ) -> Option<(TwoHandScript, Cloth)> {
         let s0 = if side < 0.0 { -1.0 } else { 1.0 };
         let mut r = Recorder {
             cloth: self.clone(),
@@ -1265,6 +1351,7 @@ impl Cloth {
                 events: Vec::new(),
                 phases: Vec::new(),
                 frame_dt: Vec::new(),
+                jaws: Vec::new(),
             },
             tips,
             min_secs,
@@ -1302,7 +1389,12 @@ impl Cloth {
         });
         r.phase("lift it and let it hang");
         let z = (reach(top) + 0.2).min(0.7);
-        let hold = DVec3::new(centre.x + s0 * 0.08, centre.y, z);
+        let mid = if between {
+            0.5 * (tips[0].x + tips[1].x)
+        } else {
+            centre.x
+        };
+        let hold = DVec3::new(mid + s0 * 0.08, centre.y, z);
         r.go([hold, r.tips[1]], 1.5);
         r.go([hold, r.tips[1]], 1.0);
 
@@ -1322,7 +1414,7 @@ impl Cloth {
         r.go([hold, beside], 1.2);
         r.event(HandEvent::Release { hand: 0 });
         let za = (reach(low) + 0.2).min(0.7);
-        let hold1 = DVec3::new(centre.x - s0 * 0.05, centre.y, za);
+        let hold1 = DVec3::new(mid - s0 * 0.05, centre.y, za);
         r.go([hold + DVec3::X * (s0 * 0.1), hold1], 1.2);
 
         // 3. the first hand takes a corner next to the one hanging
@@ -1842,6 +1934,45 @@ mod tests {
         follow(c, &m.arc(FPS));
         c.release();
         settle(c, 1.5);
+    }
+
+    #[test]
+    fn pads_hold_the_patch_between_them() {
+        let mut c = towel();
+        let [a, ..] = c.corners();
+        let tip = c.positions()[a];
+        // jaws closing along x, fingers down: the corner and its
+        // neighbour along x (1.25 cm off, within the 1.5 cm half-opening),
+        // not its neighbour along y (beyond the 1 cm half pad width)
+        assert!(c.grasp_patch_at(1, a, tip, DVec3::X, DVec3::NEG_Z));
+        let held = c.held_by(1);
+        assert_eq!(held[0], a);
+        let (i, j) = (a % c.nx(), a / c.nx());
+        let along_x = c.index(if i == 0 { 1 } else { i - 1 }, j);
+        let along_y = c.index(i, if j == 0 { 1 } else { j - 1 });
+        assert!(
+            held.contains(&along_x) && !held.contains(&along_y),
+            "{held:?}"
+        );
+        // turned a quarter, it takes the one along y instead
+        assert!(c.grasp_patch_at(1, a, tip, DVec3::Y, DVec3::NEG_Z));
+        let held = c.held_by(1);
+        assert!(
+            held.contains(&along_y) && !held.contains(&along_x),
+            "{held:?}"
+        );
+        // lifted, the patch keeps its shape against the fingertips
+        let d = c.positions()[along_y] - c.positions()[a];
+        for k in 1..=30 {
+            c.step_hands(
+                1.0 / 60.0,
+                &[DVec3::ZERO, tip + DVec3::Z * 0.01 * f64::from(k)],
+            );
+        }
+        let d2 = c.positions()[along_y] - c.positions()[a];
+        assert!(d.distance(d2) < 1e-9, "{d} -> {d2}");
+        // a hand cannot take what the other holds
+        assert!(!c.grasp_patch_at(0, along_y, tip, DVec3::X, DVec3::NEG_Z));
     }
 
     #[test]
