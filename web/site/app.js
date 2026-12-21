@@ -1201,36 +1201,47 @@ const modes = {};
     setBusy(true);
     try {
       const t0 = performance.now();
-      const wayName = (way) => `arm ${way % 2 + 1} first${way >= 2 ? ', hands turned' : ''}`;
+      const wayName = (way) => `arm ${way % 2 + 1} first${way % 4 >= 2 ? ', hands turned' : ''}${way >= 4 ? ', held up between the arms' : ''}`;
       const report = (way, p) => log(p.failed ? `${wayName(way)}: ${p.failed}`
         : `${wayName(way)}: predicted ${pct(p.predicted)}, arms ${cm(p.arm_gap)} apart at the closest`, p.failed || p.arm_gap < 0.01 ? 'bad' : '');
       // either arm first, then both again with the hands turned, until one
-      // is flat enough with the arms apart
+      // is flat enough with the arms apart; where none keeps them 1 cm
+      // apart and leaves it flatter, the four again with the cloth held up
+      // between the arms
       const workers = planners();
       if (workers) {
         // each arm first on its own core (each keeps its take for the
         // turned hands)
         const { cloth } = call({ cmd: 'cloth_two_begin' });
-        for (const [round, ways] of [[0, [0, 1]], [1, [2, 3]]]) {
-          statusEl.textContent = round === 0
-            ? 'looking ahead: simulating the whole move with either arm first, side by side…'
-            : 'looking ahead: and again with the hands turned…';
+        let usable = false;
+        for (const [round, ways] of [[0, [0, 1]], [1, [2, 3]], [2, [4, 5]], [3, [6, 7]]]) {
+          if (round === 2 && usable) break;
+          statusEl.textContent = [
+            'looking ahead: simulating the whole move with either arm first, side by side…',
+            'looking ahead: and again with the hands turned…',
+            'looking ahead: none will do; again with the cloth held up between the arms…',
+            'looking ahead: and with the hands turned…',
+          ][round];
           const replies = await Promise.all(ways.map((way, i) => workers[i].ask({
             cmd: 'cloth_two_plan', q: arm.q, q2: arm2.q, way, export: true, ...(round === 0 ? { cloth } : {}),
           })));
           replies.forEach((p, i) => {
             report(ways[i], p);
             if (p.plan) call({ cmd: 'cloth_two_add', plan: p.plan });
+            usable ||= !!p.usable;
           });
           if (replies.some((p) => p.enough)) break;
         }
       } else {
-        for (let way = 0; way < 4; way++) {
+        let usable = false;
+        for (let way = 0; way < 8; way++) {
+          if (way === 4 && usable) break;
           statusEl.textContent = `looking ahead: simulating the whole move, ${wayName(way)}…`;
           await nextFrame();
           await nextFrame();
           const p = call({ cmd: 'cloth_two_plan', q: arm.q, q2: arm2.q, way });
           report(way, p);
+          usable ||= !!p.usable;
           if (p.enough) break;
         }
       }
@@ -1270,7 +1281,7 @@ const modes = {};
       const s = call({ cmd: 'cloth_state' });
       stats([
         ['action', 'spread with two arms'],
-        ['look-ahead', `${r.tried} way${r.tried > 1 ? 's' : ''} (either arm first, side by side where the browser has two cores, then with the hands turned only while none leaves it 90% flat with the arms apart) simulated to the end in ${(ms / 1000).toFixed(1)} s`],
+        ['look-ahead', `${r.tried} way${r.tried > 1 ? 's' : ''} (either arm first, side by side where the browser has two cores, then with the hands turned only while none leaves it 90% flat with the arms apart, then held up between the arms only where none keeps them 1 cm apart) simulated to the end in ${(ms / 1000).toFixed(1)} s`],
         ['predicted', `${pct(r.before)} → ${pct(r.predicted)}`],
         ['got', `${pct(s.coverage)} of its flat area`],
         ...(band ? [['if the cell is off', band]] : []),

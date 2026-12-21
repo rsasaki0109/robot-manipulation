@@ -1324,6 +1324,24 @@ impl Cloth {
         side: f64,
         min_secs: &dyn Fn([DVec3; 2], [DVec3; 2]) -> f64,
     ) -> Option<(TwoHandScript, Cloth)> {
+        self.hang_and_lay_held(keep, tips, side, min_secs, false)
+    }
+
+    /// [`Cloth::hang_and_lay_timed`], the cloth held up over where it
+    /// lay or, `between` the hands, midway between where they start.
+    /// Held over a cloth lying on one arm's side, the other arm catches
+    /// so near its own base that its hand points down and its wrist comes
+    /// up into the holding hand; held between them, the catches keep
+    /// apart.
+    #[must_use]
+    pub fn hang_and_lay_held(
+        &self,
+        keep: impl Fn(DVec3) -> bool,
+        tips: [DVec3; 2],
+        side: f64,
+        min_secs: &dyn Fn([DVec3; 2], [DVec3; 2]) -> f64,
+        between: bool,
+    ) -> Option<(TwoHandScript, Cloth)> {
         let s0 = if side < 0.0 { -1.0 } else { 1.0 };
         let mut r = Recorder {
             cloth: self.clone(),
@@ -1371,10 +1389,11 @@ impl Cloth {
         });
         r.phase("lift it and let it hang");
         let z = (reach(top) + 0.2).min(0.7);
-        // held up between the arms, not over where it lay: over one
-        // arm's side the other catches so near its own base that its hand
-        // points down, and its wrist comes up into the holding hand
-        let mid = 0.5 * (tips[0].x + tips[1].x);
+        let mid = if between {
+            0.5 * (tips[0].x + tips[1].x)
+        } else {
+            centre.x
+        };
         let hold = DVec3::new(mid + s0 * 0.08, centre.y, z);
         r.go([hold, r.tips[1]], 1.5);
         r.go([hold, r.tips[1]], 1.0);
