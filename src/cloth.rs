@@ -318,6 +318,84 @@ impl Cloth {
             })
     }
 
+    /// The particles a parallel gripper's pads would close on, with the
+    /// fingertips at `tip` and the jaws closing along `closing`
+    /// (horizontal): those between the open jaws ([`JAWS_OPEN_M`] along
+    /// `closing`, [`PAD_WIDTH_M`] across, from just under the fingertips
+    /// to [`PAD_HEIGHT_M`] above them), of the top layer there: the one
+    /// nearest the fingertips (first) and its neighbours in the weave.
+    /// Empty if there is no cloth between the jaws.
+    #[must_use]
+    pub fn between_jaws(&self, tip: DVec3, closing: DVec3) -> Vec<usize> {
+        let c = DVec3::new(closing.x, closing.y, 0.0).normalize_or(DVec3::X);
+        let w = DVec3::Z.cross(c);
+        let below = self.thickness_m.max(0.005);
+        let inside: Vec<usize> = (0..self.positions.len())
+            .filter(|&i| {
+                let d = self.positions[i] - tip;
+                d.dot(c).abs() <= 0.5 * JAWS_OPEN_M
+                    && d.dot(w).abs() <= 0.5 * PAD_WIDTH_M
+                    && (-below..=PAD_HEIGHT_M).contains(&d.z)
+            })
+            .collect();
+        let top = inside
+            .iter()
+            .map(|&i| self.positions[i].z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mut caught: Vec<usize> = inside
+            .iter()
+            .copied()
+            .filter(|&i| self.positions[i].z >= top - 0.5 * self.thickness_m)
+            .collect();
+        let near = |a: usize, b: usize| {
+            self.positions[a]
+                .distance(tip)
+                .total_cmp(&self.positions[b].distance(tip))
+        };
+        let Some(first) = caught.iter().copied().min_by(|&a, &b| near(a, b)) else {
+            return caught;
+        };
+        // the patch of that layer around it: where layers lie close, the
+        // pads close on the top one, whose cloth is next to it in the weave
+        let (fi, fj) = (first % self.nx, first / self.nx);
+        caught = inside
+            .into_iter()
+            .filter(|&i| (i % self.nx).abs_diff(fi) <= 2 && (i / self.nx).abs_diff(fj) <= 2)
+            .collect();
+        caught.sort_by(|&a, &b| near(a, b));
+        caught
+    }
+
+    /// Gripper `hand` closes its pads on the cloth: every particle
+    /// [`Cloth::between_jaws`] finds (but one another hand holds) is held
+    /// where it is against the fingertips, a patch the pads hold flat,
+    /// and follows them. Returns the one nearest the fingertips, or `None` if
+    /// the jaws close on nothing.
+    pub fn grasp_between(&mut self, hand: usize, tip: DVec3, closing: DVec3) -> Option<usize> {
+        let caught: Vec<usize> = self
+            .between_jaws(tip, closing)
+            .into_iter()
+            .filter(|&i| {
+                !self
+                    .pinches
+                    .iter()
+                    .any(|q| q.hand != hand && q.particle == i)
+            })
+            .collect();
+        let first = *caught.first()?;
+        self.pinches.retain(|q| q.hand != hand);
+        for i in caught {
+            self.pinches.push(Pinch {
+                hand,
+                particle: i,
+                offset: self.positions[i] - tip,
+                at: tip,
+            });
+            self.velocities[i] = DVec3::ZERO;
+        }
+        Some(first)
+    }
+
     /// Pinches the cloth with fingertips at `p`: the particle
     /// [`Cloth::pinchable`] picks within `radius` then follows the
     /// fingertips. Returns that particle, or `None` (nothing pinched) if
@@ -874,6 +952,14 @@ pub struct ClothMove {
     pub lift: f64,
 }
 
+/// How far apart a gripper's jaws are as they close on cloth (m): the
+/// Franka Hand opened to pinch ([`Cloth::between_jaws`]).
+pub const JAWS_OPEN_M: f64 = 0.03;
+/// How wide each finger's pad is (m), across the closing direction.
+pub const PAD_WIDTH_M: f64 = 0.02;
+/// How far up from the fingertips the pads reach (m).
+pub const PAD_HEIGHT_M: f64 = 0.02;
+
 /// The fastest a [`ClothMove::arc`] carries the fingertips (m/s): within
 /// the 0.25 m/s that ISO 10218-1 allows a robot working beside people.
 pub const CARRY_TIP_SPEED: f64 = 0.24;
@@ -894,6 +980,16 @@ impl ClothMove {
             place,
             lift: (0.25 * span).max(0.06),
         }
+    }
+
+    /// The direction the jaws close in for this move: across the way it
+    /// carries the cloth (horizontal).
+    #[must_use]
+    pub fn closing(&self) -> DVec3 {
+        DVec3::Z
+            .cross(self.place - self.pick)
+            .with_z(0.0)
+            .normalize_or(DVec3::X)
     }
 
     /// The fingertips' path for this move at `fps` points a second: over
@@ -1464,7 +1560,7 @@ impl Cloth {
         let mut c = self.clone();
         c.release();
         let dt = 1.0 / ROLLOUT_FPS;
-        if c.grasp(mv.pick, 0.025).is_none() {
+        if c.grasp_between(0, mv.pick, mv.closing()).is_none() {
             return c;
         }
         for &p in tips {
@@ -1742,7 +1838,7 @@ mod tests {
 
     /// Plays `m` as the arm would: at 60 Hz, then a 1.5 s settle.
     fn execute(c: &mut Cloth, m: &ClothMove) {
-        assert!(c.grasp(m.pick, 0.025).is_some());
+        assert!(c.grasp_between(0, m.pick, m.closing()).is_some());
         follow(c, &m.arc(FPS));
         c.release();
         settle(c, 1.5);
@@ -1776,7 +1872,9 @@ mod tests {
             moves += 1;
             assert!(moves <= 4, "still spreading after {moves} moves");
         }
-        assert!(c.coverage() > 0.9, "{folded} -> {}", c.coverage());
+        // the pads hold a patch of the corner, not a point: one move
+        // leaves it about 89% flat
+        assert!(c.coverage() > 0.85, "{folded} -> {}", c.coverage());
     }
 
     #[test]

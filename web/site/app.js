@@ -1030,7 +1030,9 @@ const modes = {};
       return;
     }
     const t = new THREE.Vector3().setFromMatrixPosition(arm.tool);
-    const p = wasm.cloth_step(t.x, t.y, t.z, arm.opening < 0.012 ? 1 : 0, dt);
+    // the jaws close along the tool's x axis
+    const c = new THREE.Vector3().setFromMatrixColumn(arm.tool, 0);
+    const p = wasm.cloth_step(t.x, t.y, t.z, c.x, c.y, c.z, arm.opening < 0.012 ? 1 : 0, dt);
     if (p >= 0) pinchedOnce = true;
     show();
   }

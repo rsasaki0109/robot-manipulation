@@ -1322,8 +1322,8 @@ struct ClothSim {
     buf: Vec<f32>,
     /// Seconds of simulation owed to the page.
     owed: f64,
-    /// Steps in a row the towel has been still.
-    still: u32,
+    /// Whether the towel has come to rest.
+    rest: Rest,
     /// Spreading moves offered by `cloth_spread`, and their simulated
     /// coverage once `cloth_rollout` has tried them.
     moves: Vec<(ClothMove, Option<f64>)>,
@@ -1373,7 +1373,7 @@ impl ClothSim {
             buf: Vec::new(),
             cloth,
             owed: 0.0,
-            still: 0,
+            rest: Rest::default(),
             moves: Vec::new(),
             script: None,
             two: Vec::new(),
@@ -1392,32 +1392,28 @@ impl ClothSim {
     }
 
     /// Fingertips at `tip`, closed or not, `dt` seconds on.
-    fn step(&mut self, tip: DVec3, closed: bool, dt: f64) -> i32 {
+    fn step(&mut self, tip: DVec3, closing: DVec3, closed: bool, dt: f64) -> i32 {
         match (closed, self.cloth.pinched()) {
             (true, None) => {
-                if self.cloth.grasp(tip, PINCH_RADIUS_M).is_some() {
-                    self.still = 0;
+                if self.cloth.grasp_between(0, tip, closing).is_some() {
+                    self.rest.wake(&self.cloth);
                 }
             }
             (false, Some(_)) => {
                 self.cloth.release();
-                self.still = 0;
+                self.rest.wake(&self.cloth);
             }
             _ => {}
         }
         self.owed = (self.owed + dt.clamp(0.0, 0.25)).min(4.0 * CLOTH_DT);
         while self.owed >= CLOTH_DT {
             self.owed -= CLOTH_DT;
-            // a towel lying still stays still: skip it
-            if self.cloth.pinched().is_none() && self.still > 30 {
+            // a towel at rest stays at rest: skip it
+            if self.cloth.pinched().is_none() && self.rest.asleep {
                 continue;
             }
             self.cloth.step(CLOTH_DT, tip);
-            if self.cloth.mean_speed() < 2e-3 {
-                self.still += 1;
-            } else {
-                self.still = 0;
-            }
+            self.rest.stepped(&self.cloth);
         }
         self.copy_out();
         self.cloth.pinched().map_or(-1, |i| i as i32)
@@ -1446,7 +1442,7 @@ impl ClothSim {
         if left == 0 {
             self.script = None;
         }
-        self.still = 0;
+        self.rest.wake(&self.cloth);
         self.copy_out();
         left as i32
     }
@@ -1457,7 +1453,7 @@ impl ClothSim {
             "coverage": c.coverage(),
             "max_stretch": c.max_stretch(),
             "mean_speed": c.mean_speed(),
-            "settled": self.still > 30,
+            "settled": self.rest.asleep,
             "pinched": c.pinched(),
         })
     }
@@ -1496,12 +1492,26 @@ fn cloth_reset(req: &Value) -> Res<Value> {
     })
 }
 
-/// Raw per-frame step: fingertips at `(x, y, z)`, `closed` non-zero when
-/// the jaws are shut, `dt` seconds of page time. Returns the pinched
-/// particle or -1; the positions are then at [`cloth_ptr`].
+/// Raw per-frame step: fingertips at `(x, y, z)`, the jaws closing along
+/// `(cx, cy, cz)`, `closed` non-zero when they are shut, `dt` seconds of
+/// page time. Returns the pinched particle or -1; the positions are then
+/// at [`cloth_ptr`].
 #[no_mangle]
-pub extern "C" fn cloth_step(x: f64, y: f64, z: f64, closed: i32, dt: f64) -> i32 {
-    CLOTH.with(|c| c.borrow_mut().step(DVec3::new(x, y, z), closed != 0, dt))
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cloth_step(
+    x: f64,
+    y: f64,
+    z: f64,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    closed: i32,
+    dt: f64,
+) -> i32 {
+    CLOTH.with(|c| {
+        c.borrow_mut()
+            .step(DVec3::new(x, y, z), DVec3::new(cx, cy, cz), closed != 0, dt)
+    })
 }
 
 /// Raw step while a two-handed move plays: on to script frame `to` (the
@@ -2634,23 +2644,65 @@ fn play_take(
 }
 
 /// The share of its flat area `cloth` covers once it has come to rest, as
-/// the page goes on simulating it (up to 3 s, until it has been still for
-/// half a second).
+/// the page goes on simulating it (up to 6 s, until [`Rest`] says so).
 fn settled_coverage(cloth: &Cloth) -> f64 {
     let mut c = cloth.clone();
-    let mut still = 0;
-    for _ in 0..180 {
+    let mut rest = Rest::default();
+    rest.wake(&c);
+    for _ in 0..360 {
         c.step(CLOTH_DT, DVec3::ZERO);
-        if c.mean_speed() < 2e-3 {
-            still += 1;
-            if still > 30 {
-                break;
-            }
-        } else {
-            still = 0;
+        rest.stepped(&c);
+        if rest.asleep {
+            break;
         }
     }
     c.coverage()
+}
+
+/// Steps over which the page judges whether a towel has come to rest.
+const REST_STEPS: u32 = 30;
+/// How far (m) its particles may move on average over [`REST_STEPS`] for
+/// a towel to be at rest: under 2 mm/s. Its speed is no guide: layers in
+/// contact buzz in place, a fraction of a millimetre, and never stop.
+const REST_DRIFT_M: f64 = REST_STEPS as f64 * CLOTH_DT * 2e-3;
+
+/// Whether a towel has come to rest: judged every [`REST_STEPS`] steps
+/// from where its particles were the last time.
+#[derive(Default)]
+struct Rest {
+    ago: Vec<DVec3>,
+    since: u32,
+    asleep: bool,
+}
+
+impl Rest {
+    /// Something moved the towel: judge afresh from where it is now.
+    fn wake(&mut self, c: &Cloth) {
+        self.ago = c.positions().to_vec();
+        self.since = 0;
+        self.asleep = false;
+    }
+
+    /// After one step of `c`.
+    fn stepped(&mut self, c: &Cloth) {
+        self.since += 1;
+        if self.since < REST_STEPS {
+            return;
+        }
+        let p = c.positions();
+        let drift = if self.ago.len() == p.len() {
+            p.iter()
+                .zip(&self.ago)
+                .map(|(a, b)| a.distance(*b))
+                .sum::<f64>()
+                / p.len() as f64
+        } else {
+            f64::INFINITY
+        };
+        self.asleep = c.pinched().is_none() && drift < REST_DRIFT_M;
+        self.ago = p.to_vec();
+        self.since = 0;
+    }
 }
 
 /// Works out the two-handed spread of `cloth` with arm `first` (0 or 1)
@@ -3346,13 +3398,23 @@ mod tests {
             for (i, q) in qs.iter().enumerate() {
                 let k = (i + 1) as f64 / qs.len() as f64;
                 let opening = o[0] + (o[1] - o[0]) * k;
-                let tip = arm.end_effector(&floats(q).unwrap()).translation;
-                let p = cloth_step(tip.x, tip.y, tip.z, i32::from(opening < 0.012), DT);
+                let hand = arm.end_effector(&floats(q).unwrap());
+                let (tip, c) = (hand.translation, hand.matrix3.x_axis);
+                let p = cloth_step(
+                    tip.x,
+                    tip.y,
+                    tip.z,
+                    c.x,
+                    c.y,
+                    c.z,
+                    i32::from(opening < 0.012),
+                    DT,
+                );
                 pinched |= p >= 0;
             }
         }
         for _ in 0..90 {
-            cloth_step(0.0, 0.0, 1.0, 0, DT);
+            cloth_step(0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0, DT);
         }
         pinched
     }
@@ -3384,7 +3446,7 @@ mod tests {
         call(json!({"cmd": "cloth_two_begin"}));
         // the page goes on simulating meanwhile
         for _ in 0..30 {
-            cloth_step(0.3, 0.0, 0.6, 0, CLOTH_DT);
+            cloth_step(0.3, 0.0, 0.6, 1.0, 0.0, 0.0, 0, CLOTH_DT);
         }
         call(json!({"cmd": "cloth_two_add", "plan": reply["plan"]}));
         let plan: Value = serde_json::from_str(&handle(
@@ -3402,8 +3464,8 @@ mod tests {
         while cloth_script_to(to) > 0 {
             to += 2;
         }
-        for _ in 0..240 {
-            cloth_step(0.3, 0.0, 0.6, 0, CLOTH_DT);
+        for _ in 0..420 {
+            cloth_step(0.3, 0.0, 0.6, 1.0, 0.0, 0.0, 0, CLOTH_DT);
         }
         let got = call(json!({"cmd": "cloth_state"}))["coverage"]
             .as_f64()
@@ -3511,7 +3573,7 @@ mod tests {
         assert_eq!(cloth_script_to(i32::MAX), -1);
         // and settles as predicted, the page simulating it on
         for _ in 0..240 {
-            cloth_step(0.3, 0.0, 0.6, 0, CLOTH_DT);
+            cloth_step(0.3, 0.0, 0.6, 1.0, 0.0, 0.0, 0, CLOTH_DT);
         }
         let got = call(json!({"cmd": "cloth_state"}))["coverage"]
             .as_f64()
@@ -3817,7 +3879,7 @@ mod tests {
             ("ribbon", 2),
         ] {
             for t in 0..trials {
-                handle(&json!({"cmd": "cloth_reset", "material": m}).to_string());
+                let _ = handle(&json!({"cmd": "cloth_reset", "material": m}).to_string());
                 let c = CLOTH.with(|c| {
                     let c = &mut c.borrow_mut().cloth;
                     let n = c.positions().len();
@@ -3890,6 +3952,7 @@ mod tests {
                             }
                         }
                         ways.push(json!({"settled": p.settled, "gap": p.gap,
+                            "duration_s": p.script.duration(), "fresh": p.fresh_take,
                             "limit_use": p.limit_use, "usable": usable,
                             "enough": good_enough(&p), "checks": checks, "held": held}));
                     }
@@ -3914,11 +3977,18 @@ mod tests {
                 let plan = call(json!({"cmd": "cloth_plan", "kind": kind, "q": HOME}));
                 play_cloth(&plan);
                 let s = call(json!({"cmd": "cloth_state"}));
-                for _ in 0..300 { cloth_step(0.0, 0.0, 1.0, 0, DT); }
+                for _ in 0..600 {
+                    CLOTH.with(|c| c.borrow_mut().cloth.step(CLOTH_DT, DVec3::Z));
+                }
+                let speed = CLOTH.with(|c| c.borrow().cloth.mean_speed());
                 let l = call(json!({"cmd": "cloth_state"}));
-                eprintln!("STRETCH {name:7} {kind:9} {:.3} -> {:.3}  cover {:.2} -> {:.2}",
-                    s["max_stretch"].as_f64().unwrap(), l["max_stretch"].as_f64().unwrap(),
-                    s["coverage"].as_f64().unwrap(), l["coverage"].as_f64().unwrap());
+                eprintln!(
+                    "STRETCH {name:7} {kind:9} speed after 10 s {speed:.4}; {:.3} -> {:.3}  cover {:.2} -> {:.2}",
+                    s["max_stretch"].as_f64().unwrap(),
+                    l["max_stretch"].as_f64().unwrap(),
+                    s["coverage"].as_f64().unwrap(),
+                    l["coverage"].as_f64().unwrap()
+                );
             }
         }
     }
