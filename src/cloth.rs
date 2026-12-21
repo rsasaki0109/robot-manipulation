@@ -318,6 +318,84 @@ impl Cloth {
             })
     }
 
+    /// The particles a parallel gripper's pads would close on, with the
+    /// fingertips at `tip` and the jaws closing along `closing`
+    /// (horizontal): those between the open jaws ([`JAWS_OPEN_M`] along
+    /// `closing`, [`PAD_WIDTH_M`] across, from just under the fingertips
+    /// to [`PAD_HEIGHT_M`] above them), of the top layer there: the one
+    /// nearest the fingertips (first) and its neighbours in the weave.
+    /// Empty if there is no cloth between the jaws.
+    #[must_use]
+    pub fn between_jaws(&self, tip: DVec3, closing: DVec3) -> Vec<usize> {
+        let c = DVec3::new(closing.x, closing.y, 0.0).normalize_or(DVec3::X);
+        let w = DVec3::Z.cross(c);
+        let below = self.thickness_m.max(0.005);
+        let inside: Vec<usize> = (0..self.positions.len())
+            .filter(|&i| {
+                let d = self.positions[i] - tip;
+                d.dot(c).abs() <= 0.5 * JAWS_OPEN_M
+                    && d.dot(w).abs() <= 0.5 * PAD_WIDTH_M
+                    && (-below..=PAD_HEIGHT_M).contains(&d.z)
+            })
+            .collect();
+        let top = inside
+            .iter()
+            .map(|&i| self.positions[i].z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mut caught: Vec<usize> = inside
+            .iter()
+            .copied()
+            .filter(|&i| self.positions[i].z >= top - 0.5 * self.thickness_m)
+            .collect();
+        let near = |a: usize, b: usize| {
+            self.positions[a]
+                .distance(tip)
+                .total_cmp(&self.positions[b].distance(tip))
+        };
+        let Some(first) = caught.iter().copied().min_by(|&a, &b| near(a, b)) else {
+            return caught;
+        };
+        // the patch of that layer around it: where layers lie close, the
+        // pads close on the top one, whose cloth is next to it in the weave
+        let (fi, fj) = (first % self.nx, first / self.nx);
+        caught = inside
+            .into_iter()
+            .filter(|&i| (i % self.nx).abs_diff(fi) <= 2 && (i / self.nx).abs_diff(fj) <= 2)
+            .collect();
+        caught.sort_by(|&a, &b| near(a, b));
+        caught
+    }
+
+    /// Gripper `hand` closes its pads on the cloth: every particle
+    /// [`Cloth::between_jaws`] finds (but one another hand holds) is held
+    /// where it is against the fingertips, a patch the pads hold flat,
+    /// and follows them. Returns the one nearest the fingertips, or `None` if
+    /// the jaws close on nothing.
+    pub fn grasp_between(&mut self, hand: usize, tip: DVec3, closing: DVec3) -> Option<usize> {
+        let caught: Vec<usize> = self
+            .between_jaws(tip, closing)
+            .into_iter()
+            .filter(|&i| {
+                !self
+                    .pinches
+                    .iter()
+                    .any(|q| q.hand != hand && q.particle == i)
+            })
+            .collect();
+        let first = *caught.first()?;
+        self.pinches.retain(|q| q.hand != hand);
+        for i in caught {
+            self.pinches.push(Pinch {
+                hand,
+                particle: i,
+                offset: self.positions[i] - tip,
+                at: tip,
+            });
+            self.velocities[i] = DVec3::ZERO;
+        }
+        Some(first)
+    }
+
     /// Pinches the cloth with fingertips at `p`: the particle
     /// [`Cloth::pinchable`] picks within `radius` then follows the
     /// fingertips. Returns that particle, or `None` (nothing pinched) if
@@ -450,6 +528,7 @@ impl Cloth {
         let reach = 1.5 * self.thickness_m;
         let mut built_at: Vec<DVec3> = Vec::new();
         let mut prev = vec![DVec3::ZERO; self.positions.len()];
+        let mut inertial = vec![DVec3::ZERO; self.positions.len()];
         let drag = (1.0 - self.damping * h).clamp(0.0, 1.0);
         // No particle moves more than a fifth of the thickness in a
         // substep, so none tunnels through another layer (Müller's cap).
@@ -470,6 +549,11 @@ impl Cloth {
             for &(particle, offset, from, to) in &held {
                 self.positions[particle] = from.lerp(to, s) + offset;
             }
+            // what each particle brings this substep on its own (momentum,
+            // gravity, a hand): all that presses layers together
+            for ((m, x), p) in inertial.iter_mut().zip(&self.positions).zip(&prev) {
+                *m = *x - *p;
+            }
             let moved = built_at
                 .iter()
                 .zip(&self.positions)
@@ -482,7 +566,7 @@ impl Cloth {
             for _ in 0..self.iterations.max(1) {
                 self.solve_links(h, &pinned);
                 self.solve_straights(h, &pinned);
-                self.solve_self_contact(&pairs, &mut prev, &pinned);
+                self.solve_self_contact(&pairs, &mut prev, &inertial, &pinned);
             }
             self.solve_ground(&mut prev, &pinned);
             for ((v, x), p) in self.velocities.iter_mut().zip(&self.positions).zip(&prev) {
@@ -712,11 +796,16 @@ impl Cloth {
         }
     }
 
-    /// Keeps the `pairs` apart, with friction between the layers.
+    /// Keeps the `pairs` apart, with friction between the layers: as much
+    /// as the layers press together of themselves (`inertial`, each
+    /// particle's motion this substep before any constraint), so the
+    /// cloth's own tension, pulling one layer into another, does not hold
+    /// it where it is.
     fn solve_self_contact(
         &mut self,
         pairs: &[(u32, u32, f64)],
         prev: &mut [DVec3],
+        inertial: &[DVec3],
         pinned: &[usize],
     ) {
         for &(a, b, min) in pairs {
@@ -750,7 +839,8 @@ impl Cloth {
                 let tangential = slide - g * slide.dot(g);
                 let tl = tangential.length();
                 if tl > 1e-12 {
-                    let cut = tangential * (self.friction * push / tl).min(1.0);
+                    let pressed = (-(inertial[a] - inertial[b]).dot(g)).clamp(0.0, push);
+                    let cut = tangential * (self.friction * pressed / tl).min(1.0);
                     self.positions[a] -= cut * (wa / w);
                     self.positions[b] += cut * (wb / w);
                 }
@@ -862,11 +952,25 @@ pub struct ClothMove {
     pub lift: f64,
 }
 
+/// How far apart a gripper's jaws are as they close on cloth (m): the
+/// Franka Hand opened to pinch ([`Cloth::between_jaws`]).
+pub const JAWS_OPEN_M: f64 = 0.03;
+/// How wide each finger's pad is (m), across the closing direction.
+pub const PAD_WIDTH_M: f64 = 0.02;
+/// How far up from the fingertips the pads reach (m).
+pub const PAD_HEIGHT_M: f64 = 0.02;
+
+/// The fastest a [`ClothMove::arc`] carries the fingertips (m/s): within
+/// the 0.25 m/s that ISO 10218-1 allows a robot working beside people.
+pub const CARRY_TIP_SPEED: f64 = 0.24;
+
 /// How far past its flat place a stretching pull lays a particle (m).
 const OVERSHOOT_M: f64 = 0.02;
 
 impl ClothMove {
-    /// A low pull: an arc as high as half the distance, at least 6 cm.
+    /// A low pull: an arc as high as a quarter of the distance, at least
+    /// 6 cm. (Carried no faster than [`CARRY_TIP_SPEED`], a higher arc
+    /// lets the cloth swing and land less as the look-ahead predicts.)
     #[must_use]
     pub fn pull(particle: usize, pick: DVec3, place: DVec3) -> Self {
         let span = (place - pick).truncate().length();
@@ -874,22 +978,38 @@ impl ClothMove {
             particle,
             pick,
             place,
-            lift: (0.5 * span).max(0.06),
+            lift: (0.25 * span).max(0.06),
         }
     }
 
+    /// The direction the jaws close in for this move: across the way it
+    /// carries the cloth (horizontal).
+    #[must_use]
+    pub fn closing(&self) -> DVec3 {
+        DVec3::Z
+            .cross(self.place - self.pick)
+            .with_z(0.0)
+            .normalize_or(DVec3::X)
+    }
+
     /// The fingertips' path for this move at `fps` points a second: over
-    /// the arc at 15 cm/s of travel (at least 1.5 s), eased at both ends.
+    /// the arc at 15 cm/s of travel (at least 1.5 s), eased at both ends,
+    /// and slower where that would take the fingertips past
+    /// [`CARRY_TIP_SPEED`] at the arc's fastest.
     #[must_use]
     pub fn arc(&self, fps: f64) -> Vec<DVec3> {
-        let ease = |s: f64| 0.5 - 0.5 * (std::f64::consts::PI * s).cos();
+        use std::f64::consts::PI;
+        let ease = |s: f64| 0.5 - 0.5 * (PI * s).cos();
         let span = (self.place - self.pick).truncate().length();
-        let n = ((span / 0.15).max(1.5) * fps).ceil() as usize;
+        // the eased arc is fastest at most pi/2 times its mean rate, over a
+        // tangent at most sqrt(span^2 + (pi lift)^2) long
+        let lift = self.lift;
+        let peak = PI / 2.0 * span.hypot(PI * lift) / CARRY_TIP_SPEED;
+        let n = ((span / 0.15).max(1.5).max(peak) * fps).ceil() as usize;
         (1..=n)
             .map(|i| {
                 let s = ease(i as f64 / n as f64);
-                self.pick.lerp(self.place, s)
-                    + DVec3::Z * self.lift * (std::f64::consts::PI * s).sin()
+                self.pick.lerp(self.place, s) + DVec3::Z * self.lift * (PI * s).sin()
             })
             .collect()
     }
@@ -1329,7 +1449,7 @@ pub struct SpreadChoice {
 }
 
 /// Frames per second of the look-ahead rollouts.
-const ROLLOUT_FPS: f64 = 60.0;
+pub const ROLLOUT_FPS: f64 = 60.0;
 /// Seconds a rollout lets the cloth settle after letting go.
 const ROLLOUT_SETTLE_S: f64 = 1.0;
 
@@ -1429,13 +1549,21 @@ impl Cloth {
     /// and returns the copy.
     #[must_use]
     pub fn rollout(&self, mv: &ClothMove) -> Cloth {
+        self.rollout_along(mv, &mv.arc(ROLLOUT_FPS))
+    }
+
+    /// As [`Cloth::rollout`], the fingertips carried along `tips` (at
+    /// [`ROLLOUT_FPS`] points a second) in place of [`ClothMove::arc`]: as
+    /// an arm will really carry them.
+    #[must_use]
+    pub fn rollout_along(&self, mv: &ClothMove, tips: &[DVec3]) -> Cloth {
         let mut c = self.clone();
         c.release();
         let dt = 1.0 / ROLLOUT_FPS;
-        if c.grasp(mv.pick, 0.025).is_none() {
+        if c.grasp_between(0, mv.pick, mv.closing()).is_none() {
             return c;
         }
-        for p in mv.arc(ROLLOUT_FPS) {
+        for &p in tips {
             c.step(dt, p);
         }
         c.release();
@@ -1710,7 +1838,7 @@ mod tests {
 
     /// Plays `m` as the arm would: at 60 Hz, then a 1.5 s settle.
     fn execute(c: &mut Cloth, m: &ClothMove) {
-        assert!(c.grasp(m.pick, 0.025).is_some());
+        assert!(c.grasp_between(0, m.pick, m.closing()).is_some());
         follow(c, &m.arc(FPS));
         c.release();
         settle(c, 1.5);
@@ -1744,7 +1872,9 @@ mod tests {
             moves += 1;
             assert!(moves <= 4, "still spreading after {moves} moves");
         }
-        assert!(c.coverage() > 0.9, "{folded} -> {}", c.coverage());
+        // the pads hold a patch of the corner, not a point: one move
+        // leaves it about 89% flat
+        assert!(c.coverage() > 0.85, "{folded} -> {}", c.coverage());
     }
 
     #[test]

@@ -26,7 +26,7 @@ use robot_manipulation::{
     sample_at, Aabb, ActivePolicy, AntipodalGraspSampler, AntipodalQualityCritic, BarObject, Cloth,
     ClothMove, GraspOutcome, GraspProblem, HandEvent, JointRateLimits, ManipAction, ObjectBelief,
     ObjectState, ParallelGripper, PointCloud, ReachabilityCertifier, Reading, SerialChain,
-    TwoHandScript, AIR_DENSITY,
+    TwoHandScript, AIR_DENSITY, ROLLOUT_FPS,
 };
 use serde_json::{json, Value};
 
@@ -474,7 +474,19 @@ fn plan_request(req: &Value) -> Res<Value> {
     let goal = joints(&req["goal"], &arm)?;
     let scene = boxes(&req["boxes"])?;
     let seed = req["seed"].as_u64().unwrap_or(1);
-    let (q, info) = transit(&arm, &scene, &start, &goal, seed)?;
+    let (q, mut info) = transit(&arm, &scene, &start, &goal, seed)?;
+    let paced = cell_paced(
+        &arm,
+        &start,
+        vec![Segment {
+            label: String::new(),
+            q,
+            opening: [OPEN_M, OPEN_M],
+            object: None,
+        }],
+    );
+    let q = paced.into_iter().next().map(|s| s.q).unwrap_or_default();
+    info["duration_s"] = json!(q.len() as f64 * DT);
     let tool: Vec<[f64; 3]> = q
         .iter()
         .map(|q| arm.end_effector(q).translation.to_array())
@@ -559,7 +571,7 @@ fn pick_place(req: &Value) -> Res<Value> {
         ) {
             Ok((segs, end)) => {
                 return Ok(json!({
-                    "segments": segments_json(&segs),
+                    "segments": segments_json(&cell_paced(&arm, &q0, segs)),
                     "grasp": {
                         "center": g.center_m.to_array(),
                         "closing": g.closing_axis.to_array(),
@@ -1188,7 +1200,7 @@ impl Active {
         );
         Ok(json!({
             "reading": reading,
-            "segments": segments_json(&segs),
+            "segments": segments_json(&cell_paced(&arm, q0, segs)),
             "contacts": contacts,
             "q": q,
             "state": self.state(),
@@ -1310,8 +1322,8 @@ struct ClothSim {
     buf: Vec<f32>,
     /// Seconds of simulation owed to the page.
     owed: f64,
-    /// Steps in a row the towel has been still.
-    still: u32,
+    /// Whether the towel has come to rest.
+    rest: Rest,
     /// Spreading moves offered by `cloth_spread`, and their simulated
     /// coverage once `cloth_rollout` has tried them.
     moves: Vec<(ClothMove, Option<f64>)>,
@@ -1361,7 +1373,7 @@ impl ClothSim {
             buf: Vec::new(),
             cloth,
             owed: 0.0,
-            still: 0,
+            rest: Rest::default(),
             moves: Vec::new(),
             script: None,
             two: Vec::new(),
@@ -1380,32 +1392,28 @@ impl ClothSim {
     }
 
     /// Fingertips at `tip`, closed or not, `dt` seconds on.
-    fn step(&mut self, tip: DVec3, closed: bool, dt: f64) -> i32 {
+    fn step(&mut self, tip: DVec3, closing: DVec3, closed: bool, dt: f64) -> i32 {
         match (closed, self.cloth.pinched()) {
             (true, None) => {
-                if self.cloth.grasp(tip, PINCH_RADIUS_M).is_some() {
-                    self.still = 0;
+                if self.cloth.grasp_between(0, tip, closing).is_some() {
+                    self.rest.wake(&self.cloth);
                 }
             }
             (false, Some(_)) => {
                 self.cloth.release();
-                self.still = 0;
+                self.rest.wake(&self.cloth);
             }
             _ => {}
         }
         self.owed = (self.owed + dt.clamp(0.0, 0.25)).min(4.0 * CLOTH_DT);
         while self.owed >= CLOTH_DT {
             self.owed -= CLOTH_DT;
-            // a towel lying still stays still: skip it
-            if self.cloth.pinched().is_none() && self.still > 30 {
+            // a towel at rest stays at rest: skip it
+            if self.cloth.pinched().is_none() && self.rest.asleep {
                 continue;
             }
             self.cloth.step(CLOTH_DT, tip);
-            if self.cloth.mean_speed() < 2e-3 {
-                self.still += 1;
-            } else {
-                self.still = 0;
-            }
+            self.rest.stepped(&self.cloth);
         }
         self.copy_out();
         self.cloth.pinched().map_or(-1, |i| i as i32)
@@ -1434,7 +1442,7 @@ impl ClothSim {
         if left == 0 {
             self.script = None;
         }
-        self.still = 0;
+        self.rest.wake(&self.cloth);
         self.copy_out();
         left as i32
     }
@@ -1445,7 +1453,7 @@ impl ClothSim {
             "coverage": c.coverage(),
             "max_stretch": c.max_stretch(),
             "mean_speed": c.mean_speed(),
-            "settled": self.still > 30,
+            "settled": self.rest.asleep,
             "pinched": c.pinched(),
         })
     }
@@ -1484,12 +1492,26 @@ fn cloth_reset(req: &Value) -> Res<Value> {
     })
 }
 
-/// Raw per-frame step: fingertips at `(x, y, z)`, `closed` non-zero when
-/// the jaws are shut, `dt` seconds of page time. Returns the pinched
-/// particle or -1; the positions are then at [`cloth_ptr`].
+/// Raw per-frame step: fingertips at `(x, y, z)`, the jaws closing along
+/// `(cx, cy, cz)`, `closed` non-zero when they are shut, `dt` seconds of
+/// page time. Returns the pinched particle or -1; the positions are then
+/// at [`cloth_ptr`].
 #[no_mangle]
-pub extern "C" fn cloth_step(x: f64, y: f64, z: f64, closed: i32, dt: f64) -> i32 {
-    CLOTH.with(|c| c.borrow_mut().step(DVec3::new(x, y, z), closed != 0, dt))
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cloth_step(
+    x: f64,
+    y: f64,
+    z: f64,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    closed: i32,
+    dt: f64,
+) -> i32 {
+    CLOTH.with(|c| {
+        c.borrow_mut()
+            .step(DVec3::new(x, y, z), DVec3::new(cx, cy, cz), closed != 0, dt)
+    })
 }
 
 /// Raw step while a two-handed move plays: on to script frame `to` (the
@@ -1548,10 +1570,52 @@ fn cloth_rollout(req: &Value) -> Res<Value> {
     CLOTH.with(|c| {
         let mut sim = c.borrow_mut();
         let m = sim.moves.get(i).ok_or("no such move")?.0;
-        let coverage = sim.cloth.rollout(&m).coverage();
+        let coverage = match spread_carry(&arm(), &m) {
+            Ok(j) => sim.cloth.rollout_along(&m, &carry_tips(&arm(), &j)),
+            // the arm cannot carry it: as the library would
+            Err(_) => sim.cloth.rollout(&m),
+        }
+        .coverage();
         sim.moves[i].1 = Some(coverage);
         Ok(json!({ "coverage": coverage }))
     })
+}
+
+/// The joints that pinch `mv`'s pick point (the first) and carry it over
+/// [`ClothMove::arc`] at a real cell's pace ([`cell_paced`]), every [`DT`]:
+/// what the arm will do, and what the look-ahead simulates.
+fn spread_carry(arm: &SerialChain, mv: &ClothMove) -> Res<Vec<Vec<f64>>> {
+    let yaw = pinch_yaw(mv.pick, mv.place);
+    let q_pick = ik(arm, top_down(mv.pick, yaw), &HOME)?;
+    let poses = mv.arc(1.0 / DT).into_iter().map(|p| top_down(p, yaw));
+    let carry = tool_path(arm, &q_pick, poses)?;
+    let paced = cell_paced(
+        arm,
+        &q_pick,
+        vec![Segment {
+            label: String::new(),
+            q: carry,
+            opening: [0.0, 0.0],
+            object: None,
+        }],
+    );
+    Ok(std::iter::once(q_pick)
+        .chain(paced.into_iter().flat_map(|s| s.q))
+        .collect())
+}
+
+/// The fingertips along `joints` ([`spread_carry`], every [`DT`] from the
+/// first) at [`ROLLOUT_FPS`] points a second, after the first.
+fn carry_tips(arm: &SerialChain, joints: &[Vec<f64>]) -> Vec<DVec3> {
+    let times: Vec<f64> = (0..joints.len()).map(|i| i as f64 * DT).collect();
+    let end = times.last().copied().unwrap_or(0.0);
+    let n = (end * ROLLOUT_FPS).round().max(1.0) as usize;
+    (1..=n)
+        .map(|j| {
+            let t = (j as f64 / ROLLOUT_FPS).min(end);
+            arm.end_effector(&joints_at(joints, &times, t)).translation
+        })
+        .collect()
 }
 
 /// Jaws across the direction of travel, turned into (-90°, 90°].
@@ -1623,41 +1687,61 @@ fn cloth_plan(req: &Value) -> Res<Value> {
         };
         let yaw = pinch_yaw(pick, place.unwrap_or(pick + DVec3::X));
         let hover = pick + DVec3::Z * 0.12;
-
-        let mut segs = Vec::new();
-        let q_hover = ik(&arm, top_down(hover, yaw), &q)?;
-        let d = dist(&q, &q_hover);
-        segs.push(Segment {
-            label: "move above the pinch point".into(),
-            q: lerp_q(&q, &q_hover, (d / 1.2).max(0.8)),
-            opening: [OPEN_M, PINCH_OPEN_M],
-            object: None,
-        });
-        let down = tool_line(&arm, &q_hover, top_down(pick, yaw), 0.8)?;
-        let q_pick = down.last().cloned().unwrap_or(q_hover.clone());
-        segs.push(Segment {
-            label: "lower the fingertips to the cloth".into(),
-            q: down,
-            opening: [PINCH_OPEN_M, PINCH_OPEN_M],
-            object: None,
-        });
-        segs.push(Segment {
-            label: "pinch".into(),
-            q: vec![q_pick.clone(); (0.4 / DT) as usize],
-            opening: [PINCH_OPEN_M, 0.0],
-            object: None,
-        });
-        let carry = match place {
+        // the pinch and the carry: for a fold or a spread, as the
+        // look-ahead simulates it ([`spread_carry`])
+        let (q_pick, carry) = match place {
             Some(place) => {
-                // the same arc the look-ahead simulates
-                let poses = ClothMove::pull(0, pick, place)
-                    .arc(1.0 / DT)
-                    .into_iter()
-                    .map(|p| top_down(p, yaw));
-                tool_path(&arm, &q_pick, poses)?
+                let mv = if kind == "spread" {
+                    sim.moves[req["index"].as_u64().unwrap_or(0) as usize].0
+                } else {
+                    ClothMove::pull(0, pick, place)
+                };
+                let mut j = spread_carry(&arm, &mv)?;
+                let carry = j.split_off(1);
+                (j.remove(0), carry)
             }
-            None => tool_line(&arm, &q_pick, top_down(pick + DVec3::Z * 0.35, yaw), 1.6)?,
+            None => {
+                let q_pick = ik(&arm, top_down(pick, yaw), &HOME)?;
+                let up = tool_line(&arm, &q_pick, top_down(pick + DVec3::Z * 0.35, yaw), 1.6)?;
+                let lift = cell_paced(
+                    &arm,
+                    &q_pick,
+                    vec![Segment {
+                        label: String::new(),
+                        q: up,
+                        opening: [0.0, 0.0],
+                        object: None,
+                    }],
+                );
+                (q_pick, lift.into_iter().flat_map(|s| s.q).collect())
+            }
         };
+        let q_hover = ik(&arm, top_down(hover, yaw), &q_pick)?;
+        let d = dist(&q, &q_hover);
+        let mut segs = cell_paced(
+            &arm,
+            &q,
+            vec![
+                Segment {
+                    label: "move above the pinch point".into(),
+                    q: lerp_q(&q, &q_hover, (d / 1.2).max(0.8)),
+                    opening: [OPEN_M, PINCH_OPEN_M],
+                    object: None,
+                },
+                Segment {
+                    label: "lower the fingertips to the cloth".into(),
+                    q: lerp_q(&q_hover, &q_pick, 0.8),
+                    opening: [PINCH_OPEN_M, PINCH_OPEN_M],
+                    object: None,
+                },
+                Segment {
+                    label: "pinch".into(),
+                    q: vec![q_pick.clone(); (0.4 / DT) as usize],
+                    opening: [PINCH_OPEN_M, 0.0],
+                    object: None,
+                },
+            ],
+        );
         let q_end = carry.last().cloned().unwrap_or(q_pick.clone());
         segs.push(Segment {
             label: if place.is_some() {
@@ -1669,25 +1753,31 @@ fn cloth_plan(req: &Value) -> Res<Value> {
             opening: [0.0, 0.0],
             object: None,
         });
-        segs.push(Segment {
-            label: if place.is_some() {
-                "let go".into()
-            } else {
-                "let it drop".into()
-            },
-            q: vec![q_end.clone(); (0.3 / DT) as usize],
-            opening: [0.0, PINCH_OPEN_M],
-            object: None,
-        });
         let end = arm.end_effector(&q_end).translation;
         let up = DVec3::new(end.x, end.y, end.z.max(0.12) + 0.08);
         let rise = tool_line(&arm, &q_end, top_down(up, yaw), 0.7)?;
-        segs.push(Segment {
-            label: "move away".into(),
-            q: rise,
-            opening: [PINCH_OPEN_M, OPEN_M],
-            object: None,
-        });
+        segs.extend(cell_paced(
+            &arm,
+            &q_end,
+            vec![
+                Segment {
+                    label: if place.is_some() {
+                        "let go".into()
+                    } else {
+                        "let it drop".into()
+                    },
+                    q: vec![q_end.clone(); (0.3 / DT) as usize],
+                    opening: [0.0, PINCH_OPEN_M],
+                    object: None,
+                },
+                Segment {
+                    label: "move away".into(),
+                    q: rise,
+                    opening: [PINCH_OPEN_M, OPEN_M],
+                    object: None,
+                },
+            ],
+        ));
         Ok(json!({
             "label": label,
             "pick": pick.to_array(),
@@ -1981,6 +2071,91 @@ fn cell_limits() -> JointRateLimits {
         .iter_mut()
         .for_each(|a| *a *= ACCELERATION_SCALING);
     l
+}
+
+/// The share of the cell limits and of [`TIP_SPEED`] one arm's moves are
+/// paced to: the rest is room for sampling them at [`DT`].
+const ONE_ARM_SHARE: f64 = 0.95;
+/// Each sample of a one-arm move is split this many times when it is
+/// retimed, so its corners can be eased.
+const SPLIT: usize = 1;
+
+/// Seconds the Franka Hand takes to go from opening `a` to `b` (m), each
+/// finger at 50 mm/s.
+fn grip_secs(a: f64, b: f64) -> f64 {
+    (a - b).abs() / 2.0 / 0.05
+}
+
+/// `segs`, the moves of one arm from `q0`, at a real cell's pace: the
+/// same paths, each move from rest to rest with its joints within
+/// [`ONE_ARM_SHARE`] of the cell limits and its fingertips of
+/// [`TIP_SPEED`]; the arm still while the gripper opens or closes, for
+/// as long as the Franka Hand takes. Moves are only ever slowed.
+fn cell_paced(arm: &SerialChain, q0: &[f64], segs: Vec<Segment>) -> Vec<Segment> {
+    let mut l = cell_limits();
+    l.velocity.iter_mut().for_each(|v| *v *= ONE_ARM_SHARE);
+    l.acceleration.iter_mut().for_each(|a| *a *= ONE_ARM_SHARE);
+    let fine = DT / SPLIT as f64;
+    let mut prev = q0.to_vec();
+    let mut out = Vec::with_capacity(segs.len());
+    for mut s in segs {
+        if s.q.iter().all(|q| dist(q, &prev) < 1e-9) {
+            let n = ((grip_secs(s.opening[0], s.opening[1]) / DT).ceil() as usize)
+                .max(s.q.len())
+                .max(1);
+            s.q = vec![prev.clone(); n];
+            if let Some(o) = s.object.as_mut() {
+                let last = *o.last().unwrap_or(&[0.0; 7]);
+                o.resize(n, last);
+            }
+            out.push(s);
+            continue;
+        }
+        // the path from where the last move ended, each sample split
+        let lerp = |a: &[f64], b: &[f64], f: f64| -> Vec<f64> {
+            a.iter().zip(b).map(|(x, y)| x + (y - x) * f).collect()
+        };
+        let mut path = vec![prev.clone()];
+        let mut poses: Vec<Vec<f64>> = Vec::new();
+        if let Some(o) = &s.object {
+            poses.push(o[0].to_vec());
+        }
+        for (i, q) in s.q.iter().enumerate() {
+            let last = path.last().unwrap().clone();
+            let last_pose = poses.last().cloned();
+            for j in 1..=SPLIT {
+                let f = j as f64 / SPLIT as f64;
+                path.push(lerp(&last, q, f));
+                if let (Some(o), Some(lp)) = (&s.object, &last_pose) {
+                    poses.push(lerp(lp, &o[i.min(o.len() - 1)], f));
+                }
+            }
+        }
+        let tips: Vec<DVec3> = path
+            .iter()
+            .map(|q| arm.end_effector(q).translation)
+            .collect();
+        let at_least: Vec<f64> = tips
+            .windows(2)
+            .map(|w| w[0].distance(w[1]) / (ONE_ARM_SHARE * TIP_SPEED))
+            .collect();
+        let t = retime_samples(&[&path], &[&l], fine, &at_least);
+        s.q = sample_at(&path, &t, DT);
+        if s.object.is_some() {
+            s.object = Some(
+                sample_at(&poses, &t, DT)
+                    .into_iter()
+                    .map(|p| {
+                        let r = DQuat::from_xyzw(p[3], p[4], p[5], p[6]).normalize();
+                        [p[0], p[1], p[2], r.x, r.y, r.z, r.w]
+                    })
+                    .collect(),
+            );
+        }
+        prev = s.q.last().cloned().unwrap_or(prev);
+        out.push(s);
+    }
+    out
 }
 
 /// Fraction of the cell's joint limits a take is planned and paced to:
@@ -2469,23 +2644,65 @@ fn play_take(
 }
 
 /// The share of its flat area `cloth` covers once it has come to rest, as
-/// the page goes on simulating it (up to 3 s, until it has been still for
-/// half a second).
+/// the page goes on simulating it (up to 6 s, until [`Rest`] says so).
 fn settled_coverage(cloth: &Cloth) -> f64 {
     let mut c = cloth.clone();
-    let mut still = 0;
-    for _ in 0..180 {
+    let mut rest = Rest::default();
+    rest.wake(&c);
+    for _ in 0..360 {
         c.step(CLOTH_DT, DVec3::ZERO);
-        if c.mean_speed() < 2e-3 {
-            still += 1;
-            if still > 30 {
-                break;
-            }
-        } else {
-            still = 0;
+        rest.stepped(&c);
+        if rest.asleep {
+            break;
         }
     }
     c.coverage()
+}
+
+/// Steps over which the page judges whether a towel has come to rest.
+const REST_STEPS: u32 = 30;
+/// How far (m) its particles may move on average over [`REST_STEPS`] for
+/// a towel to be at rest: under 2 mm/s. Its speed is no guide: layers in
+/// contact buzz in place, a fraction of a millimetre, and never stop.
+const REST_DRIFT_M: f64 = REST_STEPS as f64 * CLOTH_DT * 2e-3;
+
+/// Whether a towel has come to rest: judged every [`REST_STEPS`] steps
+/// from where its particles were the last time.
+#[derive(Default)]
+struct Rest {
+    ago: Vec<DVec3>,
+    since: u32,
+    asleep: bool,
+}
+
+impl Rest {
+    /// Something moved the towel: judge afresh from where it is now.
+    fn wake(&mut self, c: &Cloth) {
+        self.ago = c.positions().to_vec();
+        self.since = 0;
+        self.asleep = false;
+    }
+
+    /// After one step of `c`.
+    fn stepped(&mut self, c: &Cloth) {
+        self.since += 1;
+        if self.since < REST_STEPS {
+            return;
+        }
+        let p = c.positions();
+        let drift = if self.ago.len() == p.len() {
+            p.iter()
+                .zip(&self.ago)
+                .map(|(a, b)| a.distance(*b))
+                .sum::<f64>()
+                / p.len() as f64
+        } else {
+            f64::INFINITY
+        };
+        self.asleep = c.pinched().is_none() && drift < REST_DRIFT_M;
+        self.ago = p.to_vec();
+        self.since = 0;
+    }
 }
 
 /// Works out the two-handed spread of `cloth` with arm `first` (0 or 1)
@@ -2546,6 +2763,21 @@ fn two_arm_check(
     check: usize,
 ) -> Res<f64> {
     let (_, friction, off) = CHECKS[check];
+    two_arm_replay(cloth, q, way, fresh, takes, friction, off)
+}
+
+/// Plays the plan `way` (its take simulated afresh where `fresh`) on the
+/// cloth with the table's friction times `friction` and the cloth moved
+/// by `off` (m, in x and y) from where it was planned on.
+fn two_arm_replay(
+    cloth: &Cloth,
+    q: [&[f64]; 2],
+    way: usize,
+    fresh: bool,
+    takes: &mut Takes,
+    friction: f64,
+    off: [f64; 2],
+) -> Res<f64> {
     let mut played = cloth.clone();
     played.friction *= friction;
     played.shift(DVec3::new(off[0], off[1], 0.0));
@@ -3166,13 +3398,23 @@ mod tests {
             for (i, q) in qs.iter().enumerate() {
                 let k = (i + 1) as f64 / qs.len() as f64;
                 let opening = o[0] + (o[1] - o[0]) * k;
-                let tip = arm.end_effector(&floats(q).unwrap()).translation;
-                let p = cloth_step(tip.x, tip.y, tip.z, i32::from(opening < 0.012), DT);
+                let hand = arm.end_effector(&floats(q).unwrap());
+                let (tip, c) = (hand.translation, hand.matrix3.x_axis);
+                let p = cloth_step(
+                    tip.x,
+                    tip.y,
+                    tip.z,
+                    c.x,
+                    c.y,
+                    c.z,
+                    i32::from(opening < 0.012),
+                    DT,
+                );
                 pinched |= p >= 0;
             }
         }
         for _ in 0..90 {
-            cloth_step(0.0, 0.0, 1.0, 0, DT);
+            cloth_step(0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0, DT);
         }
         pinched
     }
@@ -3204,7 +3446,7 @@ mod tests {
         call(json!({"cmd": "cloth_two_begin"}));
         // the page goes on simulating meanwhile
         for _ in 0..30 {
-            cloth_step(0.3, 0.0, 0.6, 0, CLOTH_DT);
+            cloth_step(0.3, 0.0, 0.6, 1.0, 0.0, 0.0, 0, CLOTH_DT);
         }
         call(json!({"cmd": "cloth_two_add", "plan": reply["plan"]}));
         let plan: Value = serde_json::from_str(&handle(
@@ -3222,8 +3464,8 @@ mod tests {
         while cloth_script_to(to) > 0 {
             to += 2;
         }
-        for _ in 0..240 {
-            cloth_step(0.3, 0.0, 0.6, 0, CLOTH_DT);
+        for _ in 0..420 {
+            cloth_step(0.3, 0.0, 0.6, 1.0, 0.0, 0.0, 0, CLOTH_DT);
         }
         let got = call(json!({"cmd": "cloth_state"}))["coverage"]
             .as_f64()
@@ -3331,7 +3573,7 @@ mod tests {
         assert_eq!(cloth_script_to(i32::MAX), -1);
         // and settles as predicted, the page simulating it on
         for _ in 0..240 {
-            cloth_step(0.3, 0.0, 0.6, 0, CLOTH_DT);
+            cloth_step(0.3, 0.0, 0.6, 1.0, 0.0, 0.0, 0, CLOTH_DT);
         }
         let got = call(json!({"cmd": "cloth_state"}))["coverage"]
             .as_f64()
@@ -3363,8 +3605,7 @@ mod tests {
             let c = coverage();
             assert!((lo..hi).contains(&c), "{kind}: coverage {c}");
             let s = call(json!({"cmd": "cloth_state"}));
-            // a pile still settling stretches a little more than a fold
-            assert!(s["max_stretch"].as_f64().unwrap() < 1.15, "{kind}: {s}");
+            assert!(s["max_stretch"].as_f64().unwrap() < 1.05, "{kind}: {s}");
         }
         // a click-chosen fold, then a second fold on top of the first
         call(json!({"cmd": "cloth_reset"}));
@@ -3422,6 +3663,13 @@ mod tests {
             }
             let plan =
                 call(json!({"cmd": "cloth_plan", "kind": "spread", "index": best, "q": HOME}));
+            for seg in plan["segments"].as_array().unwrap() {
+                eprintln!(
+                    "DBG {} {}",
+                    seg["label"],
+                    seg["q"].as_array().unwrap().len()
+                );
+            }
             assert!(play_cloth(&plan));
             now = call(json!({"cmd": "cloth_state"}))["coverage"]
                 .as_f64()
@@ -3453,10 +3701,9 @@ mod tests {
                 assert!(play_cloth(&plan), "{name} {kind}: nothing pinched");
                 let s = call(json!({"cmd": "cloth_state"}));
                 let stretch = s["max_stretch"].as_f64().unwrap();
-                // a crumpled scarf, light in air, can end in a tangle that
-                // friction (between layers and on the table) holds 12%
-                // stretched: a known limit of the solver's friction
-                assert!(stretch.is_finite() && stretch < 1.2, "{name} {kind}: {s}");
+                // nothing is left held stretched (layer friction does not
+                // grow with the cloth's own tension)
+                assert!(stretch.is_finite() && stretch < 1.05, "{name} {kind}: {s}");
                 covers.push((name.to_owned(), kind, s["coverage"].as_f64().unwrap()));
             }
         }
@@ -3480,5 +3727,269 @@ mod tests {
             }
         }
         panic!("not lifted in 12 actions");
+    }
+    /// Every one-arm move keeps to a real cell's pace: joints within the
+    /// cell limits, fingertips within [`TIP_SPEED`], from rest to rest.
+    #[test]
+    fn one_arm_moves_keep_to_a_real_cells_pace() {
+        let report = |name: &str, q0: &Value, segs: &Value| {
+            let arm = arm();
+            let mut prev = floats(q0).unwrap();
+            let l = cell_limits();
+            for s in segs.as_array().unwrap() {
+                let qs: Vec<Vec<f64>> = s["q"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|q| floats(q).unwrap())
+                    .collect();
+                if qs.is_empty() {
+                    continue;
+                }
+                let mut tip = 0.0_f64;
+                let mut p = arm.end_effector(&prev).translation;
+                for q in &qs {
+                    let n = arm.end_effector(q).translation;
+                    tip = tip.max(n.distance(p) / DT);
+                    p = n;
+                }
+                let used = limit_use(&prev, &qs, &l, DT);
+                let label = s["label"].as_str().unwrap_or("");
+                assert!(
+                    used <= 1.0 + 1e-6,
+                    "{name}, {label}: {used} of a cell limit"
+                );
+                assert!(tip <= TIP_SPEED, "{name}, {label}: fingertips at {tip} m/s");
+                prev = qs.last().unwrap().clone();
+            }
+        };
+        let init = call(json!({"cmd": "init"}));
+        let scene = &init["scenes"][1]["boxes"];
+        let goal = call(json!({"cmd": "ik", "pos": [0.55, 0.3, 0.25], "yaw": 0.0, "seed": HOME}))
+            ["q"]
+            .clone();
+        let plan = call(json!({"cmd": "plan", "start": HOME, "goal": goal, "boxes": scene}));
+        report(
+            "plan",
+            &json!(HOME),
+            &json!([{"label": "transit", "q": plan["q"]}]),
+        );
+        let table = json!([{ "min": [0.3, -0.8, -0.05], "max": [1.1, 0.8, 0.0] }]);
+        let r = call(json!({
+            "cmd": "pick_place", "q": HOME, "boxes": table,
+            "object": { "shape": "box", "center": [0.55, -0.2, 0.03], "size": [0.05, 0.05, 0.06] },
+            "place": [0.5, 0.25],
+        }));
+        report("pick", &json!(HOME), &r["segments"]);
+        call(json!({"cmd": "active_reset", "seed": 3}));
+        let mut q = json!(HOME);
+        for _ in 0..12 {
+            let c = call(json!({"cmd": "active_choose"}));
+            let r = call(json!({"cmd": "active_do", "action": c["action"], "q": q}));
+            report("active", &q, &r["segments"]);
+            q = r["q"].clone();
+            if r["state"]["lifted"].as_bool().unwrap() {
+                break;
+            }
+        }
+        call(json!({"cmd": "cloth_reset", "material": "towel"}));
+        for kind in ["diagonal", "crumple"] {
+            let r = call(json!({"cmd": "cloth_plan", "kind": kind, "q": HOME}));
+            report(kind, &json!(HOME), &r["segments"]);
+        }
+    }
+    /// Probe: one-arm spreading from several starts, predicted vs got.
+    #[test]
+    #[ignore]
+    fn probe_spread() {
+        let call = |r: Value| -> Value {
+            let v: Value = serde_json::from_str(&handle(&r.to_string())).unwrap();
+            assert!(v.get("error").is_none(), "{r}: {v}");
+            v
+        };
+        let cover = || {
+            call(json!({"cmd": "cloth_state"}))["coverage"]
+                .as_f64()
+                .unwrap()
+        };
+        let (mut errs, mut finals) = (Vec::new(), Vec::new());
+        for start in ["diagonal", "corner", "half", "crumple"] {
+            call(json!({"cmd": "cloth_reset"}));
+            play_cloth(&call(
+                json!({"cmd": "cloth_plan", "kind": start, "q": HOME}),
+            ));
+            let first = cover();
+            let mut now = first;
+            for _ in 0..4 {
+                let n = call(json!({"cmd": "cloth_spread"}))["moves"]
+                    .as_array()
+                    .unwrap()
+                    .len();
+                let Some((best, predicted)) = (0..n)
+                    .map(|i| {
+                        (
+                            i,
+                            call(json!({"cmd": "cloth_rollout", "index": i}))["coverage"]
+                                .as_f64()
+                                .unwrap(),
+                        )
+                    })
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                else {
+                    break;
+                };
+                if predicted < now + 0.01 {
+                    break;
+                }
+                play_cloth(&call(
+                    json!({"cmd": "cloth_plan", "kind": "spread", "index": best, "q": HOME}),
+                ));
+                now = cover();
+                errs.push(now - predicted);
+            }
+            eprintln!("{start:9} {first:.2} -> {now:.2}");
+            finals.push(now);
+        }
+        let mae = errs.iter().map(|e: &f64| e.abs()).sum::<f64>() / errs.len().max(1) as f64;
+        let worst = errs.iter().fold(0.0_f64, |a, e| a.max(e.abs()));
+        let mean = finals.iter().sum::<f64>() / finals.len() as f64;
+        eprintln!(
+            "SUMMARY moves {} |pred-got| mean {mae:.3} worst {worst:.3} final mean {mean:.3}",
+            errs.len()
+        );
+    }
+    /// Probe: would choosing among the ways by [`CHECKS`] do better on
+    /// deviations the checks never try? Prints one JSON line per crumple.
+    #[test]
+    #[ignore]
+    fn probe_choose_by_check() {
+        const HELD_OUT: [(f64, [f64; 2]); 4] = [
+            (0.7, [0.0, 0.0]),
+            (1.3, [0.0, 0.0]),
+            (1.0, [-0.01, 0.0]),
+            (1.0, [0.0, -0.01]),
+        ];
+        let mut rng = SplitMix64::new(5);
+        let mut cloths = Vec::new();
+        for (m, trials) in [
+            ("towel", 10),
+            ("napkin", 4),
+            ("scarf", 4),
+            ("felt", 2),
+            ("ribbon", 2),
+        ] {
+            for t in 0..trials {
+                let _ = handle(&json!({"cmd": "cloth_reset", "material": m}).to_string());
+                let c = CLOTH.with(|c| {
+                    let c = &mut c.borrow_mut().cloth;
+                    let n = c.positions().len();
+                    for _ in 0..(1 + t % 2) {
+                        let k = rng.uniform(0.0, n as f64 - 0.01) as usize;
+                        let p = c.positions()[k];
+                        if c.grasp_particle(0, k) {
+                            let h = rng.uniform(0.2, 0.45);
+                            for i in 1..=60 {
+                                let s = f64::from(i) / 60.0;
+                                c.step(1.0 / 60.0, p + DVec3::Z * h * s);
+                            }
+                            c.release();
+                            for _ in 0..120 {
+                                c.step(1.0 / 60.0, DVec3::ZERO);
+                            }
+                        }
+                    }
+                    c.clone()
+                });
+                cloths.push((format!("{m}{t}"), c));
+            }
+        }
+        let only: Option<String> = std::env::var("PICK").ok();
+        let cloths: Vec<_> = cloths
+            .into_iter()
+            .filter(|(n, _)| only.as_ref().is_none_or(|o| o.split(',').any(|x| x == n)))
+            .collect();
+        let queue = std::sync::Mutex::new(cloths);
+        std::thread::scope(|sc| {
+            for _ in 0..4 {
+                sc.spawn(|| loop {
+                    let Some((name, cloth)) = queue.lock().unwrap().pop() else {
+                        break;
+                    };
+                    if cloth.coverage() >= ALREADY_FLAT {
+                        println!("{}", json!({"name": name, "flat": true}));
+                        continue;
+                    }
+                    let q = [&HOME[..], &HOME[..]];
+                    let mut takes: Takes = [None, None];
+                    let mut ways = Vec::new();
+                    for way in 0..WAYS {
+                        let Ok(p) = two_arm_plan(&cloth, q, way, &mut takes) else {
+                            ways.push(json!(null));
+                            continue;
+                        };
+                        let usable = p.limit_use <= 1.0 + 1e-6 && p.gap >= CLEAR_M;
+                        let (mut checks, mut held) = (Vec::new(), Vec::new());
+                        if usable {
+                            for k in 0..CHECKS.len() {
+                                checks.push(
+                                    two_arm_check(&cloth, q, way, p.fresh_take, &mut takes, k)
+                                        .unwrap_or(0.0),
+                                );
+                            }
+                            for (f, off) in HELD_OUT {
+                                held.push(
+                                    two_arm_replay(
+                                        &cloth,
+                                        q,
+                                        way,
+                                        p.fresh_take,
+                                        &mut takes,
+                                        f,
+                                        off,
+                                    )
+                                    .unwrap_or(0.0),
+                                );
+                            }
+                        }
+                        ways.push(json!({"settled": p.settled, "gap": p.gap,
+                            "duration_s": p.script.duration(), "fresh": p.fresh_take,
+                            "limit_use": p.limit_use, "usable": usable,
+                            "enough": good_enough(&p), "checks": checks, "held": held}));
+                    }
+                    println!(
+                        "{}",
+                        json!({"name": name, "before": cloth.coverage(), "ways": ways})
+                    );
+                });
+            }
+        });
+    }
+    /// Probe: the stretch each material ends with, and 10 s later.
+    #[test]
+    #[ignore]
+    fn probe_stretch() {
+        let call = |r: Value| -> Value { serde_json::from_str(&handle(&r.to_string())).unwrap() };
+        let list = call(json!({"cmd": "cloth_materials"}));
+        for m in list.as_array().unwrap() {
+            let name = m["name"].as_str().unwrap();
+            for kind in ["diagonal", "half", "crumple"] {
+                call(json!({"cmd": "cloth_reset", "material": name}));
+                let plan = call(json!({"cmd": "cloth_plan", "kind": kind, "q": HOME}));
+                play_cloth(&plan);
+                let s = call(json!({"cmd": "cloth_state"}));
+                for _ in 0..600 {
+                    CLOTH.with(|c| c.borrow_mut().cloth.step(CLOTH_DT, DVec3::Z));
+                }
+                let speed = CLOTH.with(|c| c.borrow().cloth.mean_speed());
+                let l = call(json!({"cmd": "cloth_state"}));
+                eprintln!(
+                    "STRETCH {name:7} {kind:9} speed after 10 s {speed:.4}; {:.3} -> {:.3}  cover {:.2} -> {:.2}",
+                    s["max_stretch"].as_f64().unwrap(),
+                    l["max_stretch"].as_f64().unwrap(),
+                    s["coverage"].as_f64().unwrap(),
+                    l["coverage"].as_f64().unwrap()
+                );
+            }
+        }
     }
 }

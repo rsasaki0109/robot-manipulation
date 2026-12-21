@@ -102,12 +102,17 @@ on the capture machine than the page reports, so that part says only "sped up".<
   felt adds curvature constraints, `Cloth::set_stiffness`, so it hangs
   stiffer and springs back open when folded). Fold it corner to corner, in half or a corner
   to the middle, lift it and drop it, or click where to pinch and where to
-  lay it; the arm follows the pinch point over an arc by IK. *Spread it
+  lay it; the arm follows the pinch point over an arc by IK. The gripper
+  closes its pads as a Franka Hand does (`Cloth::grasp_between`): it holds
+  what lies between its open jaws (3 cm along the closing axis, 2 cm pad
+  width, from just under the fingertips to 2 cm up), of the top layer and
+  next to the nearest point in the weave, as a patch; above the cloth or
+  beside the jaws it closes on nothing. *Spread it
   out* looks ahead: `Cloth::choose_spread` tries pulling the most
   out-of-place points to where a flat towel would have them, each in
   simulation, and does the best (a diagonal fold goes back from 48% to
   over 90% of the flat area in two or three moves, with predictions within
-  a few points; a crumple only to about 62% on average, since one
+  a few points; a crumple only to about 68% on average, since one
   gripper cannot reach a layer tucked under another). Only the pinch
   touches the towel: the rest of the gripper and the arm pass through it.
 - **Two arms**: *Spread with two arms* brings in a second Panda across the
@@ -136,11 +141,11 @@ on the capture machine than the page reports, so that part says only "sped up".<
   robot would need. The hands hold up only an edge at least 15 cm long
   between them, so a 10 × 60 cm scarf is held by its long edge.
 
-| 24 random crumples (45% of the flat area on average), simulated | mean | ≥ 90% |
+| 24 random crumples (45% of the flat area on average; 47% now), simulated | mean | ≥ 90% |
 |---|---|---|
-| one arm: `choose_spread`, up to 6 moves | 62% | 0 of 24 |
-| two arms (`hang_and_lay`, fingertips only), arm 1 lifting first | 87% | 18 of 24 |
-| two arms (`hang_and_lay`, fingertips only), the better of either arm first | 93% | 22 of 24 (worst 54%) |
+| one arm: `choose_spread`, up to 6 moves | 62% (68% now: the pads, layer friction below) | 0 of 24 |
+| two arms (`hang_and_lay`, fingertips only), arm 1 lifting first | 87% (93% now) | 18 of 24 (22 now) |
+| two arms (`hang_and_lay`, fingertips only), the better of either arm first | 93% (95% now) | 22 of 24, worst 54% (24 of 24, worst 91%, now) |
 
   The table moves the fingertips only. The page plans what two Pandas
   can actually play, within their joint speed and acceleration limits:
@@ -176,6 +181,34 @@ on the capture machine than the page reports, so that part says only "sped up".<
   refused (18 of 22 against 19). All 22 took 816 s to plan one way after
   another natively, against 634 s.
 
+  **One arm at the same pace.** The other tabs still moved at the
+  Panda's datasheet speeds, the fingertips up to 1.4 m/s. Every one-arm
+  move (plan, pick and place, active grasp, the cloth) is now retimed the
+  same way, only ever slowed: the same path from rest to rest, the joints
+  within 95% of the cell's limits, the fingertips within 95% of 0.25 m/s,
+  and the arm still for as long as the Franka Hand takes to open or close.
+  A test checks every mode.
+
+  | one example of each | before: time, fastest fingertip | now |
+  |---|---|---|
+  | plan around the post | 0.7 s, 0.86 m/s | 7.1 s, 0.19 m/s |
+  | pick and place a cube | 5.0 s, 1.36 m/s | 12.0 s, 0.24 m/s |
+  | active grasp, 4 probes to a lift | 11.0 s, 0.53 m/s | 14.6 s, 0.24 m/s |
+  | fold a towel corner to corner | 6.6 s, 0.42 m/s | 8.4 s, 0.24 m/s |
+
+  Before, the joints were held to no acceleration limit at all (the moves
+  needed up to 28 times the cell's). The cloth's carry arc
+  (`ClothMove::arc`) now peaks at 0.24 m/s too. At that speed the old
+  arc, as high as half the distance, let the cloth swing: one spread
+  predicted 82% and got 57%. The arc is now a quarter of the distance high
+  (at least 6 cm). The look-ahead also simulates the carry as the arm
+  will really play it, the paced joint path's fingertips
+  (`Cloth::rollout_along`). From a diagonal fold, a half fold, a corner
+  fold and a crumple, spreading ended at 84% flat on average (82% with
+  the old, faster arc), and at 89% with the pads and layer friction below.
+  Each move comes out within 1 point of its prediction on average, 5 at
+  worst.
+
   **Checked against what the cell does not know.** A planner that only
   plans collision-free paths cannot say how a cloth will come out; this
   one predicts it, and then asks how far to trust that. While the arms
@@ -186,8 +219,17 @@ on the capture machine than the page reports, so that part says only "sped up".<
   the range beside the prediction and what it got. On one towel: 73%
   predicted, 50–82% across the four, the worst a 1 cm error across the
   table; on another, 85% predicted and got, 38–92%, the worst a grippier
-  table. (Shown, not yet used to choose: choosing by the worst case would
-  cost four plays a way.)
+  table.
+
+  Shown, not used to choose, because choosing by it does not pay. On the
+  22 crumples below, every way was also played on the four checks and on
+  four cells the checks never try (friction ×0.7 and ×1.3, the cloth
+  1 cm off in −x and in −y). Choosing among the page's candidate ways by
+  the checks' mean changes the choice on 7 of 18. It raises the checks
+  themselves (82% → 87% on average) but not what the plan gets on the
+  other four (84% either way, the worst of the four 76% either way); by
+  the worst of the five, or their mean, the same. The checks say how far
+  to trust the plan, not which plan to trust.
 
   **In air, at real fabric weights.** The page's cloths weighed what
   their bending had been tuned at, 500–900 g/m², and fell as if in a
@@ -203,10 +245,25 @@ on the capture machine than the page reports, so that part says only "sped up".<
   millimetre of before, felt within 2 cm). Dropped from 30 cm, a ribbon
   now takes 1.3 s to settle instead of 0.4 s, and a towel lands more
   crumpled. The crumples differ in air, so the rows are not the same 22
-  starting states. A known limit: a crumpled scarf can end in a tangle
-  that friction (between layers and on the table) holds 12% stretched,
-  where real cloth would slip; capping the table's friction by the weight
-  on it did not free it.
+  starting states.
+
+  **Friction from weight, not tension.** A crumpled scarf could end in a
+  tangle held 10% stretched (9% still after 10 s), where real cloth would
+  slip. The friction between layers grew with how hard the solver pushed
+  them apart, and a stiff stretch link pulling a particle into the layer
+  below counted as pressing: friction grew with the cloth's own tension.
+  It now grows with what presses layers together, what each particle
+  brings in a substep on its own (its momentum, its weight, a hand)
+  before any constraint. Every cloth now ends within 2.4% (the tests
+  hold it to 5%), and folds still stay folded. Layers in contact also buzz
+  in place by a fraction of a millimetre, so a folded towel's speed never
+  fell below 2 mm/s and the page never saw it at rest. Rest is now judged
+  by how far the particles move on average over half a second (under
+  1 mm), in the page and in the prediction alike. The crumples fall
+  differently again: through the page's planner, the towels come out a
+  little less flat than before (85% against 87%) and one is refused; with
+  the fingertips alone (the library's table of 24 above), two arms now
+  leave every crumple at least 91% flat.
 
   The slower move takes longer to simulate, so the page simulates the
   ways side by side, either arm first in a planning worker of its own
@@ -223,7 +280,8 @@ on the capture machine than the page reports, so that part says only "sped up".<
 | and the hands turned where the plain ways fall short | 18 of 22 (3 of 4 napkins) | 9 of 10 towels, 86% (6 of 9 ≥ 90%) | ≤ 93% | ≤ 1 cm | 29–43 s |
 | and the take shared by the turned ways | 19 of 22 (all 10 towels; the 2 felts already flat) | 10 of 10 towels, 86% (5 of 10 ≥ 90%) | ≤ 95% | ≤ 1 cm | 28–43 s |
 | at a real cell's pace (below) | 18 of 22 (all 4 scarves, 3 of 4 napkins; the 2 felts already flat) | 9 of 10 towels, 87% (4 of 9 ≥ 90%) | ≤ 100% of the cell's (≤ 50% / 30% of the datasheet) | ≤ 1 cm | 61–90 s |
-| and in air, at real fabric weights (now, below) | 19 of 22 (none refused but 3 already flat) | 10 of 10 towels, 87% (4 of 10 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 51–123 s |
+| and in air, at real fabric weights (below) | 19 of 22 (none refused but 3 already flat) | 10 of 10 towels, 87% (4 of 10 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 51–123 s |
+| and layer friction from weight, rest by drift (now, below) | 18 of 22 (3 already flat; a towel refused, the arms 0–4 mm into each other every way) | 9 of 10 towels, 85% (5 of 9 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 56–86 s |
 
   At the earlier pace (the row before last): none is refused for
   touching arms. The turned hands took 2 of the 3

@@ -66,6 +66,7 @@ pub use chain::{
 };
 pub use cloth::{
     Cloth, ClothMove, HandEvent, SpreadChoice, TwoHandScript, AIR_DENSITY, AIR_DRAG_COEFFICIENT,
+    CARRY_TIP_SPEED, JAWS_OPEN_M, PAD_HEIGHT_M, PAD_WIDTH_M, ROLLOUT_FPS,
 };
 pub use grasp::{
     grasp_features, AntipodalGraspSampler, AntipodalQualityCritic, GraspCandidate,
