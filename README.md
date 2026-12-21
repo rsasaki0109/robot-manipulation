@@ -228,7 +228,9 @@ on the capture machine than the page reports, so that part says only "sped up".<
   the checks' mean changes the choice on 7 of 18. It raises the checks
   themselves (82% → 87% on average) but not what the plan gets on the
   other four (84% either way, the worst of the four 76% either way); by
-  the worst of the five, or their mean, the same. The checks say how far
+  the worst of the five, or their mean, the same. With the pads in the
+  air (below), on 19 crumples, likewise: 76% against 77% on the other
+  four, the worst of them 70% either way. The checks say how far
   to trust the plan, not which plan to trust.
 
   **In air, at real fabric weights.** The page's cloths weighed what
@@ -281,7 +283,41 @@ on the capture machine than the page reports, so that part says only "sped up".<
 | and the take shared by the turned ways | 19 of 22 (all 10 towels; the 2 felts already flat) | 10 of 10 towels, 86% (5 of 10 ≥ 90%) | ≤ 95% | ≤ 1 cm | 28–43 s |
 | at a real cell's pace (below) | 18 of 22 (all 4 scarves, 3 of 4 napkins; the 2 felts already flat) | 9 of 10 towels, 87% (4 of 9 ≥ 90%) | ≤ 100% of the cell's (≤ 50% / 30% of the datasheet) | ≤ 1 cm | 61–90 s |
 | and in air, at real fabric weights (below) | 19 of 22 (none refused but 3 already flat) | 10 of 10 towels, 87% (4 of 10 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 51–123 s |
-| and layer friction from weight, rest by drift (now, below) | 18 of 22 (3 already flat; a towel refused, the arms 0–4 mm into each other every way) | 9 of 10 towels, 85% (5 of 9 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 56–86 s |
+| and layer friction from weight, rest by drift (below) | 18 of 22 (3 already flat; a towel refused, the arms 0–4 mm into each other every way) | 9 of 10 towels, 85% (5 of 9 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 56–86 s |
+| and the catches in the air with the pads | 17 of 22 (a napkin and that towel refused) | 9 of 10 towels, 80% (none ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 56–90 s |
+| and held up between the arms where no way keeps them apart (now, below) | 19 of 22 (none refused but 3 already flat) | 10 of 10 towels, 80% (none ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 56–90 s |
+
+  **Pads in the air, too.** The hands caught a hanging cloth by one
+  point; now they close their pads on it there too, holding what lies
+  between them as the hand is turned when it closes (the jaws' closing
+  axis and the way the fingers point, from the arm's own kinematics,
+  recorded in `TwoHandScript::jaws`). It costs flatness, measured: played
+  with the pads, the first two ways leave the 19 crumples 73% flat on
+  average, against 82% caught by a point. The pads hold the caught
+  corners upright as they hung, and the edge between them is laid folded
+  back over the cloth (on a towel, its last 3 to 4 rows along the whole
+  edge); by a point it unfolds as it falls. Drawing the edge 6 cm out
+  along the table before letting go got a towel from 81% to 85%, but a
+  point-caught one from 95% to 89%, so it is not done. The page's
+  choice among the ways makes up some of it: the towels come out 80%
+  flat against 85%, and as the four held-out cells above play them, 76%
+  against 84% on average. A real gripper closes on a patch, not a
+  point, so this is the more honest number; laying a pad-held edge flat
+  is left to do.
+
+  **The towel the arms refused.** On it, each way brought the arms 3 to
+  9 mm into each other as one hand caught the cloth hanging from the
+  other: it lay on one arm's side, the cloth was held up over where it
+  lay, and the other arm caught its lowest point 33 cm from its own
+  base, so close that its hand pointed straight down and its wrist rose
+  to the holding hand, 7 cm away. Held up midway between the arms, the
+  catches keep 7 to 12 cm apart. Held there every time, though, the 22
+  crumples came out less sure (17 done, the worst of four held-out cells
+  70% → 65% flat on average), so the page tries it only where none of
+  the four ways keeps the arms 1 cm apart and leaves the cloth flatter:
+  the four again, held between the arms. That towel is now spread from
+  52% to 79%, a napkin refused before from 77% to 79%, and no other
+  crumple changes.
 
   At the earlier pace (the row before last): none is refused for
   touching arms. The turned hands took 2 of the 3

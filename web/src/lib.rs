@@ -3938,6 +3938,64 @@ mod tests {
         cloths
     }
 
+    /// Probe: where a two-arm take loses flatness with the pads.
+    #[test]
+    #[ignore]
+    fn probe_pad_loss() {
+        let name = std::env::var("PICK").unwrap_or_else(|_| "towel0".into());
+        let (_, cloth) = crumples().into_iter().find(|(n, _)| *n == name).unwrap();
+        let q = [&HOME[..], &HOME[..]];
+        for pads in [true, false] {
+            AIR_PADS.set(pads);
+            let mut takes: Takes = Default::default();
+            let p = two_arm_plan(&cloth, q, 0, &mut takes).unwrap();
+            let mut c = cloth.clone();
+            c.release();
+            let mut phase = 0;
+            for f in 0..p.script.tips.len() {
+                while phase < p.script.phases.len() && p.script.phases[phase].0 <= f {
+                    let held: Vec<usize> = (0..2).map(|h| c.held_by(h).len()).collect();
+                    eprintln!(
+                        "PAD {pads} f{f} {:<28} coverage {:.3} held {held:?}",
+                        p.script.phases[phase].1,
+                        c.coverage()
+                    );
+                    phase += 1;
+                }
+                p.script.step(&mut c, f);
+            }
+            let fl = c.ground_z + 0.5 * c.thickness_m;
+            let up = c
+                .positions()
+                .iter()
+                .filter(|x| x.z > fl + 2.0 * c.thickness_m)
+                .count();
+            let nx = (c.positions().len() as f64).sqrt() as usize;
+            for j in 0..nx {
+                let row: String = (0..nx)
+                    .map(|i| {
+                        let z = c.positions()[j * nx + i].z - fl;
+                        if z > 1.5 * c.thickness_m {
+                            '#'
+                        } else if z > 0.5 * c.thickness_m {
+                            '+'
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect();
+                eprintln!("PAD {row}");
+            }
+            eprintln!(
+                "PAD {pads} end coverage {:.3}, {up} of {} particles off the table; settled {:.3}",
+                c.coverage(),
+                c.positions().len(),
+                p.settled
+            );
+        }
+        AIR_PADS.set(true);
+    }
+
     /// Probe: two-arm catches with the pads against at one particle.
     #[test]
     #[ignore]
