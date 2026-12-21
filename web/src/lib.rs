@@ -3863,17 +3863,8 @@ mod tests {
             errs.len()
         );
     }
-    /// Probe: would choosing among the ways by [`CHECKS`] do better on
-    /// deviations the checks never try? Prints one JSON line per crumple.
-    #[test]
-    #[ignore]
-    fn probe_choose_by_check() {
-        const HELD_OUT: [(f64, [f64; 2]); 4] = [
-            (0.7, [0.0, 0.0]),
-            (1.3, [0.0, 0.0]),
-            (1.0, [-0.01, 0.0]),
-            (1.0, [0.0, -0.01]),
-        ];
+    /// The 22 crumples of every material the README's tables use.
+    fn crumples() -> Vec<(String, Cloth)> {
         let mut rng = SplitMix64::new(5);
         let mut cloths = Vec::new();
         for (m, trials) in [
@@ -3908,6 +3899,72 @@ mod tests {
                 cloths.push((format!("{m}{t}"), c));
             }
         }
+        cloths
+    }
+
+    /// Probe: where the arms come closest, way by way, on crumple `PICK`.
+    #[test]
+    #[ignore]
+    fn probe_where_arms_meet() {
+        let name = std::env::var("PICK").unwrap_or_else(|_| "towel6".into());
+        let (_, cloth) = crumples().into_iter().find(|(n, _)| *n == name).unwrap();
+        let (a, b) = (arm(), arm2());
+        let q = [&HOME[..], &HOME[..]];
+        let mut takes: Takes = [None, None];
+        for way in 0..WAYS {
+            let p = match two_arm_plan(&cloth, q, way, &mut takes) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("MEET way {way}: {e}");
+                    continue;
+                }
+            };
+            let gaps = |x: &[Vec<f64>], y: &[Vec<f64>]| -> Vec<f64> {
+                x.iter().zip(y).map(|(u, v)| a.gap_to(u, &b, v)).collect()
+            };
+            let g = gaps(&p.paths[0], &p.paths[1]);
+            let (j, gmin) = g
+                .iter()
+                .copied()
+                .enumerate()
+                .min_by(|x, y| x.1.total_cmp(&y.1))
+                .unwrap();
+            let f = p.frames[j];
+            let phase = p
+                .script
+                .phases
+                .iter()
+                .rev()
+                .find(|ph| ph.0 <= f)
+                .map_or("", |ph| ph.1.as_str());
+            let close = g.iter().filter(|&&x| x < CLEAR_M).count();
+            let ta = a.end_effector(&p.paths[0][j]).translation;
+            let tb = b.end_effector(&p.paths[1][j]).translation;
+            let fr = |q: &[f64], c: &robot_manipulation::SerialChain| -> Vec<String> { c.link_frames(q).iter().map(|f| format!("{:.2}", f.translation)).collect() };
+            eprintln!("MEET   tips {ta:.3} {tb:.3}\nMEET   A {:?}\nMEET   B {:?}", fr(&p.paths[0][j], &a), fr(&p.paths[1][j], &b));
+            let tg = gaps(&p.turn[0], &p.turn[1])
+                .into_iter()
+                .fold(f64::INFINITY, f64::min);
+            let hg = gaps(&p.home[0], &p.home[1])
+                .into_iter()
+                .fold(f64::INFINITY, f64::min);
+            eprintln!("MEET way {way}: settled {:.2} gap {:.4}; move min {gmin:.4} at sample {j}/{} ({phase}), {close} samples under 1 cm; turn {tg:.4}; home {hg:.4}",
+                p.settled, p.gap, g.len());
+        }
+    }
+
+    /// Probe: would choosing among the ways by [`CHECKS`] do better on
+    /// deviations the checks never try? Prints one JSON line per crumple.
+    #[test]
+    #[ignore]
+    fn probe_choose_by_check() {
+        const HELD_OUT: [(f64, [f64; 2]); 4] = [
+            (0.7, [0.0, 0.0]),
+            (1.3, [0.0, 0.0]),
+            (1.0, [-0.01, 0.0]),
+            (1.0, [0.0, -0.01]),
+        ];
+        let cloths = crumples();
         let only: Option<String> = std::env::var("PICK").ok();
         let cloths: Vec<_> = cloths
             .into_iter()

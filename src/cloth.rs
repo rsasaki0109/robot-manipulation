@@ -1371,7 +1371,11 @@ impl Cloth {
         });
         r.phase("lift it and let it hang");
         let z = (reach(top) + 0.2).min(0.7);
-        let hold = DVec3::new(centre.x + s0 * 0.08, centre.y, z);
+        // held up between the arms, not over where it lay: over one
+        // arm's side the other catches so near its own base that its hand
+        // points down, and its wrist comes up into the holding hand
+        let mid = 0.5 * (tips[0].x + tips[1].x);
+        let hold = DVec3::new(mid + s0 * 0.08, centre.y, z);
         r.go([hold, r.tips[1]], 1.5);
         r.go([hold, r.tips[1]], 1.0);
 
@@ -1391,7 +1395,7 @@ impl Cloth {
         r.go([hold, beside], 1.2);
         r.event(HandEvent::Release { hand: 0 });
         let za = (reach(low) + 0.2).min(0.7);
-        let hold1 = DVec3::new(centre.x - s0 * 0.05, centre.y, za);
+        let hold1 = DVec3::new(mid - s0 * 0.05, centre.y, za);
         r.go([hold + DVec3::X * (s0 * 0.1), hold1], 1.2);
 
         // 3. the first hand takes a corner next to the one hanging
