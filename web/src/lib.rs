@@ -2433,6 +2433,7 @@ fn play_take(
         events: Vec::new(),
         phases: Vec::new(),
         frame_dt: Vec::with_capacity(n),
+        jaws: Vec::new(),
     };
     let at_t = |k: usize, t: f64| joints_at(&seqs[k], times, t);
     // (first frame of the servoing, frame it closes, its hand, particle)
@@ -2518,6 +2519,10 @@ fn play_take(
                 if g == f {
                     script.events.push((out, e));
                     if let HandEvent::Grasp { hand: h, particle } = e {
+                        // the pads close as the hand is turned now
+                        let k = usize::from(hand[1] == h);
+                        let m = arms[k].end_effector(&qo[k]).matrix3;
+                        script.jaws.push((out, h, [m.x_axis, m.z_axis]));
                         miss = miss.max(c.positions()[particle].distance(tips[h]));
                         closed_off[h] = off[h];
                         closed_at[h] = before;
