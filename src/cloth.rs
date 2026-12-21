@@ -862,11 +862,17 @@ pub struct ClothMove {
     pub lift: f64,
 }
 
+/// The fastest a [`ClothMove::arc`] carries the fingertips (m/s): within
+/// the 0.25 m/s that ISO 10218-1 allows a robot working beside people.
+pub const CARRY_TIP_SPEED: f64 = 0.24;
+
 /// How far past its flat place a stretching pull lays a particle (m).
 const OVERSHOOT_M: f64 = 0.02;
 
 impl ClothMove {
-    /// A low pull: an arc as high as half the distance, at least 6 cm.
+    /// A low pull: an arc as high as a quarter of the distance, at least
+    /// 6 cm. (Carried no faster than [`CARRY_TIP_SPEED`], a higher arc
+    /// lets the cloth swing and land less as the look-ahead predicts.)
     #[must_use]
     pub fn pull(particle: usize, pick: DVec3, place: DVec3) -> Self {
         let span = (place - pick).truncate().length();
@@ -874,22 +880,28 @@ impl ClothMove {
             particle,
             pick,
             place,
-            lift: (0.5 * span).max(0.06),
+            lift: (0.25 * span).max(0.06),
         }
     }
 
     /// The fingertips' path for this move at `fps` points a second: over
-    /// the arc at 15 cm/s of travel (at least 1.5 s), eased at both ends.
+    /// the arc at 15 cm/s of travel (at least 1.5 s), eased at both ends,
+    /// and slower where that would take the fingertips past
+    /// [`CARRY_TIP_SPEED`] at the arc's fastest.
     #[must_use]
     pub fn arc(&self, fps: f64) -> Vec<DVec3> {
-        let ease = |s: f64| 0.5 - 0.5 * (std::f64::consts::PI * s).cos();
+        use std::f64::consts::PI;
+        let ease = |s: f64| 0.5 - 0.5 * (PI * s).cos();
         let span = (self.place - self.pick).truncate().length();
-        let n = ((span / 0.15).max(1.5) * fps).ceil() as usize;
+        // the eased arc is fastest at most pi/2 times its mean rate, over a
+        // tangent at most sqrt(span^2 + (pi lift)^2) long
+        let lift = self.lift;
+        let peak = PI / 2.0 * span.hypot(PI * lift) / CARRY_TIP_SPEED;
+        let n = ((span / 0.15).max(1.5).max(peak) * fps).ceil() as usize;
         (1..=n)
             .map(|i| {
                 let s = ease(i as f64 / n as f64);
-                self.pick.lerp(self.place, s)
-                    + DVec3::Z * self.lift * (std::f64::consts::PI * s).sin()
+                self.pick.lerp(self.place, s) + DVec3::Z * self.lift * (PI * s).sin()
             })
             .collect()
     }
@@ -1329,7 +1341,7 @@ pub struct SpreadChoice {
 }
 
 /// Frames per second of the look-ahead rollouts.
-const ROLLOUT_FPS: f64 = 60.0;
+pub const ROLLOUT_FPS: f64 = 60.0;
 /// Seconds a rollout lets the cloth settle after letting go.
 const ROLLOUT_SETTLE_S: f64 = 1.0;
 
@@ -1429,13 +1441,21 @@ impl Cloth {
     /// and returns the copy.
     #[must_use]
     pub fn rollout(&self, mv: &ClothMove) -> Cloth {
+        self.rollout_along(mv, &mv.arc(ROLLOUT_FPS))
+    }
+
+    /// As [`Cloth::rollout`], the fingertips carried along `tips` (at
+    /// [`ROLLOUT_FPS`] points a second) in place of [`ClothMove::arc`]: as
+    /// an arm will really carry them.
+    #[must_use]
+    pub fn rollout_along(&self, mv: &ClothMove, tips: &[DVec3]) -> Cloth {
         let mut c = self.clone();
         c.release();
         let dt = 1.0 / ROLLOUT_FPS;
         if c.grasp(mv.pick, 0.025).is_none() {
             return c;
         }
-        for p in mv.arc(ROLLOUT_FPS) {
+        for &p in tips {
             c.step(dt, p);
         }
         c.release();

@@ -530,7 +530,7 @@ const modes = {};
         ['planner', r.info.proposer === 'direct_joint' ? 'straight joint path' : 'RRT-Connect + shortcuts'],
         ['planning time', `${ms.toFixed(1)} ms (in your browser)`],
         ['joint path', `${r.info.path_rad.toFixed(2)} rad · ${r.info.waypoints} waypoints`],
-        ['duration', `${r.info.duration_s.toFixed(2)} s at the velocity limits`],
+        ['duration', `${r.info.duration_s.toFixed(2)} s at a real cell's pace`],
         ['collision check', 'continuous: every edge certified, not sampled'],
       ]);
       log(`planned in ${ms.toFixed(1)} ms (${r.info.proposer})`, 'ok');

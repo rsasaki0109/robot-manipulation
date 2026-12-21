@@ -176,6 +176,34 @@ on the capture machine than the page reports, so that part says only "sped up".<
   refused (18 of 22 against 19). All 22 took 816 s to plan one way after
   another natively, against 634 s.
 
+  **One arm at the same pace.** The other tabs still moved at the
+  Panda's datasheet speeds, the fingertips up to 1.4 m/s. Every one-arm
+  move (plan, pick and place, active grasp, the cloth) is now retimed the
+  same way, only ever slowed: the same path from rest to rest, the joints
+  within 95% of the cell's limits, the fingertips within 95% of 0.25 m/s,
+  and the arm still for as long as the Franka Hand takes to open or close.
+  A test checks every mode.
+
+  | one example of each | before: time, fastest fingertip | now |
+  |---|---|---|
+  | plan around the post | 0.7 s, 0.86 m/s | 7.1 s, 0.19 m/s |
+  | pick and place a cube | 5.0 s, 1.36 m/s | 12.0 s, 0.24 m/s |
+  | active grasp, 4 probes to a lift | 11.0 s, 0.53 m/s | 14.6 s, 0.24 m/s |
+  | fold a towel corner to corner | 6.6 s, 0.42 m/s | 8.4 s, 0.24 m/s |
+
+  Before, the joints were held to no acceleration limit at all (the moves
+  needed up to 28 times the cell's). The cloth's carry arc
+  (`ClothMove::arc`) now peaks at 0.24 m/s too. At that speed the old
+  arc, as high as half the distance, let the cloth swing: one spread
+  predicted 82% and got 57%. The arc is now a quarter of the distance high
+  (at least 6 cm). The look-ahead also simulates the carry as the arm
+  will really play it, the paced joint path's fingertips
+  (`Cloth::rollout_along`). From a diagonal fold, a half fold, a corner
+  fold and a crumple, spreading now ends at 84% flat on average (82%
+  with the old, faster arc). Each move comes out within 1 point of its
+  prediction on average, 4 at worst. On the 24 crumples above, one arm
+  still gets 62%.
+
   **Checked against what the cell does not know.** A planner that only
   plans collision-free paths cannot say how a cloth will come out; this
   one predicts it, and then asks how far to trust that. While the arms

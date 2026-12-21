@@ -26,7 +26,7 @@ use robot_manipulation::{
     sample_at, Aabb, ActivePolicy, AntipodalGraspSampler, AntipodalQualityCritic, BarObject, Cloth,
     ClothMove, GraspOutcome, GraspProblem, HandEvent, JointRateLimits, ManipAction, ObjectBelief,
     ObjectState, ParallelGripper, PointCloud, ReachabilityCertifier, Reading, SerialChain,
-    TwoHandScript, AIR_DENSITY,
+    TwoHandScript, AIR_DENSITY, ROLLOUT_FPS,
 };
 use serde_json::{json, Value};
 
@@ -474,7 +474,19 @@ fn plan_request(req: &Value) -> Res<Value> {
     let goal = joints(&req["goal"], &arm)?;
     let scene = boxes(&req["boxes"])?;
     let seed = req["seed"].as_u64().unwrap_or(1);
-    let (q, info) = transit(&arm, &scene, &start, &goal, seed)?;
+    let (q, mut info) = transit(&arm, &scene, &start, &goal, seed)?;
+    let paced = cell_paced(
+        &arm,
+        &start,
+        vec![Segment {
+            label: String::new(),
+            q,
+            opening: [OPEN_M, OPEN_M],
+            object: None,
+        }],
+    );
+    let q = paced.into_iter().next().map(|s| s.q).unwrap_or_default();
+    info["duration_s"] = json!(q.len() as f64 * DT);
     let tool: Vec<[f64; 3]> = q
         .iter()
         .map(|q| arm.end_effector(q).translation.to_array())
@@ -559,7 +571,7 @@ fn pick_place(req: &Value) -> Res<Value> {
         ) {
             Ok((segs, end)) => {
                 return Ok(json!({
-                    "segments": segments_json(&segs),
+                    "segments": segments_json(&cell_paced(&arm, &q0, segs)),
                     "grasp": {
                         "center": g.center_m.to_array(),
                         "closing": g.closing_axis.to_array(),
@@ -1188,7 +1200,7 @@ impl Active {
         );
         Ok(json!({
             "reading": reading,
-            "segments": segments_json(&segs),
+            "segments": segments_json(&cell_paced(&arm, q0, segs)),
             "contacts": contacts,
             "q": q,
             "state": self.state(),
@@ -1548,10 +1560,52 @@ fn cloth_rollout(req: &Value) -> Res<Value> {
     CLOTH.with(|c| {
         let mut sim = c.borrow_mut();
         let m = sim.moves.get(i).ok_or("no such move")?.0;
-        let coverage = sim.cloth.rollout(&m).coverage();
+        let coverage = match spread_carry(&arm(), &m) {
+            Ok(j) => sim.cloth.rollout_along(&m, &carry_tips(&arm(), &j)),
+            // the arm cannot carry it: as the library would
+            Err(_) => sim.cloth.rollout(&m),
+        }
+        .coverage();
         sim.moves[i].1 = Some(coverage);
         Ok(json!({ "coverage": coverage }))
     })
+}
+
+/// The joints that pinch `mv`'s pick point (the first) and carry it over
+/// [`ClothMove::arc`] at a real cell's pace ([`cell_paced`]), every [`DT`]:
+/// what the arm will do, and what the look-ahead simulates.
+fn spread_carry(arm: &SerialChain, mv: &ClothMove) -> Res<Vec<Vec<f64>>> {
+    let yaw = pinch_yaw(mv.pick, mv.place);
+    let q_pick = ik(arm, top_down(mv.pick, yaw), &HOME)?;
+    let poses = mv.arc(1.0 / DT).into_iter().map(|p| top_down(p, yaw));
+    let carry = tool_path(arm, &q_pick, poses)?;
+    let paced = cell_paced(
+        arm,
+        &q_pick,
+        vec![Segment {
+            label: String::new(),
+            q: carry,
+            opening: [0.0, 0.0],
+            object: None,
+        }],
+    );
+    Ok(std::iter::once(q_pick)
+        .chain(paced.into_iter().flat_map(|s| s.q))
+        .collect())
+}
+
+/// The fingertips along `joints` ([`spread_carry`], every [`DT`] from the
+/// first) at [`ROLLOUT_FPS`] points a second, after the first.
+fn carry_tips(arm: &SerialChain, joints: &[Vec<f64>]) -> Vec<DVec3> {
+    let times: Vec<f64> = (0..joints.len()).map(|i| i as f64 * DT).collect();
+    let end = times.last().copied().unwrap_or(0.0);
+    let n = (end * ROLLOUT_FPS).round().max(1.0) as usize;
+    (1..=n)
+        .map(|j| {
+            let t = (j as f64 / ROLLOUT_FPS).min(end);
+            arm.end_effector(&joints_at(joints, &times, t)).translation
+        })
+        .collect()
 }
 
 /// Jaws across the direction of travel, turned into (-90°, 90°].
@@ -1623,41 +1677,61 @@ fn cloth_plan(req: &Value) -> Res<Value> {
         };
         let yaw = pinch_yaw(pick, place.unwrap_or(pick + DVec3::X));
         let hover = pick + DVec3::Z * 0.12;
-
-        let mut segs = Vec::new();
-        let q_hover = ik(&arm, top_down(hover, yaw), &q)?;
-        let d = dist(&q, &q_hover);
-        segs.push(Segment {
-            label: "move above the pinch point".into(),
-            q: lerp_q(&q, &q_hover, (d / 1.2).max(0.8)),
-            opening: [OPEN_M, PINCH_OPEN_M],
-            object: None,
-        });
-        let down = tool_line(&arm, &q_hover, top_down(pick, yaw), 0.8)?;
-        let q_pick = down.last().cloned().unwrap_or(q_hover.clone());
-        segs.push(Segment {
-            label: "lower the fingertips to the cloth".into(),
-            q: down,
-            opening: [PINCH_OPEN_M, PINCH_OPEN_M],
-            object: None,
-        });
-        segs.push(Segment {
-            label: "pinch".into(),
-            q: vec![q_pick.clone(); (0.4 / DT) as usize],
-            opening: [PINCH_OPEN_M, 0.0],
-            object: None,
-        });
-        let carry = match place {
+        // the pinch and the carry: for a fold or a spread, as the
+        // look-ahead simulates it ([`spread_carry`])
+        let (q_pick, carry) = match place {
             Some(place) => {
-                // the same arc the look-ahead simulates
-                let poses = ClothMove::pull(0, pick, place)
-                    .arc(1.0 / DT)
-                    .into_iter()
-                    .map(|p| top_down(p, yaw));
-                tool_path(&arm, &q_pick, poses)?
+                let mv = if kind == "spread" {
+                    sim.moves[req["index"].as_u64().unwrap_or(0) as usize].0
+                } else {
+                    ClothMove::pull(0, pick, place)
+                };
+                let mut j = spread_carry(&arm, &mv)?;
+                let carry = j.split_off(1);
+                (j.remove(0), carry)
             }
-            None => tool_line(&arm, &q_pick, top_down(pick + DVec3::Z * 0.35, yaw), 1.6)?,
+            None => {
+                let q_pick = ik(&arm, top_down(pick, yaw), &HOME)?;
+                let up = tool_line(&arm, &q_pick, top_down(pick + DVec3::Z * 0.35, yaw), 1.6)?;
+                let lift = cell_paced(
+                    &arm,
+                    &q_pick,
+                    vec![Segment {
+                        label: String::new(),
+                        q: up,
+                        opening: [0.0, 0.0],
+                        object: None,
+                    }],
+                );
+                (q_pick, lift.into_iter().flat_map(|s| s.q).collect())
+            }
         };
+        let q_hover = ik(&arm, top_down(hover, yaw), &q_pick)?;
+        let d = dist(&q, &q_hover);
+        let mut segs = cell_paced(
+            &arm,
+            &q,
+            vec![
+                Segment {
+                    label: "move above the pinch point".into(),
+                    q: lerp_q(&q, &q_hover, (d / 1.2).max(0.8)),
+                    opening: [OPEN_M, PINCH_OPEN_M],
+                    object: None,
+                },
+                Segment {
+                    label: "lower the fingertips to the cloth".into(),
+                    q: lerp_q(&q_hover, &q_pick, 0.8),
+                    opening: [PINCH_OPEN_M, PINCH_OPEN_M],
+                    object: None,
+                },
+                Segment {
+                    label: "pinch".into(),
+                    q: vec![q_pick.clone(); (0.4 / DT) as usize],
+                    opening: [PINCH_OPEN_M, 0.0],
+                    object: None,
+                },
+            ],
+        );
         let q_end = carry.last().cloned().unwrap_or(q_pick.clone());
         segs.push(Segment {
             label: if place.is_some() {
@@ -1669,25 +1743,31 @@ fn cloth_plan(req: &Value) -> Res<Value> {
             opening: [0.0, 0.0],
             object: None,
         });
-        segs.push(Segment {
-            label: if place.is_some() {
-                "let go".into()
-            } else {
-                "let it drop".into()
-            },
-            q: vec![q_end.clone(); (0.3 / DT) as usize],
-            opening: [0.0, PINCH_OPEN_M],
-            object: None,
-        });
         let end = arm.end_effector(&q_end).translation;
         let up = DVec3::new(end.x, end.y, end.z.max(0.12) + 0.08);
         let rise = tool_line(&arm, &q_end, top_down(up, yaw), 0.7)?;
-        segs.push(Segment {
-            label: "move away".into(),
-            q: rise,
-            opening: [PINCH_OPEN_M, OPEN_M],
-            object: None,
-        });
+        segs.extend(cell_paced(
+            &arm,
+            &q_end,
+            vec![
+                Segment {
+                    label: if place.is_some() {
+                        "let go".into()
+                    } else {
+                        "let it drop".into()
+                    },
+                    q: vec![q_end.clone(); (0.3 / DT) as usize],
+                    opening: [0.0, PINCH_OPEN_M],
+                    object: None,
+                },
+                Segment {
+                    label: "move away".into(),
+                    q: rise,
+                    opening: [PINCH_OPEN_M, OPEN_M],
+                    object: None,
+                },
+            ],
+        ));
         Ok(json!({
             "label": label,
             "pick": pick.to_array(),
@@ -1981,6 +2061,91 @@ fn cell_limits() -> JointRateLimits {
         .iter_mut()
         .for_each(|a| *a *= ACCELERATION_SCALING);
     l
+}
+
+/// The share of the cell limits and of [`TIP_SPEED`] one arm's moves are
+/// paced to: the rest is room for sampling them at [`DT`].
+const ONE_ARM_SHARE: f64 = 0.95;
+/// Each sample of a one-arm move is split this many times when it is
+/// retimed, so its corners can be eased.
+const SPLIT: usize = 1;
+
+/// Seconds the Franka Hand takes to go from opening `a` to `b` (m), each
+/// finger at 50 mm/s.
+fn grip_secs(a: f64, b: f64) -> f64 {
+    (a - b).abs() / 2.0 / 0.05
+}
+
+/// `segs`, the moves of one arm from `q0`, at a real cell's pace: the
+/// same paths, each move from rest to rest with its joints within
+/// [`ONE_ARM_SHARE`] of the cell limits and its fingertips of
+/// [`TIP_SPEED`]; the arm still while the gripper opens or closes, for
+/// as long as the Franka Hand takes. Moves are only ever slowed.
+fn cell_paced(arm: &SerialChain, q0: &[f64], segs: Vec<Segment>) -> Vec<Segment> {
+    let mut l = cell_limits();
+    l.velocity.iter_mut().for_each(|v| *v *= ONE_ARM_SHARE);
+    l.acceleration.iter_mut().for_each(|a| *a *= ONE_ARM_SHARE);
+    let fine = DT / SPLIT as f64;
+    let mut prev = q0.to_vec();
+    let mut out = Vec::with_capacity(segs.len());
+    for mut s in segs {
+        if s.q.iter().all(|q| dist(q, &prev) < 1e-9) {
+            let n = ((grip_secs(s.opening[0], s.opening[1]) / DT).ceil() as usize)
+                .max(s.q.len())
+                .max(1);
+            s.q = vec![prev.clone(); n];
+            if let Some(o) = s.object.as_mut() {
+                let last = *o.last().unwrap_or(&[0.0; 7]);
+                o.resize(n, last);
+            }
+            out.push(s);
+            continue;
+        }
+        // the path from where the last move ended, each sample split
+        let lerp = |a: &[f64], b: &[f64], f: f64| -> Vec<f64> {
+            a.iter().zip(b).map(|(x, y)| x + (y - x) * f).collect()
+        };
+        let mut path = vec![prev.clone()];
+        let mut poses: Vec<Vec<f64>> = Vec::new();
+        if let Some(o) = &s.object {
+            poses.push(o[0].to_vec());
+        }
+        for (i, q) in s.q.iter().enumerate() {
+            let last = path.last().unwrap().clone();
+            let last_pose = poses.last().cloned();
+            for j in 1..=SPLIT {
+                let f = j as f64 / SPLIT as f64;
+                path.push(lerp(&last, q, f));
+                if let (Some(o), Some(lp)) = (&s.object, &last_pose) {
+                    poses.push(lerp(lp, &o[i.min(o.len() - 1)], f));
+                }
+            }
+        }
+        let tips: Vec<DVec3> = path
+            .iter()
+            .map(|q| arm.end_effector(q).translation)
+            .collect();
+        let at_least: Vec<f64> = tips
+            .windows(2)
+            .map(|w| w[0].distance(w[1]) / (ONE_ARM_SHARE * TIP_SPEED))
+            .collect();
+        let t = retime_samples(&[&path], &[&l], fine, &at_least);
+        s.q = sample_at(&path, &t, DT);
+        if s.object.is_some() {
+            s.object = Some(
+                sample_at(&poses, &t, DT)
+                    .into_iter()
+                    .map(|p| {
+                        let r = DQuat::from_xyzw(p[3], p[4], p[5], p[6]).normalize();
+                        [p[0], p[1], p[2], r.x, r.y, r.z, r.w]
+                    })
+                    .collect(),
+            );
+        }
+        prev = s.q.last().cloned().unwrap_or(prev);
+        out.push(s);
+    }
+    out
 }
 
 /// Fraction of the cell's joint limits a take is planned and paced to:
@@ -3422,6 +3587,13 @@ mod tests {
             }
             let plan =
                 call(json!({"cmd": "cloth_plan", "kind": "spread", "index": best, "q": HOME}));
+            for seg in plan["segments"].as_array().unwrap() {
+                eprintln!(
+                    "DBG {} {}",
+                    seg["label"],
+                    seg["q"].as_array().unwrap().len()
+                );
+            }
             assert!(play_cloth(&plan));
             now = call(json!({"cmd": "cloth_state"}))["coverage"]
                 .as_f64()
@@ -3480,5 +3652,109 @@ mod tests {
             }
         }
         panic!("not lifted in 12 actions");
+    }
+    /// Every one-arm move keeps to a real cell's pace: joints within the
+    /// cell limits, fingertips within [`TIP_SPEED`], from rest to rest.
+    #[test]
+    fn one_arm_moves_keep_to_a_real_cells_pace() {
+        let report = |name: &str, q0: &Value, segs: &Value| {
+            let arm = arm();
+            let mut prev = floats(q0).unwrap();
+            let l = cell_limits();
+            for s in segs.as_array().unwrap() {
+                let qs: Vec<Vec<f64>> = s["q"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|q| floats(q).unwrap())
+                    .collect();
+                if qs.is_empty() {
+                    continue;
+                }
+                let mut tip = 0.0_f64;
+                let mut p = arm.end_effector(&prev).translation;
+                for q in &qs {
+                    let n = arm.end_effector(q).translation;
+                    tip = tip.max(n.distance(p) / DT);
+                    p = n;
+                }
+                let used = limit_use(&prev, &qs, &l, DT);
+                let label = s["label"].as_str().unwrap_or("");
+                assert!(
+                    used <= 1.0 + 1e-6,
+                    "{name}, {label}: {used} of a cell limit"
+                );
+                assert!(tip <= TIP_SPEED, "{name}, {label}: fingertips at {tip} m/s");
+                prev = qs.last().unwrap().clone();
+            }
+        };
+        let init = call(json!({"cmd": "init"}));
+        let scene = &init["scenes"][1]["boxes"];
+        let goal = call(json!({"cmd": "ik", "pos": [0.55, 0.3, 0.25], "yaw": 0.0, "seed": HOME}))
+            ["q"]
+            .clone();
+        let plan = call(json!({"cmd": "plan", "start": HOME, "goal": goal, "boxes": scene}));
+        report(
+            "plan",
+            &json!(HOME),
+            &json!([{"label": "transit", "q": plan["q"]}]),
+        );
+        let table = json!([{ "min": [0.3, -0.8, -0.05], "max": [1.1, 0.8, 0.0] }]);
+        let r = call(json!({
+            "cmd": "pick_place", "q": HOME, "boxes": table,
+            "object": { "shape": "box", "center": [0.55, -0.2, 0.03], "size": [0.05, 0.05, 0.06] },
+            "place": [0.5, 0.25],
+        }));
+        report("pick", &json!(HOME), &r["segments"]);
+        call(json!({"cmd": "active_reset", "seed": 3}));
+        let mut q = json!(HOME);
+        for _ in 0..12 {
+            let c = call(json!({"cmd": "active_choose"}));
+            let r = call(json!({"cmd": "active_do", "action": c["action"], "q": q}));
+            report("active", &q, &r["segments"]);
+            q = r["q"].clone();
+            if r["state"]["lifted"].as_bool().unwrap() {
+                break;
+            }
+        }
+        call(json!({"cmd": "cloth_reset", "material": "towel"}));
+        for kind in ["diagonal", "crumple"] {
+            let r = call(json!({"cmd": "cloth_plan", "kind": kind, "q": HOME}));
+            report(kind, &json!(HOME), &r["segments"]);
+        }
+    }
+    /// Probe: one-arm spreading from several starts, predicted vs got.
+    #[test]
+    #[ignore]
+    fn probe_spread() {
+        let call = |r: Value| -> Value {
+            let v: Value = serde_json::from_str(&handle(&r.to_string())).unwrap();
+            assert!(v.get("error").is_none(), "{r}: {v}");
+            v
+        };
+        let cover = || call(json!({"cmd": "cloth_state"}))["coverage"].as_f64().unwrap();
+        let (mut errs, mut finals) = (Vec::new(), Vec::new());
+        for start in ["diagonal", "corner", "half", "crumple"] {
+            call(json!({"cmd": "cloth_reset"}));
+            play_cloth(&call(json!({"cmd": "cloth_plan", "kind": start, "q": HOME})));
+            let first = cover();
+            let mut now = first;
+            for _ in 0..4 {
+                let n = call(json!({"cmd": "cloth_spread"}))["moves"].as_array().unwrap().len();
+                let Some((best, predicted)) = (0..n)
+                    .map(|i| (i, call(json!({"cmd": "cloth_rollout", "index": i}))["coverage"].as_f64().unwrap()))
+                    .max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
+                if predicted < now + 0.01 { break; }
+                play_cloth(&call(json!({"cmd": "cloth_plan", "kind": "spread", "index": best, "q": HOME})));
+                now = cover();
+                errs.push(now - predicted);
+            }
+            eprintln!("{start:9} {first:.2} -> {now:.2}");
+            finals.push(now);
+        }
+        let mae = errs.iter().map(|e: &f64| e.abs()).sum::<f64>() / errs.len().max(1) as f64;
+        let worst = errs.iter().fold(0.0_f64, |a, e| a.max(e.abs()));
+        let mean = finals.iter().sum::<f64>() / finals.len() as f64;
+        eprintln!("SUMMARY moves {} |pred-got| mean {mae:.3} worst {worst:.3} final mean {mean:.3}", errs.len());
     }
 }
