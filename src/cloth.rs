@@ -1271,6 +1271,14 @@ const HANDS_APART_M: f64 = 0.15;
 
 /// How far off a particle a gripper comes in from its own side (m).
 const HAND_CLEAR_M: f64 = 0.1;
+/// How high (m) over the table two hands let go of a laid edge
+/// ([`Cloth::hang_and_lay`]): of ten ways tried on 19 crumples (up 0 to
+/// 9 cm, drawn out −3 to 6 cm), the first two ways left them flattest
+/// so, 83% on average against 73% laid onto the table.
+const LAY_RELEASE_M: f64 = 0.06;
+/// How far (m) two hands draw a laid edge out, away from the rest of the
+/// cloth, before they let go of it ([`LAY_RELEASE_M`]).
+const LAY_DRAW_M: f64 = 0.03;
 
 fn ease(s: f64) -> f64 {
     0.5 - 0.5 * (std::f64::consts::PI * s.clamp(0.0, 1.0)).cos()
@@ -1519,6 +1527,16 @@ impl Cloth {
         r.go(curtain, 1.5);
         r.go(curtain, 0.8);
         r.phase("lay it on the table");
+        // pads hold a caught corner upright as it hung: laid onto the
+        // table, the edge between them stands and falls back over the
+        // cloth; let go of above the table, drawn out away from the rest,
+        // it falls out flat
+        let laid = places.map(|p| p + DVec3::Z * LAY_RELEASE_M - deep * LAY_DRAW_M);
+        let places = if laid.iter().all(|&p| keep(p)) {
+            laid
+        } else {
+            places
+        };
         r.go(places, (depth / 0.15).max(1.5));
         r.event(HandEvent::Release { hand: 0 });
         r.event(HandEvent::Release { hand: 1 });
