@@ -144,8 +144,8 @@ on the capture machine than the page reports, so that part says only "sped up".<
 | 24 random crumples (45% of the flat area on average; 47% now), simulated | mean | ≥ 90% |
 |---|---|---|
 | one arm: `choose_spread`, up to 6 moves | 62% (68% now: the pads, layer friction below) | 0 of 24 |
-| two arms (`hang_and_lay`, fingertips only), arm 1 lifting first | 87% (93% now) | 18 of 24 (22 now) |
-| two arms (`hang_and_lay`, fingertips only), the better of either arm first | 93% (95% now) | 22 of 24, worst 54% (24 of 24, worst 91%, now) |
+| two arms (`hang_and_lay`, fingertips only), arm 1 lifting first | 87% (94% now) | 18 of 24 (22 now) |
+| two arms (`hang_and_lay`, fingertips only), the better of either arm first | 93% (96.5% now) | 22 of 24, worst 54% (24 of 24, worst 94%, now) |
 
   The table moves the fingertips only. The page plans what two Pandas
   can actually play, within their joint speed and acceleration limits:
@@ -230,7 +230,9 @@ on the capture machine than the page reports, so that part says only "sped up".<
   other four (84% either way, the worst of the four 76% either way); by
   the worst of the five, or their mean, the same. With the pads in the
   air (below), on 19 crumples, likewise: 76% against 77% on the other
-  four, the worst of them 70% either way. The checks say how far
+  four, the worst of them 70% either way; and letting go of the edge
+  above the table, 84% by the page's rule against 83% by the checks
+  (worst 74% against 72%). The checks say how far
   to trust the plan, not which plan to trust.
 
   **In air, at real fabric weights.** The page's cloths weighed what
@@ -285,7 +287,8 @@ on the capture machine than the page reports, so that part says only "sped up".<
 | and in air, at real fabric weights (below) | 19 of 22 (none refused but 3 already flat) | 10 of 10 towels, 87% (4 of 10 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 51–123 s |
 | and layer friction from weight, rest by drift (below) | 18 of 22 (3 already flat; a towel refused, the arms 0–4 mm into each other every way) | 9 of 10 towels, 85% (5 of 9 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 56–86 s |
 | and the catches in the air with the pads | 17 of 22 (a napkin and that towel refused) | 9 of 10 towels, 80% (none ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 56–90 s |
-| and held up between the arms where no way keeps them apart (now, below) | 19 of 22 (none refused but 3 already flat) | 10 of 10 towels, 80% (none ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 56–90 s |
+| and held up between the arms where no way keeps them apart (below) | 19 of 22 (none refused but 3 already flat) | 10 of 10 towels, 80% (none ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 56–90 s |
+| and the edge let go of 6 cm up, drawn 3 cm out (now, below) | 19 of 22 (none refused but 3 already flat) | 10 of 10 towels, 92% (8 of 10 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 62–92 s |
 
   **Pads in the air, too.** The hands caught a hanging cloth by one
   point; now they close their pads on it there too, holding what lies
@@ -296,14 +299,26 @@ on the capture machine than the page reports, so that part says only "sped up".<
   average, against 82% caught by a point. The pads hold the caught
   corners upright as they hung, and the edge between them is laid folded
   back over the cloth (on a towel, its last 3 to 4 rows along the whole
-  edge); by a point it unfolds as it falls. Drawing the edge 6 cm out
-  along the table before letting go got a towel from 81% to 85%, but a
-  point-caught one from 95% to 89%, so it is not done. The page's
-  choice among the ways makes up some of it: the towels come out 80%
+  edge); by a point it unfolds as it falls. The page's
+  choice among the ways made up some of it: the towels came out 80%
   flat against 85%, and as the four held-out cells above play them, 76%
-  against 84% on average. A real gripper closes on a patch, not a
-  point, so this is the more honest number; laying a pad-held edge flat
-  is left to do.
+  against 84% on average.
+
+  **Letting go of the edge above the table.** The hands laid the edge
+  onto the table and let go of it there, so the upright patch stood and
+  fell back over the cloth. They now let go of it 6 cm over the table,
+  having drawn it 3 cm out, away from the rest (`LAY_RELEASE_M`,
+  `LAY_DRAW_M`): it falls outward, flat. Ten ways were tried on the 19
+  crumples, the first two ways each (let go of 0 to 9 cm up, drawn −3
+  to 6 cm out): laid onto the table 73% flat on average, 3 cm up 77%,
+  6 cm up 82%, 6 cm up and 3 cm out 83%, the best (its neighbours 79–83%);
+  pushed in instead of drawn out, 66–71%. Through the page, the 22
+  crumples then come out as in the last row: the towels 92% flat (8 of
+  10 at least 90%, against 85% and 5 of 9 caught by a point), and as the
+  four held-out cells play them, which played no part in choosing, 84%
+  on average (the worst of the four 74%), against 76% (70%) laid onto
+  the table. With the fingertips alone (the library's table of 24 above),
+  two arms now leave every crumple at least 94% flat.
 
   **The towel the arms refused.** On it, each way brought the arms 3 to
   9 mm into each other as one hand caught the cloth hanging from the
