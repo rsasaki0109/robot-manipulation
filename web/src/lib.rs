@@ -3996,6 +3996,36 @@ mod tests {
         AIR_PADS.set(true);
     }
 
+    /// Probe: the first two ways on every crumple, with the pads, as
+    /// printed lines (for comparing ways of laying the edge).
+    #[test]
+    #[ignore]
+    fn probe_lay() {
+        let queue = std::sync::Mutex::new(crumples());
+        std::thread::scope(|sc| {
+            for _ in 0..4 {
+                sc.spawn(|| loop {
+                    let Some((name, cloth)) = queue.lock().unwrap().pop() else {
+                        break;
+                    };
+                    if cloth.coverage() >= ALREADY_FLAT {
+                        continue;
+                    }
+                    let q = [&HOME[..], &HOME[..]];
+                    let mut takes: Takes = Default::default();
+                    let ways: Vec<Value> = (0..2)
+                        .map(|way| {
+                            two_arm_plan(&cloth, q, way, &mut takes).map_or(json!(null), |p| {
+                                json!({"settled": p.settled, "gap": p.gap, "limit_use": p.limit_use})
+                            })
+                        })
+                        .collect();
+                    println!("{}", json!({"name": name, "before": cloth.coverage(), "ways": ways}));
+                });
+            }
+        });
+    }
+
     /// Probe: two-arm catches with the pads against at one particle.
     #[test]
     #[ignore]

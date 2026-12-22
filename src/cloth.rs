@@ -1519,6 +1519,19 @@ impl Cloth {
         r.go(curtain, 1.5);
         r.go(curtain, 0.8);
         r.phase("lay it on the table");
+        let env = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0)
+        };
+        let (rz, draw) = (env("LAY_Z"), env("LAY_DRAW"));
+        let laid = places.map(|p| p + DVec3::Z * rz - deep * draw);
+        let places = if laid.iter().all(|&p| keep(p)) {
+            laid
+        } else {
+            places
+        };
         r.go(places, (depth / 0.15).max(1.5));
         r.event(HandEvent::Release { hand: 0 });
         r.event(HandEvent::Release { hand: 1 });
