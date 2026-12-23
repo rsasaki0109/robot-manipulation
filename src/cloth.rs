@@ -1680,10 +1680,20 @@ impl Cloth {
                     o + edge * (d.dot(along) - 0.5 * width)
                         + deep * (d.dot(perp).abs() - 0.5 * depth)
                 };
+                // where the hands let go of the edge fits too, if anywhere
+                // it does ([`LAY_RELEASE_M`])
+                let release = |o: DVec3| {
+                    [b, low]
+                        .iter()
+                        .all(|&k| keep(place(o, k) + DVec3::Z * LAY_RELEASE_M - deep * LAY_DRAW_M))
+                };
+                let fits = |o: &DVec3| (0..n).all(|k| keep(place(*o, k)));
+                let at = |d: &DVec2| DVec3::new(centre.x + d.x, centre.y + d.y, floor);
                 offsets
                     .iter()
-                    .map(|d| DVec3::new(centre.x + d.x, centre.y + d.y, floor))
-                    .find(|o| (0..n).all(|k| keep(place(*o, k))))
+                    .map(at)
+                    .find(|o| fits(o) && release(*o))
+                    .or_else(|| offsets.iter().map(at).find(fits))
                     .map(|o| (o, edge, deep))
             })?;
         let place = |k: usize| {

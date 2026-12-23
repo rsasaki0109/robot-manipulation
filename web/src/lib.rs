@@ -4164,7 +4164,14 @@ mod tests {
     #[test]
     #[ignore]
     fn probe_lay() {
-        let queue = std::sync::Mutex::new(crumples());
+        let only: Option<String> = std::env::var("PICK").ok();
+        let ways: usize = std::env::var("WAYS").map_or(2, |w| w.parse().unwrap());
+        let queue = std::sync::Mutex::new(
+            crumples()
+                .into_iter()
+                .filter(|(n, _)| only.as_ref().is_none_or(|o| o.split(',').any(|x| x == n)))
+                .collect::<Vec<_>>(),
+        );
         std::thread::scope(|sc| {
             for _ in 0..4 {
                 sc.spawn(|| loop {
@@ -4176,7 +4183,7 @@ mod tests {
                     }
                     let q = [&HOME[..], &HOME[..]];
                     let mut takes: Takes = Default::default();
-                    let ways: Vec<Value> = (0..2)
+                    let ways: Vec<Value> = (0..ways)
                         .map(|way| {
                             two_arm_plan(&cloth, q, way, &mut takes).map_or(json!(null), |p| {
                                 json!({"settled": p.settled, "gap": p.gap, "limit_use": p.limit_use})
@@ -4705,6 +4712,56 @@ mod tests {
                 });
             }
         });
+    }
+    /// Probe: how the page leaves each `PICK` crumple (its two-arm
+    /// spread and the fold), as a map of the grid: `.` on the table, `+`
+    /// one layer up, `#` higher.
+    #[test]
+    #[ignore]
+    fn probe_final_map() {
+        let q = [&HOME[..], &HOME[..]];
+        let only = std::env::var("PICK").unwrap();
+        for (name, cloth) in crumples()
+            .into_iter()
+            .filter(|(n, _)| only.split(',').any(|x| x == n))
+        {
+            let way: usize = std::env::var("WAY").map_or(0, |w| w.parse().unwrap());
+            let mut takes: Takes = Default::default();
+            let p = two_arm_plan(&cloth, q, way, &mut takes).unwrap();
+            let mut c = p.after.clone().unwrap();
+            eprintln!("MAP {name} way {way}: laid {:.3}", c.coverage());
+            if let Ok((f, Some(got))) = two_arm_flip(&c, &c, q) {
+                eprintln!("MAP fold predicted {:.3}", f.settled);
+                if f.settled >= c.coverage() + FLIP_GAIN {
+                    c = got;
+                }
+            }
+            let fl = c.ground_z + 0.5 * c.thickness_m;
+            let nx = c.nx();
+            for j in 0..c.positions().len() / nx {
+                let row: String = (0..nx)
+                    .map(|i| {
+                        let z = c.positions()[j * nx + i].z - fl;
+                        if z > 1.5 * c.thickness_m {
+                            '#'
+                        } else if z > 0.5 * c.thickness_m {
+                            '+'
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect();
+                let x: Vec<String> = [0, nx - 1]
+                    .iter()
+                    .map(|&i| {
+                        let p = c.positions()[j * nx + i];
+                        format!("({:+.3},{:+.3})", p.x, p.y)
+                    })
+                    .collect();
+                eprintln!("MAP {j:2} {row} {}", x.join(" "));
+            }
+            eprintln!("MAP end {:.3}", c.coverage());
+        }
     }
     /// Probe: the stretch each material ends with, and 10 s later.
     #[test]
