@@ -2762,8 +2762,13 @@ fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], way: usize, takes: &mut Takes) ->
 /// from joints `q`: either arm taking either point, planned on `planned`
 /// (the cloth as it is seen), the flatter of those that keep the arms
 /// 1 cm apart, and that take played on `played` (the
-/// cloth as it really is): the plan, and what it got.
-fn two_arm_flip(planned: &Cloth, played: &Cloth, q: [&[f64]; 2]) -> Res<(TwoArmPlan, f64)> {
+/// cloth as it really is): the plan, and the cloth it leaves, settled
+/// (`None` where it could not be played there).
+fn two_arm_flip(
+    planned: &Cloth,
+    played: &Cloth,
+    q: [&[f64]; 2],
+) -> Res<(TwoArmPlan, Option<Cloth>)> {
     let arms = [arm(), arm2()];
     let hand = hands(0);
     let tips = [0, 1].map(|k| arms[k].end_effector(q[k]).translation);
@@ -2791,9 +2796,11 @@ fn two_arm_flip(planned: &Cloth, played: &Cloth, q: [&[f64]; 2]) -> Res<(TwoArmP
     }
     let (p, take) = best.ok_or_else(|| failed.unwrap_or_default())?;
     let got = if std::ptr::eq(planned, played) {
-        p.settled
+        p.after.clone()
     } else {
-        two_arm_plan_as(played, q, 0, take).map_or(0.0, |r| r.settled)
+        two_arm_plan_as(played, q, 0, take)
+            .ok()
+            .and_then(|r| r.after)
     };
     Ok((p, got))
 }
@@ -2900,6 +2907,10 @@ fn two_arm_take(cloth: &Cloth, q: [&[f64]; 2], first: usize, between: bool) -> R
     Ok(take)
 }
 
+/// How many times longer than the cloth's own take the arms may need to
+/// play it (1.3 to 1.7 times on the takes of a scarf looked at).
+const MAX_PACED: f64 = 4.0;
+
 /// Joint paths this far into each other (m) at the take's own samples
 /// are not played through to see how far: as played they came within
 /// 2.3 cm of it (8 crumples), and a plan whose arms touch is never done.
@@ -2936,6 +2947,15 @@ fn two_arm_plan_as(
             Some(*t)
         })
         .collect();
+    // a take the arms could only keep to at a crawl somewhere (once, a
+    // frame of 2e14 s, a scarf held up between the arms) is not played:
+    // the simulation of it would not end
+    let paced_s = ends.last().copied().unwrap_or(0.0);
+    if paced_s.is_nan() || paced_s > MAX_PACED * unpaced_s.max(1.0) {
+        return Err(format!(
+            "the arms would take {paced_s:.3e} s over a {unpaced_s:.0} s move: not done"
+        ));
+    }
     let (script, after, (fine_t, fine), catch_miss) =
         play_take(cloth, &take, hand, &seqs, &times, &ends);
     if catch_miss > PINCH_RADIUS_M {
@@ -4453,7 +4473,8 @@ mod tests {
                         // then lies (each cell's own) and played on it
                         let flip = |seen: &Cloth, real: &Cloth| -> Value {
                             match two_arm_flip(seen, real, q) {
-                                Ok((f, got)) => json!({"settled": f.settled, "got": got,
+                                Ok((f, got)) => json!({"settled": f.settled,
+                                    "got": got.map_or(0.0, |c| c.coverage()),
                                     "gap": f.gap, "s": f.script.duration()}),
                                 Err(e) => json!({"error": e}),
                             }
@@ -4505,6 +4526,181 @@ mod tests {
                         "{}",
                         json!({"name": name, "before": before, "way": p.way,
                             "nominal": nominal, "held": held})
+                    );
+                });
+            }
+        });
+    }
+    /// Probe: the page's two-arm spread, the fold turned back, then while
+    /// the cloth lies under `RETRY` flat (at most `TRIES` more times) the
+    /// spread planned again on the cloth as it then lies, and its fold;
+    /// on the plan's own cloth and on the held-out cells, each planned on
+    /// as seen, its table's friction not known, and played on as it is.
+    #[test]
+    #[ignore]
+    fn probe_retry() {
+        const HELD_OUT: [(f64, [f64; 2]); 4] = [
+            (0.7, [0.0, 0.0]),
+            (1.3, [0.0, 0.0]),
+            (1.0, [-0.01, 0.0]),
+            (1.0, [0.0, -0.01]),
+        ];
+        let retry: f64 = std::env::var("RETRY").map_or(0.9, |p| p.parse().unwrap());
+        let tries: usize = std::env::var("TRIES").map_or(1, |p| p.parse().unwrap());
+        let q = [&HOME[..], &HOME[..]];
+        let score = |p: &TwoArmPlan| {
+            if p.limit_use > 1.0 + 1e-6 {
+                p.gap.min(0.0) - 1.0
+            } else if p.gap >= CLEAR_M {
+                1.0 + p.settled + 0.2 * p.gap.min(0.05)
+            } else {
+                p.gap
+            }
+        };
+        // the page's choice of two-arm plan on `cloth`, if it would do one
+        let choose = |cloth: &Cloth, takes: &mut Takes| -> Option<TwoArmPlan> {
+            let before = cloth.coverage();
+            if before >= ALREADY_FLAT {
+                return None;
+            }
+            let mut plans: Vec<TwoArmPlan> = Vec::new();
+            for round in [0..2, 2..4, 4..6, 6..8] {
+                if round.start == FIRST_WAYS && plans.iter().any(|p| usable(p, before)) {
+                    break;
+                }
+                let mut enough = false;
+                for way in round {
+                    let t0 = std::time::Instant::now();
+                    let got = two_arm_plan(cloth, q, way, takes);
+                    if std::env::var("DEBUG").is_ok() {
+                        eprintln!(
+                            "WAY {way} {:.0} s: {}",
+                            t0.elapsed().as_secs_f64(),
+                            got.as_ref().map_or_else(
+                                |e| e.clone(),
+                                |p| format!("{:.3} over {:.0} s", p.settled, p.script.duration())
+                            )
+                        );
+                    }
+                    if let Ok(p) = got {
+                        enough |= good_enough(&p);
+                        plans.push(p);
+                    }
+                }
+                if enough {
+                    break;
+                }
+            }
+            let p = plans
+                .into_iter()
+                .max_by(|a, b| score(a).total_cmp(&score(b)))?;
+            (p.gap > 0.0 && p.limit_use <= 1.0 + 1e-6 && p.settled > before).then_some(p)
+        };
+        let only: Option<String> = std::env::var("PICK").ok();
+        let cloths: Vec<_> = crumples()
+            .into_iter()
+            .filter(|(n, _)| only.as_ref().is_none_or(|o| o.split(',').any(|x| x == n)))
+            .collect();
+        let queue = std::sync::Mutex::new(cloths);
+        std::thread::scope(|sc| {
+            for _ in 0..4 {
+                sc.spawn(|| loop {
+                    let Some((name, cloth)) = queue.lock().unwrap().pop() else {
+                        break;
+                    };
+                    if cloth.coverage() >= ALREADY_FLAT {
+                        continue;
+                    }
+                    let mu = cloth.friction;
+                    // the cloth as the cell sees it: its friction not known
+                    let seen = |real: &Cloth| {
+                        let mut c = real.clone();
+                        c.friction = mu;
+                        c
+                    };
+                    // the fold turned back, if predicted to help
+                    let flip = |real: Cloth, log: &mut Vec<f64>| -> Cloth {
+                        let s = seen(&real);
+                        let out = if real.friction == mu {
+                            two_arm_flip(&s, &s, q)
+                        } else {
+                            two_arm_flip(&s, &real, q)
+                        };
+                        match out {
+                            Ok((p, Some(got))) if p.settled >= s.coverage() + FLIP_GAIN => {
+                                log.push(got.coverage());
+                                got
+                            }
+                            _ => real,
+                        }
+                    };
+                    // spread again on the cloth as it lies, played on it
+                    let again = |real: Cloth, log: &mut Vec<f64>| -> Cloth {
+                        let s = seen(&real);
+                        let mut takes: Takes = Default::default();
+                        let Some(p) = choose(&s, &mut takes) else {
+                            return real;
+                        };
+                        let got = if real.friction == mu {
+                            p.after
+                        } else {
+                            let f = real.friction / mu;
+                            two_arm_replay(&s, q, p.way, p.fresh_take, &mut takes, f, [0.0; 2])
+                                .ok()
+                                .and_then(|r| r.after)
+                        };
+                        match got {
+                            Some(c) => {
+                                log.push(-c.coverage());
+                                flip(c, log)
+                            }
+                            None => real,
+                        }
+                    };
+                    let mut takes: Takes = Default::default();
+                    let Some(p) = choose(&cloth, &mut takes) else {
+                        println!("{}", json!({"name": name, "refused": true}));
+                        continue;
+                    };
+                    // the log: each spread's coverage negated, each fold's
+                    let run = |first: Cloth| -> Vec<f64> {
+                        let mut log = vec![-first.coverage()];
+                        let mut c = flip(first, &mut log);
+                        for _ in 0..tries {
+                            if c.coverage() >= retry {
+                                break;
+                            }
+                            c = again(c, &mut log);
+                        }
+                        log.push(c.coverage());
+                        log
+                    };
+                    // only the cells `CELLS` names (n: the plan's own; 0-3
+                    // the held-out), where it does
+                    let cells = std::env::var("CELLS").ok();
+                    let wanted =
+                        |c: &str| cells.as_ref().is_none_or(|w| w.split(',').any(|x| x == c));
+                    let nominal = if wanted("n") {
+                        run(p.after.clone().unwrap())
+                    } else {
+                        Vec::new()
+                    };
+                    let held: Vec<Vec<f64>> = HELD_OUT
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &(f, off))| {
+                            if !wanted(&k.to_string()) {
+                                return Vec::new();
+                            }
+                            two_arm_replay(&cloth, q, p.way, p.fresh_take, &mut takes, f, off)
+                                .ok()
+                                .and_then(|r| r.after)
+                                .map_or(vec![0.0], run)
+                        })
+                        .collect();
+                    println!(
+                        "{}",
+                        json!({"name": name, "way": p.way, "nominal": nominal, "held": held})
                     );
                 });
             }

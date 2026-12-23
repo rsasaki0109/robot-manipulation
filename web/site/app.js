@@ -1197,8 +1197,14 @@ const modes = {};
     }
     setBusy(false);
   }
-  async function twoArms() {
+  // spreading again from how the cloth lies, while it lies under 90% flat
+  // (once): what a cell that looks again would do
+  const RETRY_BELOW = 0.9;
+  const RETRIES = 1;
+  async function twoArms(again = RETRIES) {
     setBusy(true);
+    let retry = false;
+    const pass = again < RETRIES ? ' (again, from how it lay)' : '';
     try {
       const t0 = performance.now();
       const wayName = (way) => `arm ${way % 2 + 1} first${way % 4 >= 2 ? ', hands turned' : ''}${way >= 4 ? ', held up between the arms' : ''}`;
@@ -1280,7 +1286,7 @@ const modes = {};
       statusEl.textContent = '';
       const s = call({ cmd: 'cloth_state' });
       stats([
-        ['action', 'spread with two arms'],
+        ['action', `spread with two arms${pass}`],
         ['look-ahead', `${r.tried} way${r.tried > 1 ? 's' : ''} (either arm first, side by side where the browser has two cores, then with the hands turned only while none leaves it 90% flat with the arms apart, then held up between the arms only where none keeps them 1 cm apart) simulated to the end in ${(ms / 1000).toFixed(1)} s`],
         ['predicted', `${pct(r.before)} → ${pct(r.predicted)}`],
         ['got', `${pct(s.coverage)} of its flat area`],
@@ -1308,7 +1314,7 @@ const modes = {};
         await settle();
         const s2 = call({ cmd: 'cloth_state' });
         stats([
-          ['action', 'spread with two arms, then turn the fold back'],
+          ['action', `spread with two arms, then turn the fold back${pass}`],
           ['predicted', `${pct(r.before)} → ${pct(r.predicted)}; the fold turned back ${pct(f.before)} → ${pct(f.predicted)}`],
           ['got', `${pct(s2.coverage)} of its flat area`],
           ...(band ? [['if the cell is off', `${band} (before the fold was turned back)`]] : []),
@@ -1316,12 +1322,19 @@ const modes = {};
         ]);
       }
       statusEl.textContent = '';
+      const now = call({ cmd: 'cloth_state' }).coverage;
+      if (again > 0 && now < RETRY_BELOW) {
+        log(`still ${pct(now)} flat: spreading again from how it lies now`, '');
+        retry = true;
+      }
     } catch (err) {
       scripted = false;
-      log(err.message, 'bad');
-      statusEl.textContent = err.message;
+      // spreading again refused (no flatter) leaves it as it lies
+      log(pass ? `again: ${err.message}` : err.message, pass ? '' : 'bad');
+      statusEl.textContent = pass ? '' : err.message;
     }
     setBusy(false);
+    if (retry) await twoArms(again - 1);
   }
   $('ctwo').onclick = () => twoArms();
   $('cspread').onclick = () => spread(1);
