@@ -235,6 +235,21 @@ on the capture machine than the page reports, so that part says only "sped up".<
   (worst 74% against 72%). The checks say how far
   to trust the plan, not which plan to trust.
 
+  **Tried for the weak scarves and napkins, and not kept.** Trying the
+  ways held up between the arms also where the best of the first four
+  leaves the cloth under 85% (or 90%) flat changes the choice on 3 of 19
+  (napkin0 73% → 95%, scarf3 71% → 85%, towel3 83% → 91%) and raises
+  what the page plans from 89.6% to 91.8%, but lowers what those plans
+  get on the four cells the checks never try from 84.2% to 82.9% (the
+  worst of the four 73.6% → 71.5%): the best of more ways is luckier on
+  the cloth it was chosen on, not better. Spreading with one arm after
+  the lay (the page's "flat" button, each pull chosen on the cloth as it
+  then lies) does nothing for them either: of the 12–13 pulls offered
+  on each of napkin0, napkin3, scarf2, scarf3 and towel7 and their held-
+  out cells, every one but two is predicted to leave less flat, most by
+  20–40 points, since the jaws close on every layer of a fold and drag
+  the light cloth whole (`probe_spread_after_two`).
+
   **In air, at real fabric weights.** The page's cloths weighed what
   their bending had been tuned at, 500–900 g/m², and fell as if in a
   vacuum but for a damping that slowed them every way alike. They now

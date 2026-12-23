@@ -2011,6 +2011,9 @@ struct TwoArmPlan {
     /// The share of its flat area the cloth covers at the end, once it
     /// has settled on the table.
     settled: f64,
+    /// The cloth at the end, settled on the table (not sent to the page).
+    #[serde(skip)]
+    after: Option<Cloth>,
     /// The script's hand that each arm is.
     hand: [usize; 2],
     /// The script frame each sample of `paths` ends with.
@@ -2658,7 +2661,8 @@ fn play_take(
 
 /// The share of its flat area `cloth` covers once it has come to rest, as
 /// the page goes on simulating it (up to 6 s, until [`Rest`] says so).
-fn settled_coverage(cloth: &Cloth) -> f64 {
+/// The cloth once it has come to rest on the table (at most 6 s).
+fn settled(cloth: &Cloth) -> Cloth {
     let mut c = cloth.clone();
     let mut rest = Rest::default();
     rest.wake(&c);
@@ -2669,7 +2673,7 @@ fn settled_coverage(cloth: &Cloth) -> f64 {
             break;
         }
     }
-    c.coverage()
+    c
 }
 
 /// Steps over which the page judges whether a towel has come to rest.
@@ -2776,7 +2780,7 @@ fn two_arm_check(
     check: usize,
 ) -> Res<f64> {
     let (_, friction, off) = CHECKS[check];
-    two_arm_replay(cloth, q, way, fresh, takes, friction, off)
+    two_arm_replay(cloth, q, way, fresh, takes, friction, off).map(|p| p.settled)
 }
 
 /// Plays the plan `way` (its take simulated afresh where `fresh`) on the
@@ -2790,7 +2794,7 @@ fn two_arm_replay(
     takes: &mut Takes,
     friction: f64,
     off: [f64; 2],
-) -> Res<f64> {
+) -> Res<TwoArmPlan> {
     let mut played = cloth.clone();
     played.friction *= friction;
     played.shift(DVec3::new(off[0], off[1], 0.0));
@@ -2808,7 +2812,7 @@ fn two_arm_replay(
     };
     let plan = take.and_then(|t| two_arm_plan_as(&played, q, first, t));
     TURN_HANDS.set(false);
-    plan.map(|p| p.settled)
+    plan
 }
 
 /// The two-arm take each arm lifting first leads to (indexed by
@@ -2998,12 +3002,14 @@ fn two_arm_plan_as(
             ))
         })
         .fold(used, f64::max);
+    let rested = settled(&after);
     Ok(TwoArmPlan {
         way: 0,
         fresh_take: false,
         turned: TURN_HANDS.get(),
         script,
-        settled: settled_coverage(&after),
+        settled: rested.coverage(),
+        after: Some(rested),
         hand,
         frames,
         held,
@@ -4180,7 +4186,7 @@ mod tests {
                                         f,
                                         off,
                                     )
-                                    .unwrap_or(0.0),
+                                    .map_or(0.0, |p| p.settled),
                                 );
                             }
                         }
@@ -4192,6 +4198,131 @@ mod tests {
                     println!(
                         "{}",
                         json!({"name": name, "before": cloth.coverage(), "ways": ways})
+                    );
+                });
+            }
+        });
+    }
+    /// Probe: the two-arm plan the page chooses, then up to `PASSES`
+    /// one-arm spreading moves as the page's "flat" button does them (each
+    /// chosen on the cloth as it is then), on the plan's own cloth and on
+    /// the held-out cells it might really be.
+    #[test]
+    #[ignore]
+    fn probe_spread_after_two() {
+        const HELD_OUT: [(f64, [f64; 2]); 4] = [
+            (0.7, [0.0, 0.0]),
+            (1.3, [0.0, 0.0]),
+            (1.0, [-0.01, 0.0]),
+            (1.0, [0.0, -0.01]),
+        ];
+        let passes: usize = std::env::var("PASSES").map_or(3, |p| p.parse().unwrap());
+        let call = |r: Value| -> Value { serde_json::from_str(&handle(&r.to_string())).unwrap() };
+        // spreading passes on `cloth`, as the page plays them
+        let spread = |cloth: &Cloth| -> Vec<f64> {
+            CLOTH.with(|c| c.borrow_mut().cloth = cloth.clone());
+            let mut got = vec![cloth.coverage()];
+            for _ in 0..passes {
+                let offer = call(json!({"cmd": "cloth_spread"}));
+                let n = offer["moves"].as_array().map_or(0, Vec::len);
+                let now = offer["coverage"].as_f64().unwrap();
+                let tried: Vec<f64> = (0..n)
+                    .map(|i| {
+                        call(json!({"cmd": "cloth_rollout", "index": i}))["coverage"]
+                            .as_f64()
+                            .unwrap()
+                    })
+                    .collect();
+                let Some(best) = (0..n).max_by(|&a, &b| tried[a].total_cmp(&tried[b])) else {
+                    break;
+                };
+                if std::env::var("DEBUG").is_ok() {
+                    eprintln!("SPREAD {n} moves, now {now:.3}, best {:.3}", tried[best]);
+                }
+                if tried[best] < now + 0.01 {
+                    break;
+                }
+                let plan = call(json!({"cmd": "cloth_plan", "kind": "spread", "index": best, "q": HOME}));
+                if plan.get("error").is_some() {
+                    if std::env::var("DEBUG").is_ok() {
+                        eprintln!("SPREAD plan: {plan}");
+                    }
+                    break;
+                }
+                play_cloth(&plan);
+                let rested = CLOTH.with(|c| settled(&c.borrow().cloth));
+                got.push(rested.coverage());
+                CLOTH.with(|c| c.borrow_mut().cloth = rested);
+            }
+            got
+        };
+        let score = |p: &TwoArmPlan| {
+            if p.limit_use > 1.0 + 1e-6 {
+                p.gap.min(0.0) - 1.0
+            } else if p.gap >= CLEAR_M {
+                1.0 + p.settled + 0.2 * p.gap.min(0.05)
+            } else {
+                p.gap
+            }
+        };
+        let only: Option<String> = std::env::var("PICK").ok();
+        let cloths: Vec<_> = crumples()
+            .into_iter()
+            .filter(|(n, _)| only.as_ref().is_none_or(|o| o.split(',').any(|x| x == n)))
+            .collect();
+        let queue = std::sync::Mutex::new(cloths);
+        std::thread::scope(|sc| {
+            for _ in 0..4 {
+                sc.spawn(|| loop {
+                    let Some((name, cloth)) = queue.lock().unwrap().pop() else {
+                        break;
+                    };
+                    if cloth.coverage() >= ALREADY_FLAT {
+                        continue;
+                    }
+                    let before = cloth.coverage();
+                    let q = [&HOME[..], &HOME[..]];
+                    let mut takes: Takes = Default::default();
+                    // the page's rounds: ways 0-1, then 2-3 unless one was
+                    // enough, then 4-7 in pairs unless one was usable
+                    let mut plans: Vec<TwoArmPlan> = Vec::new();
+                    for round in [0..2, 2..4, 4..6, 6..8] {
+                        if round.start == FIRST_WAYS && plans.iter().any(|p| usable(p, before)) {
+                            break;
+                        }
+                        let mut enough = false;
+                        for way in round {
+                            if let Ok(p) = two_arm_plan(&cloth, q, way, &mut takes) {
+                                enough |= good_enough(&p);
+                                plans.push(p);
+                            }
+                        }
+                        if enough {
+                            break;
+                        }
+                    }
+                    let Some(p) = plans.into_iter().max_by(|a, b| score(a).total_cmp(&score(b)))
+                    else {
+                        continue;
+                    };
+                    if p.gap <= 0.0 || p.limit_use > 1.0 + 1e-6 || p.settled <= before {
+                        println!("{}", json!({"name": name, "refused": true}));
+                        continue;
+                    }
+                    let nominal = spread(p.after.as_ref().unwrap());
+                    let held: Vec<Vec<f64>> = HELD_OUT
+                        .iter()
+                        .map(|&(f, off)| {
+                            two_arm_replay(&cloth, q, p.way, p.fresh_take, &mut takes, f, off)
+                                .ok()
+                                .and_then(|r| r.after)
+                                .map_or(vec![0.0], |a| spread(&a))
+                        })
+                        .collect();
+                    println!(
+                        "{}",
+                        json!({"name": name, "before": before, "way": p.way,
+                            "nominal": nominal, "held": held})
                     );
                 });
             }
