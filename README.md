@@ -73,7 +73,7 @@ server behind it.
 <p align="center">
   <a href="docs/features.mp4"><picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/features.png">
-    <img src="docs/features.gif" alt="A montage of the page, captured from it: Plan, the Panda goes around a post on a planned path; Pick and place, a cube is grasped, carried and set down; Active manipulation, the arm touches beside a bar twice, finds it, hefts it, then grasps it over its heavy end and lifts it; Cloth, a towel is crumpled; then two Pandas look ahead by simulating the whole move, lift the towel by its highest point, catch its lowest corner and the corner beside it, hold it up as a curtain and lay it flat at a real cell's pace; the closing card shows 93% predicted, 93% got, and 63 to 84% if the table's friction is half or one and a half times what was assumed or the towel is 1 cm off" width="900">
+    <img src="docs/features.gif" alt="A montage of the page, captured from it: Plan, the Panda goes around a post on a planned path; Pick and place, a cube is grasped, carried and set down; Active manipulation, the arm touches beside a bar twice, finds it, hefts it, then grasps it over its heavy end and lifts it; Cloth, a towel is crumpled; then two Pandas look ahead by simulating the whole move, lift the towel by its highest point, catch its lowest corner and the corner beside it, catching with the pads, hold it up as a curtain, draw the edge out and let go of it above the table so it falls flat, at a real cell's pace; the closing card shows 43% to 95% predicted, 95% got, and 71 to 96% if the table's friction is half or one and a half times what was assumed or the towel is 1 cm off" width="900">
   </picture></a>
 </p>
 

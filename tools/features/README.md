@@ -7,7 +7,7 @@ web/build.sh                                   # builds web/site
 python3 -m http.server 8765 -d web/site &      # serve it
 cd tools/features
 node capture.js                                # frames into plan/ pick/ active/ crumple/ two/
-cp two/f_0571.jpg end.jpg                      # the closing card's background (the last two-arm frame)
+cp two/f_0619.jpg end.jpg                      # the closing card's background (the last two-arm frame)
 python3 assemble.py plan_full.json             # montage.mp4
 ```
 
