@@ -143,6 +143,7 @@ pub fn handle(request: &str) -> String {
                 "cloth_two_add" => cloth_two_add(&req),
                 "cloth_two_check" => cloth_two_check(&req),
                 "cloth_two" => cloth_two(&req),
+                "cloth_flip" => cloth_flip(&req),
                 _ => Err(format!("unknown command {cmd:?}")),
             }
         });
@@ -2011,8 +2012,10 @@ struct TwoArmPlan {
     /// The share of its flat area the cloth covers at the end, once it
     /// has settled on the table.
     settled: f64,
-    /// The cloth at the end, settled on the table (not sent to the page).
+    /// The cloth at the end, settled on the table (for the probes; not
+    /// sent to the page).
     #[serde(skip)]
+    #[cfg_attr(not(test), allow(dead_code))]
     after: Option<Cloth>,
     /// The script's hand that each arm is.
     hand: [usize; 2],
@@ -2443,6 +2446,7 @@ fn play_take(
         phases: Vec::new(),
         frame_dt: Vec::with_capacity(n),
         jaws: Vec::new(),
+        edge: Vec::new(),
     };
     let at_t = |k: usize, t: f64| joints_at(&seqs[k], times, t);
     // (first frame of the servoing, frame it closes, its hand, particle)
@@ -2531,7 +2535,10 @@ fn play_take(
                         // the pads close as the hand is turned now
                         let k = usize::from(hand[1] == h);
                         let m = arms[k].end_effector(&qo[k]).matrix3;
-                        if AIR_PADS.get() {
+                        if take.edge.contains(&(g, h)) {
+                            // a finger under the top layer's free edge
+                            script.edge.push((out, h));
+                        } else if AIR_PADS.get() {
                             script.jaws.push((out, h, [m.x_axis, m.z_axis]));
                         }
                         miss = miss.max(c.positions()[particle].distance(tips[h]));
@@ -2749,6 +2756,46 @@ fn two_arm_plan(cloth: &Cloth, q: [&[f64]; 2], way: usize, takes: &mut Takes) ->
     }
     TURN_HANDS.set(false);
     plan.map(|p| TwoArmPlan { way, ..p })
+}
+
+/// Two arms turning back a fold the cloth lies with ([`Cloth::flip_fold`]),
+/// from joints `q`: either arm taking either point, planned on `planned`
+/// (the cloth as it is seen), the flatter of those that keep the arms
+/// 1 cm apart, and that take played on `played` (the
+/// cloth as it really is): the plan, and what it got.
+fn two_arm_flip(planned: &Cloth, played: &Cloth, q: [&[f64]; 2]) -> Res<(TwoArmPlan, f64)> {
+    let arms = [arm(), arm2()];
+    let hand = hands(0);
+    let tips = [0, 1].map(|k| arms[k].end_effector(q[k]).translation);
+    let min_secs = |from: [DVec3; 2], to: [DVec3; 2]| -> f64 {
+        (0..2)
+            .map(|k| move_secs(&arms[k], from[hand[k]], to[hand[k]], TOWARD[k]))
+            .fold(0.0, f64::max)
+    };
+    let mut best: Option<(TwoArmPlan, TwoHandScript)> = None;
+    let mut failed = None;
+    for swap in [false, true] {
+        let Some((take, _)) = planned.flip_fold(reachable, tips, -TOWARD[0], &min_secs, swap)
+        else {
+            return Err("no edge lies folded back".into());
+        };
+        match two_arm_plan_as(planned, q, 0, take.clone()) {
+            Ok(p) if p.limit_use <= 1.0 + 1e-6 && p.gap >= CLEAR_M => {
+                if best.as_ref().is_none_or(|(b, _)| p.settled > b.settled) {
+                    best = Some((p, take));
+                }
+            }
+            Ok(p) => failed = failed.or(Some(format!("the arms {:.0} mm apart", 1e3 * p.gap))),
+            Err(e) => failed = failed.or(Some(e)),
+        }
+    }
+    let (p, take) = best.ok_or_else(|| failed.unwrap_or_default())?;
+    let got = if std::ptr::eq(planned, played) {
+        p.settled
+    } else {
+        two_arm_plan_as(played, q, 0, take).map_or(0.0, |r| r.settled)
+    };
+    Ok((p, got))
 }
 
 /// What a real cell does not know exactly, for [`cloth_two_check`]: the
@@ -3252,93 +3299,14 @@ fn cloth_two(req: &Value) -> Res<Value> {
                 100.0 * p.settled
             ));
         }
-        let n = p.script.tips.len();
-        // jaw openings: shut while holding, closing over 8 frames before
-        // the hand closes over the GRIP_S before it holds, and opens over
-        // the GRIP_S after it lets go (the arms still meanwhile)
-        let frame_ends = p.script.frame_ends();
-        let at = |f: usize| {
-            if f == 0 {
-                0.0
-            } else {
-                frame_ends[(f - 1).min(n - 1)]
-            }
-        };
-        let opening = |f: usize, h: usize| -> f64 {
-            if p.held[f][h] {
-                return 0.0;
-            }
-            let t = at(f);
-            let soon = (f..=n)
-                .take_while(|&g| at(g) - t < GRIP_S)
-                .find(|&g| p.held[g][h])
-                .map(|g| at(g) - t);
-            let since = (0..f)
-                .rev()
-                .take_while(|&g| t - at(g) < GRIP_S)
-                .find(|&g| p.held[g][h])
-                .map(|g| t - at(g + 1));
-            let gap = soon.into_iter().chain(since).fold(GRIP_S, f64::min);
-            PINCH_OPEN_M * (gap / GRIP_S).clamp(0.0, 1.0)
-        };
-        let [pa, pb] = &p.paths;
-        let [ha, hb] = p.hand;
-        let mut segs = vec![json!({
-            "label": "turn both hands",
-            "q": p.turn[0],
-            "q2": p.turn[1],
-            "opening": [OPEN_M, PINCH_OPEN_M],
-            "opening2": [OPEN_M, PINCH_OPEN_M],
-        })];
-        for (k, (f0, label)) in p.script.phases.iter().enumerate() {
-            let f1 = p.script.phases.get(k + 1).map_or(n, |x| x.0);
-            let idx: Vec<usize> = (0..p.frames.len())
-                .filter(|&j| (*f0..f1).contains(&p.frames[j]))
-                .collect();
-            if idx.is_empty() {
-                continue;
-            }
-            let o: Vec<f64> = idx.iter().map(|&j| opening(p.frames[j], ha)).collect();
-            let o2: Vec<f64> = idx.iter().map(|&j| opening(p.frames[j], hb)).collect();
-            segs.push(json!({
-                "label": label,
-                "q": idx.iter().map(|&j| &pa[j]).collect::<Vec<_>>(),
-                "q2": idx.iter().map(|&j| &pb[j]).collect::<Vec<_>>(),
-                "opening": [o[0], *o.last().unwrap_or(&0.0)],
-                "opening2": [o2[0], *o2.last().unwrap_or(&0.0)],
-                "o": o,
-                "o2": o2,
-                "f": idx.iter().map(|&j| p.frames[j]).collect::<Vec<_>>(),
-            }));
-        }
-        let ends = p.script.frame_ends();
-        let caught: Vec<Value> = p
-            .script
-            .events
-            .iter()
-            .filter_map(|(f, e)| match *e {
-                HandEvent::Grasp { hand, particle } => Some(json!({
-                    "arm": if hand == ha { 1 } else { 2 },
-                    "particle": particle,
-                    "s": if *f == 0 { 0.0 } else { ends[*f - 1] },
-                })),
-                HandEvent::Release { .. } => None,
-            })
-            .collect();
-        segs.push(json!({
-            "label": "back to the ready pose",
-            "q": p.home[0],
-            "q2": p.home[1],
-            "opening": [PINCH_OPEN_M, OPEN_M],
-            "opening2": [PINCH_OPEN_M, OPEN_M],
-        }));
+        let (segs, caught) = two_segments(&p);
         let reply = json!({
             "label": "spread with two hands",
             "segments": segs,
             "before": before,
             "predicted": p.settled,
             "caught": caught,
-            "first": if ha == 0 { 1 } else { 2 },
+            "first": if p.hand[0] == 0 { 1 } else { 2 },
             "tried": tried,
             "turned": p.turned,
             "way": p.way,
@@ -3348,6 +3316,139 @@ fn cloth_two(req: &Value) -> Res<Value> {
             "limit_use": p.limit_use,
             "unpaced_s": p.unpaced_s,
             "catch_miss": p.catch_miss,
+            "duration_s": p.script.duration(),
+        });
+        sim.script = Some(Scripted {
+            script: p.script,
+            start: from,
+            frame: None,
+        });
+        Ok(reply)
+    })
+}
+
+/// The page's segments for two-arm plan `p` (each arm's joints and jaw
+/// openings, phase by phase), and what each hand catches when.
+fn two_segments(p: &TwoArmPlan) -> (Vec<Value>, Vec<Value>) {
+    let n = p.script.tips.len();
+    // jaw openings: shut while holding, closing over 8 frames before
+    // the hand closes over the GRIP_S before it holds, and opens over
+    // the GRIP_S after it lets go (the arms still meanwhile)
+    let frame_ends = p.script.frame_ends();
+    let at = |f: usize| {
+        if f == 0 {
+            0.0
+        } else {
+            frame_ends[(f - 1).min(n - 1)]
+        }
+    };
+    let opening = |f: usize, h: usize| -> f64 {
+        if p.held[f][h] {
+            return 0.0;
+        }
+        let t = at(f);
+        let soon = (f..=n)
+            .take_while(|&g| at(g) - t < GRIP_S)
+            .find(|&g| p.held[g][h])
+            .map(|g| at(g) - t);
+        let since = (0..f)
+            .rev()
+            .take_while(|&g| t - at(g) < GRIP_S)
+            .find(|&g| p.held[g][h])
+            .map(|g| t - at(g + 1));
+        let gap = soon.into_iter().chain(since).fold(GRIP_S, f64::min);
+        PINCH_OPEN_M * (gap / GRIP_S).clamp(0.0, 1.0)
+    };
+    let [pa, pb] = &p.paths;
+    let [ha, hb] = p.hand;
+    let mut segs = vec![json!({
+        "label": "turn both hands",
+        "q": p.turn[0],
+        "q2": p.turn[1],
+        "opening": [OPEN_M, PINCH_OPEN_M],
+        "opening2": [OPEN_M, PINCH_OPEN_M],
+    })];
+    for (k, (f0, label)) in p.script.phases.iter().enumerate() {
+        let f1 = p.script.phases.get(k + 1).map_or(n, |x| x.0);
+        let idx: Vec<usize> = (0..p.frames.len())
+            .filter(|&j| (*f0..f1).contains(&p.frames[j]))
+            .collect();
+        if idx.is_empty() {
+            continue;
+        }
+        let o: Vec<f64> = idx.iter().map(|&j| opening(p.frames[j], ha)).collect();
+        let o2: Vec<f64> = idx.iter().map(|&j| opening(p.frames[j], hb)).collect();
+        segs.push(json!({
+            "label": label,
+            "q": idx.iter().map(|&j| &pa[j]).collect::<Vec<_>>(),
+            "q2": idx.iter().map(|&j| &pb[j]).collect::<Vec<_>>(),
+            "opening": [o[0], *o.last().unwrap_or(&0.0)],
+            "opening2": [o2[0], *o2.last().unwrap_or(&0.0)],
+            "o": o,
+            "o2": o2,
+            "f": idx.iter().map(|&j| p.frames[j]).collect::<Vec<_>>(),
+        }));
+    }
+    let ends = p.script.frame_ends();
+    let caught: Vec<Value> = p
+        .script
+        .events
+        .iter()
+        .filter_map(|(f, e)| match *e {
+            HandEvent::Grasp { hand, particle } => Some(json!({
+                "arm": if hand == ha { 1 } else { 2 },
+                "particle": particle,
+                "s": if *f == 0 { 0.0 } else { ends[*f - 1] },
+            })),
+            HandEvent::Release { .. } => None,
+        })
+        .collect();
+    segs.push(json!({
+        "label": "back to the ready pose",
+        "q": p.home[0],
+        "q2": p.home[1],
+        "opening": [PINCH_OPEN_M, OPEN_M],
+        "opening2": [PINCH_OPEN_M, OPEN_M],
+    }));
+    (segs, caught)
+}
+
+/// The least more of its flat area (share) turning a fold back must be
+/// predicted to cover for the page to do it ([`cloth_flip`]): of 19
+/// crumples laid by two arms, it turned back 6 so, and left them 91.3%
+/// flat on average against 89.6%, and 85.9% against 84.2% on four cells
+/// the planner did not know (friction ×0.7 and ×1.3, the cloth 1 cm off
+/// in −x and in −y), none of the 76 cells less flat.
+const FLIP_GAIN: f64 = 0.01;
+
+/// Two arms turn back a fold the towel lies with, as it lies now
+/// ([`two_arm_flip`]), if that is predicted to leave it flatter by
+/// [`FLIP_GAIN`]: the plan to play, as [`cloth_two`] gives it.
+fn cloth_flip(req: &Value) -> Res<Value> {
+    let q = joints(&req["q"], &arm())?;
+    let q2 = joints(&req["q2"], &arm2())?;
+    CLOTH.with(|c| {
+        let mut sim = c.borrow_mut();
+        let from = sim.cloth.clone();
+        not_flat_yet(&from)?;
+        let before = from.coverage();
+        let (p, _) = two_arm_flip(&from, &from, [&q, &q2])?;
+        if p.settled < before + FLIP_GAIN {
+            return Err(format!(
+                "turning the fold back would leave it no flatter ({:.0}% -> {:.0}%): not done",
+                100.0 * before,
+                100.0 * p.settled
+            ));
+        }
+        let (segs, caught) = two_segments(&p);
+        let reply = json!({
+            "label": "turn the fold back",
+            "segments": segs,
+            "before": before,
+            "predicted": p.settled,
+            "caught": caught,
+            "arm_gap": finite(p.gap),
+            "limit_use": p.limit_use,
             "duration_s": p.script.duration(),
         });
         sim.script = Some(Scripted {
@@ -3507,6 +3608,38 @@ mod tests {
         assert_eq!(plan["tried"], 1);
         let predicted = plan["predicted"].as_f64().unwrap();
         assert_eq!(predicted, reply["predicted"].as_f64().unwrap());
+        let mut to = 0;
+        while cloth_script_to(to) > 0 {
+            to += 2;
+        }
+        for _ in 0..420 {
+            cloth_step(0.3, 0.0, 0.6, 1.0, 0.0, 0.0, 0, CLOTH_DT);
+        }
+        let got = call(json!({"cmd": "cloth_state"}))["coverage"]
+            .as_f64()
+            .unwrap();
+        assert!((got - predicted).abs() < 1e-9, "{got} vs {predicted}");
+    }
+
+    #[test]
+    fn two_arms_turn_back_a_fold_as_predicted() {
+        // a towel two arms laid with an edge folded back (the page's
+        // choice for the fourth towel of the crumples measured)
+        let (_, cloth) = crumples().into_iter().find(|(n, _)| n == "towel3").unwrap();
+        let mut takes: Takes = Default::default();
+        let laid = two_arm_plan(&cloth, [&HOME[..], &HOME[..]], 2, &mut takes)
+            .unwrap()
+            .after
+            .unwrap();
+        CLOTH.with(|c| c.borrow_mut().cloth = laid.clone());
+        let plan = call(json!({"cmd": "cloth_flip", "q": HOME, "q2": HOME}));
+        assert!(plan.get("error").is_none(), "{plan}");
+        let (before, predicted) = (
+            plan["before"].as_f64().unwrap(),
+            plan["predicted"].as_f64().unwrap(),
+        );
+        assert_eq!(before, laid.coverage());
+        assert!(predicted > before + 0.05, "{before} -> {predicted}");
         let mut to = 0;
         while cloth_script_to(to) > 0 {
             to += 2;
@@ -3954,7 +4087,10 @@ mod tests {
         for pads in [true] {
             AIR_PADS.set(pads);
             let mut takes: Takes = Default::default();
-            let way = std::env::var("WAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let way = std::env::var("WAY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             let p = two_arm_plan(&cloth, q, way, &mut takes).unwrap();
             let mut c = cloth.clone();
             c.release();
@@ -4242,7 +4378,8 @@ mod tests {
                 if tried[best] < now + 0.01 {
                     break;
                 }
-                let plan = call(json!({"cmd": "cloth_plan", "kind": "spread", "index": best, "q": HOME}));
+                let plan =
+                    call(json!({"cmd": "cloth_plan", "kind": "spread", "index": best, "q": HOME}));
                 if plan.get("error").is_some() {
                     if std::env::var("DEBUG").is_ok() {
                         eprintln!("SPREAD plan: {plan}");
@@ -4301,12 +4438,57 @@ mod tests {
                             break;
                         }
                     }
-                    let Some(p) = plans.into_iter().max_by(|a, b| score(a).total_cmp(&score(b)))
+                    let Some(p) = plans
+                        .into_iter()
+                        .max_by(|a, b| score(a).total_cmp(&score(b)))
                     else {
                         continue;
                     };
                     if p.gap <= 0.0 || p.limit_use > 1.0 + 1e-6 || p.settled <= before {
                         println!("{}", json!({"name": name, "refused": true}));
+                        continue;
+                    }
+                    if std::env::var("FLIP").is_ok() {
+                        // the fold turned back, planned on the cloth as it
+                        // then lies (each cell's own) and played on it
+                        let flip = |seen: &Cloth, real: &Cloth| -> Value {
+                            match two_arm_flip(seen, real, q) {
+                                Ok((f, got)) => json!({"settled": f.settled, "got": got,
+                                    "gap": f.gap, "s": f.script.duration()}),
+                                Err(e) => json!({"error": e}),
+                            }
+                        };
+                        let a = p.after.clone().unwrap();
+                        let held: Vec<Value> = HELD_OUT
+                            .iter()
+                            .map(|&(f, off)| {
+                                match two_arm_replay(
+                                    &cloth,
+                                    q,
+                                    p.way,
+                                    p.fresh_take,
+                                    &mut takes,
+                                    f,
+                                    off,
+                                )
+                                .ok()
+                                .and_then(|r| r.after)
+                                {
+                                    Some(h) => {
+                                        // seen as it lies, the table's friction not known
+                                        let mut seen = h.clone();
+                                        seen.friction = cloth.friction;
+                                        json!({"lay": h.coverage(), "flip": flip(&seen, &h)})
+                                    }
+                                    None => json!(null),
+                                }
+                            })
+                            .collect();
+                        println!(
+                            "{}",
+                            json!({"name": name, "before": before, "way": p.way,
+                                "lay": a.coverage(), "flip": flip(&a, &a), "held": held})
+                        );
                         continue;
                     }
                     let nominal = spread(p.after.as_ref().unwrap());

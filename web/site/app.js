@@ -1288,6 +1288,34 @@ const modes = {};
         ['arms', `arm ${r.first} lifts first${r.turned ? ', hands turned' : ''}; ${cm(r.arm_gap)} apart at the closest (collision capsules)`],
         ['move', `${r.duration_s.toFixed(1)} s, three catches: highest point, lowest point, the corner beside it`],
       ]);
+      // then, where an edge lies folded back over it, turn that back
+      statusEl.textContent = 'looking ahead: turning back a fold…';
+      await nextFrame();
+      let f = null;
+      try {
+        f = call({ cmd: 'cloth_flip', q: arm.q, q2: arm2.q });
+      } catch (err) {
+        log(`fold: ${err.message}`, '');
+      }
+      if (f) {
+        log(`fold: an edge lies folded back; predicted ${pct(f.before)} → ${pct(f.predicted)} turned back`, 'ok');
+        scripted = true;
+        await play(f.segments);
+        while (scripted && wasm.cloth_script_to(2 ** 30) > 0);
+        scripted = false;
+        show();
+        statusEl.textContent = 'settling…';
+        await settle();
+        const s2 = call({ cmd: 'cloth_state' });
+        stats([
+          ['action', 'spread with two arms, then turn the fold back'],
+          ['predicted', `${pct(r.before)} → ${pct(r.predicted)}; the fold turned back ${pct(f.before)} → ${pct(f.predicted)}`],
+          ['got', `${pct(s2.coverage)} of its flat area`],
+          ...(band ? [['if the cell is off', `${band} (before the fold was turned back)`]] : []),
+          ['fold', `each hand slides a finger under the edge lying folded back and carries it over the fold, ${f.duration_s.toFixed(1)} s; ${cm(f.arm_gap)} apart at the closest`],
+        ]);
+      }
+      statusEl.textContent = '';
     } catch (err) {
       scripted = false;
       log(err.message, 'bad');
