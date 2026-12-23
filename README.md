@@ -244,11 +244,12 @@ on the capture machine than the page reports, so that part says only "sped up".<
   worst of the four 73.6% → 71.5%): the best of more ways is luckier on
   the cloth it was chosen on, not better. Spreading with one arm after
   the lay (the page's "flat" button, each pull chosen on the cloth as it
-  then lies) does nothing for them either: of the 12–13 pulls offered
-  on each of napkin0, napkin3, scarf2, scarf3 and towel7 and their held-
-  out cells, every one but two is predicted to leave less flat, most by
-  20–40 points, since the jaws close on every layer of a fold and drag
-  the light cloth whole (`probe_spread_after_two`).
+  then lies) does little for them either: on napkin0, napkin3, scarf2,
+  scarf3 and towel7 and their held-out cells (25 cloths), the best of
+  the 12–13 pulls offered is predicted to help once (scarf2, 80% → 84%,
+  and it got that); on the rest even the best leaves it less flat, most
+  by 20–40 points, since the jaws close on every layer of a fold and
+  drag the light cloth whole (`probe_spread_after_two`).
 
   **In air, at real fabric weights.** The page's cloths weighed what
   their bending had been tuned at, 500–900 g/m², and fell as if in a
