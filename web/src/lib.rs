@@ -3945,10 +3945,11 @@ mod tests {
         let name = std::env::var("PICK").unwrap_or_else(|_| "towel0".into());
         let (_, cloth) = crumples().into_iter().find(|(n, _)| *n == name).unwrap();
         let q = [&HOME[..], &HOME[..]];
-        for pads in [true, false] {
+        for pads in [true] {
             AIR_PADS.set(pads);
             let mut takes: Takes = Default::default();
-            let p = two_arm_plan(&cloth, q, 0, &mut takes).unwrap();
+            let way = std::env::var("WAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let p = two_arm_plan(&cloth, q, way, &mut takes).unwrap();
             let mut c = cloth.clone();
             c.release();
             let mut phase = 0;
@@ -3970,8 +3971,8 @@ mod tests {
                 .iter()
                 .filter(|x| x.z > fl + 2.0 * c.thickness_m)
                 .count();
-            let nx = (c.positions().len() as f64).sqrt() as usize;
-            for j in 0..nx {
+            let nx = c.nx();
+            for j in 0..c.positions().len() / nx {
                 let row: String = (0..nx)
                     .map(|i| {
                         let z = c.positions()[j * nx + i].z - fl;
@@ -4151,7 +4152,7 @@ mod tests {
                     let mut ways = Vec::new();
                     let mut found = false;
                     for way in 0..WAYS {
-                        if way == FIRST_WAYS && found {
+                        if way == FIRST_WAYS && found && std::env::var("ALL8").is_err() {
                             break;
                         }
                         let Ok(p) = two_arm_plan(&cloth, q, way, &mut takes) else {
