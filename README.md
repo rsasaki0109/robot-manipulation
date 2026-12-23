@@ -314,8 +314,8 @@ on the capture machine than the page reports, so that part says only "sped up".<
   first and not kept: drawing a scarf out by its two ends, which narrows
   it (80% → 84% on scarf2, 80% → 78% on scarf3), and other ways to let
   go of a long edge (3 or 10 cm up, 6 or 0 cm out, the hands 2 or 4 cm
-  further apart: on the scarves that took them, 0.81–0.86 by the best
-  way each against 0.86).
+  further apart: the four scarves by the best way each 81–86% on
+  average against 86%).
 
   **In air, at real fabric weights.** The page's cloths weighed what
   their bending had been tuned at, 500–900 g/m², and fell as if in a
