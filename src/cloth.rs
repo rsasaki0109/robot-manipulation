@@ -1110,6 +1110,11 @@ pub struct TwoHandScript {
     /// particle alone.
     #[serde(default)]
     pub jaws: Vec<(usize, usize, [DVec3; 2])>,
+    /// `(frame, hand)`: a hand closing at that frame on the free edge of
+    /// the top layer alone, a finger slid under it, whether or not its
+    /// jaws are given ([`Cloth::flip_fold`]).
+    #[serde(default)]
+    pub edge: Vec<(usize, usize)>,
 }
 
 impl TwoHandScript {
@@ -1121,7 +1126,9 @@ impl TwoHandScript {
                 HandEvent::Grasp { hand, particle } => {
                     // the fingertips where the last frame left them
                     let tip = self.tips[frame.saturating_sub(1).min(self.tips.len() - 1)][hand];
-                    match self.jaws.iter().find(|j| j.0 == frame && j.1 == hand) {
+                    let jaws = self.jaws.iter().find(|j| j.0 == frame && j.1 == hand);
+                    let jaws = jaws.filter(|_| !self.edge.contains(&(frame, hand)));
+                    match jaws {
                         Some(&(_, _, [closing, pointing])) => {
                             cloth.grasp_patch_at(hand, particle, tip, closing, pointing);
                         }
@@ -1360,6 +1367,7 @@ impl Cloth {
                 phases: Vec::new(),
                 frame_dt: Vec::new(),
                 jaws: Vec::new(),
+                edge: Vec::new(),
             },
             tips,
             min_secs,
@@ -1447,6 +1455,170 @@ impl Cloth {
             }
         }
         best.map(|r| (r.script, r.cloth))
+    }
+
+    /// Turns back a fold along an edge, with two hands: finds the edge
+    /// lying folded back over the cloth (its particles on top of another
+    /// layer, nearer the opposite edge than the flat cloth has them), each
+    /// hand slides a finger under that free edge at a point of it (the
+    /// most folded, and the most folded at least a quarter of a metre or
+    /// half the edge away), and both carry the edge over the fold in a
+    /// half circle to where the flat cloth has it, beyond the opposite
+    /// edge as it lies, and let go just above the table.
+    ///
+    /// Gripper 0 takes the point on the `side` of x (the other, where
+    /// `swap`). Returns the script
+    /// and the cloth as it leaves it, or `None` if no edge lies folded
+    /// back by 3 cm or more, or a place does not fit `keep`.
+    #[must_use]
+    pub fn flip_fold(
+        &self,
+        keep: impl Fn(DVec3) -> bool,
+        tips: [DVec3; 2],
+        side: f64,
+        min_secs: &dyn Fn([DVec3; 2], [DVec3; 2]) -> f64,
+        swap: bool,
+    ) -> Option<(TwoHandScript, Cloth)> {
+        const FOLDED_M: f64 = 0.03;
+        let (nx, ny) = (self.nx, self.ny);
+        let top = |k: usize| self.positions[k].z > self.ground_z + self.thickness_m;
+        // each edge as (edge particle, opposite particle) pairs, and how
+        // far apart the flat cloth has them
+        let edges: [(Vec<(usize, usize)>, f64); 4] = [
+            (
+                (0..ny)
+                    .map(|j| (self.index(0, j), self.index(nx - 1, j)))
+                    .collect(),
+                (nx - 1) as f64,
+            ),
+            (
+                (0..ny)
+                    .map(|j| (self.index(nx - 1, j), self.index(0, j)))
+                    .collect(),
+                (nx - 1) as f64,
+            ),
+            (
+                (0..nx)
+                    .map(|i| (self.index(i, 0), self.index(i, ny - 1)))
+                    .collect(),
+                (ny - 1) as f64,
+            ),
+            (
+                (0..nx)
+                    .map(|i| (self.index(i, ny - 1), self.index(i, 0)))
+                    .collect(),
+                (ny - 1) as f64,
+            ),
+        ];
+        let folded = |e: usize, o: usize, w: f64| {
+            let d = (self.positions[e] - self.positions[o]).truncate().length();
+            if top(e) && w - d >= FOLDED_M {
+                w - d
+            } else {
+                0.0
+            }
+        };
+        let (pairs, w) = edges
+            .into_iter()
+            .map(|(p, n)| (p, n * self.spacing))
+            .max_by(|a, b| {
+                let sum = |(p, w): &(Vec<(usize, usize)>, f64)| {
+                    p.iter().map(|&(e, o)| folded(e, o, *w)).sum::<f64>()
+                };
+                sum(a).total_cmp(&sum(b))
+            })?;
+        let score: Vec<f64> = pairs.iter().map(|&(e, o)| folded(e, o, w)).collect();
+        let first = (0..pairs.len()).max_by(|&a, &b| score[a].total_cmp(&score[b]))?;
+        if score[first] <= 0.0 {
+            return None;
+        }
+        let len = (pairs.len() - 1) as f64 * self.spacing;
+        let apart = ((0.25f64).min(0.5 * len) / self.spacing).round() as usize;
+        let second = (0..pairs.len())
+            .filter(|&k| k.abs_diff(first) >= apart)
+            .max_by(|&a, &b| {
+                score[a]
+                    .total_cmp(&score[b])
+                    .then(b.abs_diff(first).cmp(&a.abs_diff(first)).reverse())
+            })?;
+        // where each goes: across the opposite edge as it lies, as far
+        // from it as the flat cloth has the two
+        let floor = self.ground_z + 0.5 * self.thickness_m;
+        let to = |k: usize| -> Option<DVec3> {
+            let (e, o) = pairs[k];
+            let u = (self.positions[e] - self.positions[o])
+                .truncate()
+                .try_normalize()?;
+            let p = self.positions[o].truncate() + u * w;
+            let p = DVec3::new(p.x, p.y, floor + 0.01);
+            keep(p).then_some(p)
+        };
+        let s0 = if side < 0.0 { -1.0 } else { 1.0 };
+        let mut pick = [first, second];
+        if ((self.positions[pairs[pick[0]].0].x - self.positions[pairs[pick[1]].0].x) * s0 < 0.0)
+            != swap
+        {
+            pick.swap(0, 1);
+        }
+        let parts = pick.map(|k| pairs[k].0);
+        let places = [to(pick[0])?, to(pick[1])?];
+        let mut r = Recorder {
+            cloth: self.clone(),
+            script: TwoHandScript {
+                fps: ROLLOUT_FPS,
+                tips: Vec::new(),
+                events: Vec::new(),
+                phases: Vec::new(),
+                frame_dt: Vec::new(),
+                jaws: Vec::new(),
+                edge: Vec::new(),
+            },
+            tips,
+            min_secs,
+        };
+        r.cloth.release();
+        r.phase("catch the folded edge");
+        let above = parts.map(|k| r.cloth.positions[k] + DVec3::Z * 0.08);
+        let secs = (0..2)
+            .map(|h| r.tips[h].distance(above[h]) / 0.3)
+            .fold(0.8, f64::max);
+        r.go(above, secs);
+        let from = r.tips;
+        let n = r.frames(r.paced(from, parts.map(|k| r.cloth.positions[k]), 0.8));
+        for i in 1..=n {
+            let s = ease(i as f64 / n as f64);
+            let t = [0, 1].map(|h| from[h].lerp(r.cloth.positions[parts[h]], s));
+            r.push(t);
+        }
+        for (h, &particle) in parts.iter().enumerate() {
+            r.script.edge.push((r.script.tips.len(), h));
+            r.event(HandEvent::Grasp { hand: h, particle });
+        }
+        // over the fold in a half circle, at the pace the arms can keep
+        r.phase("turn the fold over");
+        let start = r.tips;
+        let arc = |s: f64| -> [DVec3; 2] {
+            [0, 1].map(|h| {
+                let m = 0.5 * (start[h] + places[h]);
+                let rad = 0.5 * start[h].distance(places[h]);
+                let a = std::f64::consts::PI * s;
+                m + (start[h] - m) * a.cos() + DVec3::Z * ((rad + 0.02) * a.sin())
+            })
+        };
+        let secs = (0..24)
+            .map(|i| r.paced(arc(i as f64 / 24.0), arc((i + 1) as f64 / 24.0), 0.0))
+            .sum::<f64>()
+            .max(2.0);
+        let n = r.frames(secs);
+        for i in 1..=n {
+            r.push(arc(ease(i as f64 / n as f64)));
+        }
+        r.phase("let go");
+        r.event(HandEvent::Release { hand: 0 });
+        r.event(HandEvent::Release { hand: 1 });
+        let up = r.tips.map(|t| t + DVec3::Z * 0.08);
+        r.go(up, 0.8);
+        Some((r.script, r.cloth))
     }
 
     /// Steps 3 to 5 of [`Cloth::hang_and_lay`]: gripper 0 (from the `s0`

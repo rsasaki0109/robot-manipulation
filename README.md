@@ -235,6 +235,46 @@ on the capture machine than the page reports, so that part says only "sped up".<
   (worst 74% against 72%). The checks say how far
   to trust the plan, not which plan to trust.
 
+  **Tried for the weak scarves and napkins, and not kept.** Trying the
+  ways held up between the arms also where the best of the first four
+  leaves the cloth under 85% (or 90%) flat changes the choice on 3 of 19
+  (napkin0 73% → 95%, scarf3 71% → 85%, towel3 83% → 91%) and raises
+  what the page plans from 89.6% to 91.8%, but lowers what those plans
+  get on the four cells the checks never try from 84.2% to 82.9% (the
+  worst of the four 73.6% → 71.5%): the best of more ways is luckier on
+  the cloth it was chosen on, not better. Spreading with one arm after
+  the lay (the page's "flat" button, each pull chosen on the cloth as it
+  then lies) does little for them either: on napkin0, napkin3, scarf2,
+  scarf3 and towel7 and their held-out cells (25 cloths), the best of
+  the 12–13 pulls offered is predicted to help once (scarf2, 80% → 84%,
+  and it got that); on the rest even the best leaves it less flat, most
+  by 20–40 points, since the jaws close on every layer of a fold and
+  drag the light cloth whole (`probe_spread_after_two`).
+
+  **Turning a fold back with two arms.** What does help them: after the
+  lay, the page looks for an edge lying folded back over the cloth (its
+  particles on top of another layer, nearer the opposite edge than the
+  flat cloth has them, by 3 cm or more), and if there is one, each hand
+  slides a finger under that free edge (the most folded point of it, and
+  the most folded at least 25 cm or half the edge away), the two carry
+  it over the fold in a half circle to where the flat cloth has it, and
+  let go just above the table (`Cloth::flip_fold`; either arm taking
+  either point, the flatter of those that keep the arms 1 cm apart). It
+  is done only if predicted to leave the cloth at least a point flatter
+  (`FLIP_GAIN`). Of the 19 crumples it turned back 6 (scarf3 71% → 80%,
+  napkin0 73% → 80%, towel3 83% → 92%, towel5 90% → 94%, towel8 93% →
+  96%, towel9 92% → 95%): 89.6% → 91.3% flat on average, the towels
+  91.7% → 93.5%. On the four held-out cells, planned on each as it then
+  lies without knowing its table's friction and played with it, 84.2%
+  → 85.9% on average (the worst of the four 73.6% → 74.9%), and none of
+  the 76 cells less flat (`probe_spread_after_two` with `FLIP`). The
+  finger under the edge holds the top layer's edge alone (the particle
+  it slides under, `TwoHandScript::edge`), where the pads would close on
+  every layer: a nail or a flat finger under a free edge does that, but
+  it is not checked against a real gripper. A half-folded towel is
+  refused (either way round the arms would touch), and so are
+  napkin3's folds (its edge is 20 cm).
+
   **In air, at real fabric weights.** The page's cloths weighed what
   their bending had been tuned at, 500–900 g/m², and fell as if in a
   vacuum but for a damping that slowed them every way alike. They now
@@ -288,7 +328,8 @@ on the capture machine than the page reports, so that part says only "sped up".<
 | and layer friction from weight, rest by drift (below) | 18 of 22 (3 already flat; a towel refused, the arms 0–4 mm into each other every way) | 9 of 10 towels, 85% (5 of 9 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 56–86 s |
 | and the catches in the air with the pads | 17 of 22 (a napkin and that towel refused) | 9 of 10 towels, 80% (none ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 56–90 s |
 | and held up between the arms where no way keeps them apart (below) | 19 of 22 (none refused but 3 already flat) | 10 of 10 towels, 80% (none ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 56–90 s |
-| and the edge let go of 6 cm up, drawn 3 cm out (now, below) | 19 of 22 (none refused but 3 already flat) | 10 of 10 towels, 92% (8 of 10 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 62–92 s |
+| and the edge let go of 6 cm up, drawn 3 cm out (below) | 19 of 22 (none refused but 3 already flat) | 10 of 10 towels, 92% (8 of 10 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 62–92 s |
+| and a fold turned back where it is predicted to help (now, below) | 19 of 22 (none refused but 3 already flat; 6 folds turned back) | 10 of 10 towels, 93.5% (9 of 10 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 62–92 s, and 14–26 s to turn a fold back |
 
   **Pads in the air, too.** The hands caught a hanging cloth by one
   point; now they close their pads on it there too, holding what lies
