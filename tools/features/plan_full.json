@@ -1,13 +1,14 @@
 [
  {"kind":"still","img":"two/f_0380.jpg","secs":2.5,"title":"robot-manipulation","sub":"A Rust planner for the Franka Panda, live in your browser","out":"title.mp4"},
- {"kind":"clip","scene":"plan","parts":[[1,98,1,"Motion planning in the browser","Rust compiled to WebAssembly: no ROS, no server. Every edge collision-certified."]]},
- {"kind":"clip","scene":"pick","parts":[[1,229,1,"Pick and place","Grasps sampled on the object's surface, each certified by IK and collision checks"]]},
- {"kind":"clip","scene":"active","parts":[[1,417,1.5,"Active manipulation","Probes for the hidden heavy end, then grasps where the bar will balance"]]},
- {"kind":"clip","scene":"crumple","parts":[[1,316,1.5,"Deformable objects","An XPBD cloth simulated live: in air, at real fabric weights, friction, self-contact"]]},
+ {"kind":"clip","scene":"plan","parts":[[1,118,1,"Motion planning in the browser","Rust compiled to WebAssembly: no ROS, no server. Every edge collision-certified."]]},
+ {"kind":"clip","scene":"pick","parts":[[1,360,2,"Pick and place at a real cell's pace","Grasps sampled on the object's surface, each certified by IK and collision checks"]]},
+ {"kind":"clip","scene":"active","parts":[[1,400,1.5,"Active manipulation","Probes for the hidden heavy end, then grasps where the bar will balance"]]},
+ {"kind":"clip","scene":"crumple","parts":[[1,290,1.5,"Deformable objects","An XPBD cloth simulated live: in air, at real fabric weights, friction, self-contact"]]},
  {"kind":"clip","scene":"two","parts":[
-   [1,21,8,"Looks ahead before it moves","The whole two-arm move is simulated first, either arm lifting first, in two workers","sped up"],
-   [21,290,4,"Two arms at a real cell's pace","Joints at 50% of top speed, fingertips at most 0.25 m/s, arms still while a gripper closes"],
-   [290,547,4,"Each catch follows the swinging cloth","Lowest point, then the corner beside it: held up as a curtain, laid like a tablecloth"],
-   [547,572,1,"Checked against what the cell does not know","Same plan on 4 cells it might be (friction x0.5 / x1.5, cloth 1 cm off): 63-84% flat"]]},
+   [1,27,8,"Looks ahead before it moves","The whole two-arm move is simulated first, either arm lifting first, in two workers","sped up"],
+   [27,185,4,"Two arms at a real cell's pace","Joints at 50% of top speed, fingertips at most 0.25 m/s, arms still while a gripper closes"],
+   [185,414,4,"The pads catch the swinging cloth","Lowest point, then the corner beside it: held up as a curtain"],
+   [414,597,4,"Laid like a tablecloth","The edge drawn out and let go of 6 cm up, so it falls flat"],
+   [597,620,1,"Checked against what the cell does not know","Predicted 95%, got 95%; 71-96% if friction is x0.5 / x1.5 or the cloth 1 cm off"]]},
  {"kind":"still","img":"end.jpg","secs":3,"title":"Try it in your browser","sub":"rsasaki0109.github.io/robot-manipulation","out":"end.mp4"}
 ]
