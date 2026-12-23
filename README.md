@@ -275,6 +275,29 @@ on the capture machine than the page reports, so that part says only "sped up".<
   refused (either way round the arms would touch), and so are
   napkin3's folds (its edge is 20 cm).
 
+  **Looking again.** A cell that looks at the cloth once the arms are
+  done can spread it again from how it then lies. The page does that,
+  once, where the cloth lies under 90% flat: the whole look-ahead again
+  (and the fold, after), on the cloth as it then is. On the 19 crumples
+  it spreads 3 again (napkin3 78% → 86%, towel7 85% → 95%, napkin0 80%
+  → 84%): 91.3% → 92.5% flat on average, the towels 93.5% → 94.5%, every
+  towel at least 90%. It matters most where the cell is not as planned:
+  on the four held-out cells, the second spread planned on each cloth as
+  it then lies, the table's friction not known, and played with it, 23
+  of the 76 were spread again, 22 left flatter and one less (scarf0, 74%
+  → 73%); on average 85.9% → 89.0%, the worst of the four 74.9% → 80.4%
+  (`probe_retry`; towel1 at friction ×0.7 35% → 50%, ribbon1 1 cm off
+  58% → 93% and 43% → 92%). Where it still lies under 90%, no way of
+  spreading it is predicted to leave it flatter (scarf2 and scarf3 80%,
+  towel8 at 1 cm off 78%).
+
+  Measuring it found a take the arms could only play at a crawl: a
+  scarf held up between the arms, one frame of it paced at 2·10¹⁴ s (the
+  retiming at a standstill), which the simulation would never get
+  through, in a planning worker as here. A take paced over 4 times as
+  long as the cloth's own (as played, 1.3 to 1.7 times) is now refused
+  (`MAX_PACED`).
+
   **In air, at real fabric weights.** The page's cloths weighed what
   their bending had been tuned at, 500–900 g/m², and fell as if in a
   vacuum but for a damping that slowed them every way alike. They now
@@ -329,7 +352,8 @@ on the capture machine than the page reports, so that part says only "sped up".<
 | and the catches in the air with the pads | 17 of 22 (a napkin and that towel refused) | 9 of 10 towels, 80% (none ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 56–90 s |
 | and held up between the arms where no way keeps them apart (below) | 19 of 22 (none refused but 3 already flat) | 10 of 10 towels, 80% (none ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 56–90 s |
 | and the edge let go of 6 cm up, drawn 3 cm out (below) | 19 of 22 (none refused but 3 already flat) | 10 of 10 towels, 92% (8 of 10 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 62–92 s |
-| and a fold turned back where it is predicted to help (now, below) | 19 of 22 (none refused but 3 already flat; 6 folds turned back) | 10 of 10 towels, 93.5% (9 of 10 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 62–92 s, and 14–26 s to turn a fold back |
+| and a fold turned back where it is predicted to help (below) | 19 of 22 (none refused but 3 already flat; 6 folds turned back) | 10 of 10 towels, 93.5% (9 of 10 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 62–92 s, and 14–26 s to turn a fold back |
+| and spread again, once, from how it lies where under 90% flat (now, below) | 19 of 22 (none refused but 3 already flat; 3 spread again) | 10 of 10 towels, 94.5% (10 of 10 ≥ 90%) | ≤ 100% of the cell's | ≤ 1 cm | 62–92 s, twice that where spread again |
 
   **Pads in the air, too.** The hands caught a hanging cloth by one
   point; now they close their pads on it there too, holding what lies
