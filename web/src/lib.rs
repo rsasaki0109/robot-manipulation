@@ -625,8 +625,15 @@ fn plan_hand(req: &Value) -> Res<Value> {
                 .find(|&t| b.q_at(t).is_some_and(|qb| p.agent_clearance(&qb, t) <= 0.0));
             json!({ "duration_s": b.end_t_s(), "hits_hand_at_s": hit })
         });
+    // why the route around the hand was not taken, where it was not
+    let around = d
+        .proposer_failures
+        .iter()
+        .find(|f| f.proposer == "forecast_detour")
+        .map(|f| f.error.clone());
     let info = json!({
         "proposer": sel.candidate.proposer,
+        "around_failed": around,
         "duration_s": traj.end_t_s(),
         "wait_s": traj.wait_time_s(),
         "closest_m": finite(closest),
@@ -3774,6 +3781,17 @@ mod tests {
             r["q"].as_array().unwrap().len(),
             r["hand"].as_array().unwrap().len()
         );
+        // it goes around the hand, not waiting for it, however long it stays
+        for leave in [1.0, 4.0] {
+            let r = call(
+                json!({"cmd": "plan_hand", "start": HOME, "goal": goal, "boxes": [],
+                "hand": {"pos": at, "leave_s": leave, "radius": 0.06}}),
+            );
+            let info = &r["info"];
+            assert_eq!(info["proposer"], "forecast_detour", "{info}");
+            assert!(info["wait_s"].as_f64().unwrap() < 1e-9, "{info}");
+            assert!(info["closest_m"].as_f64().unwrap() > 0.0, "{info}");
+        }
     }
 
     #[test]

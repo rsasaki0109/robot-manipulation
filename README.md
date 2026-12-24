@@ -5,7 +5,7 @@
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/hero.png">
     <img src="docs/hero.gif" alt="Two 6-DOF arms share a workspace with a resting hand that is forecast to withdraw at t = 2 s. The classical direct sweep stops in front of the hand, waits 1.8 s and arrives at 3.00 s; the learned via-point route swings under the hand's forecast, certifies, and arrives at 1.40 s" width="900">
   </picture>
-  <br><sub>Rendered with the <a href="https://github.com/rsasaki0109/RobotNativeEngine">Robot Native Engine</a> wgpu renderer from the planned trajectories of <code>examples/arm_shared_workspace.rs</code>. The arm is drawn as its collision model; the learned route keeps at least 0.21 m from the hand.</sub>
+  <br><sub>Rendered with the <a href="https://github.com/rsasaki0109/RobotNativeEngine">Robot Native Engine</a> wgpu renderer from the planned trajectories of <code>examples/arm_shared_workspace.rs</code>. The arm is drawn as its collision model; the learned route keeps at least 0.21 m from the hand. Rendered before <code>ForecastDetourProposer</code>: the example now selects that classical route around where the hand will be, arriving at 1.10 s.</sub>
 </p>
 
 Arm motion and grasp planning around a world that keeps moving, with learned
@@ -36,7 +36,9 @@ plans against the person's forecast instead:
 - `time_scale_path`: path-velocity decomposition. Any geometric joint path is
   retimed by a search over (path position, time), so the arm slows, waits and
   resumes around the predicted motion. Every motion proposer reuses it.
-- Motion proposers `DirectJointProposer`, `RrtConnectProposer` and
+- Motion proposers `DirectJointProposer`, `RrtConnectProposer`,
+  `ForecastDetourProposer` (RRT-Connect around where forecast agents will
+  be over the next few seconds, retimed against the forecast itself) and
   `LearnedViaPointProposer`, gated by `MotionCertifier`.
 - Grasps: `AntipodalGraspSampler`, `AntipodalQualityCritic`,
   `LearnedGraspScorer` and `ReachabilityCertifier`, which certifies the
@@ -87,7 +89,8 @@ on the capture machine than the page reports, so that part says only "sped up".<
   `default_motion_pipeline` in the page. With *A hand in the way* a hand
   rests where you drag it and withdraws after the time you set; the
   planner is given that forecast, and the arm, at a real cell's joint
-  speeds, is timed around it (it waits only as long as it must). The same
+  speeds, goes around where the hand will be or waits for it, whichever
+  arrives first (`ForecastDetourProposer` against the straight path). The same
   query planned blind to the hand is played against it, and the page
   says when it would have hit. *Benchmark* plans 100 random
   queries (start and goal clear of the scene as it stands, obstacles you

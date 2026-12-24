@@ -1,13 +1,16 @@
 //! Motion proposers, critics and the motion certifier.
 
+use std::sync::Arc;
+
+use glam::DVec3;
 use robot_foresight::{
-    Certificate, Certifier, Critic, ForesightError, InferenceModel, ProposalContext, Proposer,
-    Provenance, SplitMix64,
+    Certificate, Certifier, Critic, ForecastSet, ForesightError, InferenceModel, ProposalContext,
+    Proposer, Provenance, SplitMix64,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::timing::time_scale_clear_path;
-use crate::{time_scale_path, JointTrajectory, MotionProblem, TimeScaling};
+use crate::{time_scale_path, JointTrajectory, MotionProblem, Sphere, TimeScaling};
 
 /// Classical proposer: the straight joint-space path, retimed around the
 /// forecast.
@@ -345,6 +348,108 @@ impl Proposer<MotionProblem, JointTrajectory> for DetourProposer {
     }
 }
 
+/// RRT-Connect around where predicted agents will be: each agent's
+/// forecast positions over the next `window_s` (every 0.05 s, every mode;
+/// half or a quarter as far ahead where they would reach the start or the
+/// goal) become static spheres, grown by the agent's uncertainty and
+/// `margin_m`, and the path found among them is retimed against the
+/// forecast itself. Where the straight path waits for a hand to leave,
+/// this one goes around it; the pipeline keeps whichever arrives first.
+/// Proposes nothing without agents, or when the straight path already
+/// keeps clear of them.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForecastDetourProposer {
+    /// The search.
+    pub rrt: RrtConnectProposer,
+    /// How far ahead (s) agents' positions are kept clear of.
+    pub window_s: f64,
+    /// Clearance (m) kept from them beyond their radius and 3 sigma.
+    pub margin_m: f64,
+}
+
+impl Default for ForecastDetourProposer {
+    fn default() -> Self {
+        Self {
+            rrt: RrtConnectProposer::default(),
+            window_s: 4.0,
+            margin_m: 0.02,
+        }
+    }
+}
+
+impl ForecastDetourProposer {
+    /// `p` without its forecast, the agents' places over the next
+    /// `window_s` added to its scene as spheres.
+    fn occupied(&self, p: &MotionProblem, window_s: f64) -> MotionProblem {
+        let mut scene = (*p.scene).clone();
+        let f = &p.forecast;
+        let end = p.start_t_s + window_s.min(f.horizon_s.max(0.0));
+        for a in &f.agents {
+            for mode in &a.modes {
+                let mut last: Option<DVec3> = None;
+                let mut t = p.start_t_s;
+                while t <= end + 1e-9 {
+                    if let Some(c) = mode.position_at(t) {
+                        if last.is_none_or(|l| l.distance(c) > 0.01) {
+                            let radius_m =
+                                a.radius_m + 3.0 * a.sigma_at(f.created_at_s, t) + self.margin_m;
+                            scene.spheres.push(Sphere {
+                                center_m: c,
+                                radius_m,
+                            });
+                            last = Some(c);
+                        }
+                    }
+                    t += 0.05;
+                }
+            }
+        }
+        MotionProblem {
+            scene: Arc::new(scene),
+            forecast: Arc::new(ForecastSet::empty(f.created_at_s)),
+            ..p.clone()
+        }
+    }
+}
+
+impl Proposer<MotionProblem, JointTrajectory> for ForecastDetourProposer {
+    fn name(&self) -> &str {
+        "forecast_detour"
+    }
+    fn provenance(&self) -> Provenance {
+        self.rrt.provenance()
+    }
+    fn propose(
+        &self,
+        p: &MotionProblem,
+        ctx: &mut ProposalContext,
+    ) -> Result<Vec<JointTrajectory>, ForesightError> {
+        p.validate()?;
+        if p.forecast.agents.is_empty() {
+            return Err(ForesightError::NoSolution("no agents to go around".into()));
+        }
+        // where an agent will reach the start or the goal within the
+        // window, look less far ahead (the retiming still sees it all)
+        let Some(around) = [1.0, 0.5, 0.25].iter().find_map(|k| {
+            let around = self.occupied(p, k * self.window_s);
+            (around.static_clearance(&p.start_q) > 0.0 && around.static_clearance(&p.goal_q) > 0.0)
+                .then_some(around)
+        }) else {
+            return Err(ForesightError::NoSolution(
+                "the start or the goal is where an agent will soon be".into(),
+            ));
+        };
+        let Some(path) = self.rrt.detour(&around, &mut ctx.rng)? else {
+            return Err(ForesightError::NoSolution(
+                "the straight path keeps clear of the agents: left to direct_joint".into(),
+            ));
+        };
+        // clear of the scene (a subset of `around`'s): only the forecast
+        // is left to time it against
+        Ok(vec![time_scale_clear_path(p, &path, &self.rrt.scaling)?])
+    }
+}
+
 /// Learned proposer: a motion prior predicts a via configuration; the path
 /// start -> via -> goal is retimed around the forecast.
 ///
@@ -402,7 +507,7 @@ impl<M: InferenceModel> Proposer<MotionProblem, JointTrajectory> for LearnedViaP
             .iter()
             .filter_map(|a| a.modes.first().and_then(|m| m.position_at(p.start_t_s)))
             .min_by(|x, y| x.distance(base).total_cmp(&y.distance(base)))
-            .map_or(glam::DVec3::splat(10.0), |x| x - base);
+            .map_or(DVec3::splat(10.0), |x| x - base);
         let input: Vec<f32> = p
             .start_q
             .iter()
