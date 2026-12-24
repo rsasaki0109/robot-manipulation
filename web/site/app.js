@@ -443,6 +443,7 @@ const modes = {};
   let seed = 1;
   let ghostQ = null;
   let pathLine = null;
+  let benchLines = null; // the paths of the last in-page benchmark
 
   const goal = new THREE.Group();
   {
@@ -467,6 +468,7 @@ const modes = {};
 
   function loadScene(name) {
     for (const m of meshes) group.remove(m);
+    if (benchLines) { group.remove(benchLines); benchLines = null; }
     select(null);
     const s = INIT.scenes.find((x) => x.name === name);
     meshes = s.boxes.map((b) => boxMesh(b, isTable(b) ? tableMat : obstacleMat, !isTable(b)));
@@ -523,6 +525,7 @@ const modes = {};
       const r = call({ cmd: 'plan', start: arm.q, goal: goalQ, boxes: boxes(), seed: seed++ });
       const ms = performance.now() - t0;
       if (pathLine) group.remove(pathLine);
+      if (benchLines) { group.remove(benchLines); benchLines = null; }
       pathLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints(r.tool_path.map(v3)),
         new THREE.LineBasicMaterial({ color: 0x58a6ff }));
       group.add(pathLine);
@@ -548,6 +551,91 @@ const modes = {};
     planTo(ghostQ);
   };
   $('home').onclick = () => planTo(HOME);
+
+  // In-page benchmark: random free start/goal pairs in the scene as it is,
+  // each planned by the library's default pipeline (only that call timed),
+  // then every path checked apart from the planner, every 0.01 rad.
+  $('bench').onclick = async () => {
+    const N = 100;
+    setBusy(true);
+    if (benchLines) group.remove(benchLines);
+    if (pathLine) { group.remove(pathLine); pathLine = null; }
+    benchLines = new THREE.Group();
+    group.add(benchLines);
+    const scene = boxes();
+    const runs = [];
+    let failed = 0;
+    let least = Infinity;
+    let measured = 0;
+    const base = Math.floor(Math.random() * 1e9);
+    for (let i = 0; i < N; i++) {
+      try {
+        const pair = call({ cmd: 'bench_pair', boxes: scene, seed: base + 2 * i });
+        const t0 = performance.now();
+        const r = call({ cmd: 'bench_plan', start: pair.start, goal: pair.goal, boxes: scene, seed: base + 2 * i + 1 });
+        const ms = performance.now() - t0;
+        const c = call({ cmd: 'path_clearance', waypoints: r.waypoints, boxes: scene });
+        least = Math.min(least, c.clearance_m);
+        measured += c.measured;
+        const rrt = r.proposer !== 'direct_joint';
+        runs.push({ ms, rrt });
+        benchLines.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(c.tool_path.map(v3)),
+          new THREE.LineBasicMaterial({ color: rrt ? 0xf0883e : 0x58a6ff, transparent: true, opacity: 0.45 })));
+      } catch (err) {
+        failed++;
+      }
+      if (i % 5 === 4) {
+        statusEl.textContent = `benchmark: ${i + 1} / ${N}`;
+        await nextFrame();
+      }
+    }
+    statusEl.textContent = '';
+    const q = (xs, p) => {
+      if (!xs.length) return NaN;
+      const s = [...xs].sort((a, b) => a - b);
+      return s[Math.min(s.length - 1, Math.floor(p * s.length))];
+    };
+    const all = runs.map((r) => r.ms);
+    const blocked = runs.filter((r) => r.rrt).map((r) => r.ms);
+    const f = (x) => (Number.isFinite(x) ? `${x.toFixed(1)} ms` : '–');
+    stats([
+      ['solved', `${runs.length} / ${N}`],
+      ['median · p95', `${f(q(all, 0.5))} · ${f(q(all, 0.95))}`],
+      ['straight path blocked', `${blocked.length} queries: median ${f(q(blocked, 0.5))}`],
+      ['least clearance', runs.length ? `${(1000 * least).toFixed(2)} mm over ${measured.toLocaleString()} poses` : '–'],
+      ['verdict', runs.length && least > 0 ? 'every path collision-free' : (runs.length ? 'a path touches!' : '–')],
+      ['MoveIt 2 (native)', 'median ~12 ms · p95 26–31 ms; this page runs WebAssembly'],
+    ]);
+    plotBench(runs);
+    log(`benchmark: ${runs.length}/${N} solved, median ${f(q(all, 0.5))}, least clearance ${(1000 * least).toFixed(2)} mm`,
+      runs.length && least > 0 ? 'ok' : 'bad');
+    if (failed) log(`${failed} queries without a path`, 'bad');
+    setBusy(false);
+  };
+
+  // planning times as a dot strip on a log axis, the median marked
+  function plotBench(runs) {
+    const el = $('benchplot');
+    el.hidden = !runs.length;
+    if (!runs.length) return;
+    const W = 300, H = 56, L = 14, R = 22;
+    const lo = 0.1, hi = 100;
+    const x = (ms) => L + (W - L - R) * (Math.log10(Math.min(hi, Math.max(lo, ms))) - Math.log10(lo)) / (Math.log10(hi) - Math.log10(lo));
+    const med = [...runs.map((r) => r.ms)].sort((a, b) => a - b)[Math.floor(runs.length / 2)];
+    let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="planning time of each query, log scale">`;
+    svg += `<line class="ax" x1="${L}" x2="${W - R}" y1="34" y2="34"/>`;
+    for (const t of [0.1, 1, 10, 100]) {
+      svg += `<line class="ax" x1="${x(t)}" x2="${x(t)}" y1="31" y2="37"/><text x="${x(t)}" y="50" text-anchor="middle">${t < 1 ? t : t.toFixed(0)}${t === 100 ? ' ms' : ''}</text>`;
+    }
+    runs.forEach((r, i) => {
+      const y = 12 + (i * 7919 % 17);
+      svg += `<circle class="dot${r.rrt ? ' rrt' : ''}" cx="${x(r.ms).toFixed(1)}" cy="${y}" r="2.6"><title>${r.ms.toFixed(2)} ms${r.rrt ? ' (RRT-Connect)' : ' (straight)'}</title></circle>`;
+    });
+    svg += `<line class="med" x1="${x(med)}" x2="${x(med)}" y1="6" y2="34"><title>median ${med.toFixed(2)} ms</title></line>`;
+    svg += '</svg>';
+    el.innerHTML = svg + '<div class="key"><span><i style="background:var(--blue)"></i>straight path</span>'
+      + '<span><i style="background:var(--orange)"></i>RRT-Connect + shortcuts</span><span>| median</span></div>';
+  }
   $('randgoal').onclick = () => {
     for (let k = 0; k < 40; k++) {
       goal.position.set(0.3 + 0.45 * Math.random(), -0.5 + Math.random(), 0.05 + 0.6 * Math.random());

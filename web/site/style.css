@@ -59,3 +59,11 @@ footer a { color: var(--blue); }
   #panel { width: 100%; height: 46%; border-right: none; border-top: 1px solid var(--line); }
   #view { height: 54%; }
 }
+#benchplot { font-size: 11px; color: var(--muted); }
+#benchplot svg { display: block; width: 100%; height: auto; }
+#benchplot .dot { fill: var(--blue); } #benchplot .dot.rrt { fill: var(--orange); }
+#benchplot .med { stroke: var(--fg); stroke-width: 1.5; }
+#benchplot .ax { stroke: var(--line); }
+#benchplot text { fill: var(--muted); font-size: 10px; }
+#benchplot .key { display: flex; gap: 12px; margin-top: 2px; }
+#benchplot .key i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }

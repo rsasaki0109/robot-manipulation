@@ -84,7 +84,11 @@ on the capture machine than the page reports, so that part says only "sped up".<
 
 - **Plan**: drag the goal gripper and the obstacles; the ghost arm is the
   pose IK solution (red when it collides), and *Plan & move* runs
-  `default_motion_pipeline` in the page.
+  `default_motion_pipeline` in the page. *Benchmark* plans 100 random
+  queries (start and goal clear of the scene as it stands, obstacles you
+  moved or added included), times the planner alone, draws every path,
+  and checks each path again every 0.01 rad to report the least
+  clearance found. In WebAssembly it runs about twice as slow as native.
 - **Pick & place**: choose a cube, a tea box, a can, a bottle, a ball, a
   domino or a box too wide for the jaws, scale and turn it, and drag it and
   a place marker. Grasps are antipodal pairs sampled on the object's

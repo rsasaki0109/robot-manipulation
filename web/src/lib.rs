@@ -124,6 +124,9 @@ pub fn handle(request: &str) -> String {
                 "check" => check(&req),
                 "ik" => ik_request(&req),
                 "plan" => plan_request(&req),
+                "bench_pair" => bench_pair(&req),
+                "bench_plan" => bench_plan(&req),
+                "path_clearance" => path_clearance(&req),
                 "pick_place" => pick_place(&req),
                 "active_reset" => active_reset(&req),
                 "active_state" => with_active(|a| Ok(a.state())),
@@ -493,6 +496,93 @@ fn plan_request(req: &Value) -> Res<Value> {
         .map(|q| arm.end_effector(q).translation.to_array())
         .collect();
     Ok(json!({ "q": q, "tool_path": tool, "info": info }))
+}
+
+/// A random query for the in-page benchmark: a start and a goal drawn
+/// uniformly within the joint limits, both clear of `boxes` and the arm
+/// itself (as in the repository's benchmark).
+fn bench_pair(req: &Value) -> Res<Value> {
+    let arm = arm();
+    let scene = boxes(&req["boxes"])?;
+    let mut rng = SplitMix64::new(req["seed"].as_u64().unwrap_or(1));
+    let p = static_problem(&arm, &scene, vec![0.0; 7], vec![0.0; 7]);
+    let mut free = || {
+        (0..1000).find_map(|_| {
+            let q: Vec<f64> = arm
+                .joints
+                .iter()
+                .map(|j| rng.uniform(j.lower, j.upper))
+                .collect();
+            (p.static_clearance(&q) > 0.0).then_some(q)
+        })
+    };
+    let (Some(start), Some(goal)) = (free(), free()) else {
+        return Err("no free configuration in this scene".into());
+    };
+    Ok(json!({ "start": start, "goal": goal }))
+}
+
+/// Plans `start` to `goal` among `boxes` with the library's default
+/// pipeline and nothing more (the page times this call): the path's
+/// waypoints and the proposer that won.
+fn bench_plan(req: &Value) -> Res<Value> {
+    let arm = arm();
+    let start = joints(&req["start"], &arm)?;
+    let goal = joints(&req["goal"], &arm)?;
+    let scene = boxes(&req["boxes"])?;
+    let p = static_problem(&arm, &scene, start, goal);
+    let d = default_motion_pipeline(req["seed"].as_u64().unwrap_or(1)).decide(&p);
+    let sel = d.selected().ok_or("no collision-free path found")?;
+    let way: Vec<&Vec<f64>> = sel
+        .candidate
+        .solution
+        .waypoints
+        .iter()
+        .map(|w| &w.q)
+        .collect();
+    Ok(json!({ "waypoints": way, "proposer": sel.candidate.proposer }))
+}
+
+/// Checks a path apart from the planner: its clearance from `boxes` and
+/// itself measured every 0.01 rad (largest joint step) along each edge.
+/// The least clearance (m), the configurations measured and the tool's
+/// path (one point every 0.05 rad, for drawing).
+fn path_clearance(req: &Value) -> Res<Value> {
+    let arm = arm();
+    let scene = boxes(&req["boxes"])?;
+    let way = req["waypoints"]
+        .as_array()
+        .ok_or("waypoints: expected an array")?
+        .iter()
+        .map(|q| joints(q, &arm))
+        .collect::<Res<Vec<_>>>()?;
+    let first = way.first().ok_or("waypoints: empty")?;
+    let p = static_problem(&arm, &scene, first.clone(), first.clone());
+    let (mut least, mut measured) = (p.static_clearance(first), 1usize);
+    let mut tool = vec![arm.end_effector(first).translation.to_array()];
+    for w in way.windows(2) {
+        let span = w[0]
+            .iter()
+            .zip(&w[1])
+            .map(|(a, b)| (b - a).abs())
+            .fold(0.0, f64::max);
+        let n = (span / 0.01).ceil().max(1.0) as usize;
+        let every = (n / (span / 0.05).ceil().max(1.0) as usize).max(1);
+        for k in 1..=n {
+            let u = k as f64 / n as f64;
+            let q: Vec<f64> = w[0]
+                .iter()
+                .zip(&w[1])
+                .map(|(a, b)| a + u * (b - a))
+                .collect();
+            least = least.min(p.static_clearance(&q));
+            measured += 1;
+            if k % every == 0 || k == n {
+                tool.push(arm.end_effector(&q).translation.to_array());
+            }
+        }
+    }
+    Ok(json!({ "clearance_m": finite(least), "measured": measured, "tool_path": tool }))
 }
 
 /// Grasps the box `object`, lifts it, carries it to `place` (x, y on the
@@ -3525,6 +3615,29 @@ mod tests {
         assert!(goal.is_array(), "{goal}");
         let plan = call(json!({"cmd": "plan", "start": HOME, "goal": goal, "boxes": scene}));
         assert!(plan["q"].as_array().unwrap().len() > 5, "{plan}");
+    }
+
+    #[test]
+    fn benchmark_queries_plan_and_check_clear() {
+        let init = call(json!({"cmd": "init"}));
+        let scenes = init["scenes"].as_array().unwrap();
+        let mut blocked = 0;
+        for (k, scene) in scenes.iter().enumerate() {
+            let boxes = &scene["boxes"];
+            for i in 0..8u64 {
+                let seed = 100 * k as u64 + 2 * i;
+                let pair = call(json!({"cmd": "bench_pair", "boxes": boxes, "seed": seed}));
+                let r = call(json!({"cmd": "bench_plan", "start": pair["start"],
+                    "goal": pair["goal"], "boxes": boxes, "seed": seed + 1}));
+                assert!(r["waypoints"].is_array(), "{r}");
+                blocked += usize::from(r["proposer"] != "direct_joint");
+                let c = call(json!({"cmd": "path_clearance", "waypoints": r["waypoints"],
+                    "boxes": boxes}));
+                assert!(c["clearance_m"].as_f64().unwrap() > 0.0, "{c}");
+                assert!(c["tool_path"].as_array().unwrap().len() >= 2);
+            }
+        }
+        assert!(blocked > 0, "no query needed a search");
     }
 
     #[test]
