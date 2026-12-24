@@ -604,7 +604,7 @@ Dependencies: `robot_foresight`, `glam`, `serde`, `roxmltree`.
 MoveIt 2 (ROS 2 Jazzy, OMPL RRTConnect, `moveit_resources_panda`), in three
 scenes (no obstacles, a table with a post, a bookcase), and checks every
 returned path with MoveIt's own collision checker on the Panda's meshes
-(waypoints interpolated at 0.01 rad). One machine, single-threaded, one run.
+(waypoints interpolated at 0.01 rad). One machine, single-threaded.
 
 The collision models agree: on 3000 random configurations (1000 per scene)
 this crate and MoveIt give the same verdict on every one. Capsules are the
@@ -612,20 +612,30 @@ quick first test and the Panda's convex collision meshes decide near
 contact, so nothing MoveIt calls colliding is free here and nothing it
 calls free is lost.
 
+Three runs of each planner (this crate with three seeds, MoveIt three
+times), ranges across the runs; the times vary as much between two runs
+of the same seed on this machine (median 3.0–3.9 ms, p95 27–35 ms for
+this crate on the second set).
+
+Queries sampled free in this crate's model (300, all free for MoveIt):
+
+| | solved | median | p95 | median path | collision-free paths |
+|---|---|---|---|---|---|
+| robot_manipulation | 300/300 ×3 | 2.9–3.0 ms | 23–24 ms | 5.26–5.28 rad | 300/300 ×3 |
+| MoveIt 2 | 283–287/300 | 10.3–11.9 ms (own `planning_time` 6.4–7.5 ms) | 26–29 ms | 5.21–5.24 rad | 276–278 |
+
 Queries sampled free in MoveIt's model (300):
 
 | | solved | median | p95 | median path | collision-free paths |
 |---|---|---|---|---|---|
-| robot_manipulation | 300/300 | 2.6 ms | 21 ms | 5.30 rad | 300/300 |
-| MoveIt 2 | 286/300 | 14.5 ms (own `planning_time` 11.7 ms) | 24 ms | 5.37 rad | 277/286 |
+| robot_manipulation | 300/300 ×3 | 3.0–5.4 ms | 23–46 ms | 5.29–5.30 rad | 300/300 ×3 |
+| MoveIt 2 | 290–293/300 | 10.7–11.7 ms (own `planning_time` 6.5–7.3 ms) | 26–28 ms | 5.36–5.40 rad | 279–285 |
 
-Queries sampled free in an earlier, capsule-only version of this crate's
-model (300, all free for MoveIt):
-
-| | solved | median | p95 | median path | collision-free paths |
-|---|---|---|---|---|---|
-| robot_manipulation | 300/300 | 2.2 ms | 19 ms | 5.09 rad | 300/300 |
-| MoveIt 2 | 292/300 | 11.3 ms (own `planning_time` 6.9 ms) | 23 ms | 5.09 rad | 286/292 |
+So this crate solves every query with a collision-free path, MoveIt
+misses 2–6% and returns a colliding path for a further 3%, and the
+median is 2–4× quicker (most queries need only the straight joint path,
+which this crate checks and retimes in about 3 ms). The p95, set by the
+queries that need a search, is no better: 23–46 ms against 26–29 ms.
 
 MoveIt's failures are trajectories its own `ValidateSolution` rejected, and
 its colliding paths are ones that check passed: both come from collisions
@@ -634,26 +644,26 @@ trajectory. Every path this crate returned was free in MoveIt's own check,
 because edges and retimed paths are checked continuously, not at samples.
 
 The queries the straight joint path cannot solve are where the planners
-differ. Compared on the ones both solved (three runs of this crate, against
-MoveIt's one):
+differ (74 of the first set):
 
-| blocked queries | both solved | median | p95 | median path |
-|---|---|---|---|---|
-| first set: robot_manipulation | 47 | 11.4–12.8 ms | 26–29 ms | 6.40 rad |
-| first set: MoveIt 2 | 47 | 18.7 ms | 30 ms | 6.49 rad |
-| MoveIt-free set: robot_manipulation | 66 | 14.3–14.7 ms | 27 ms | 6.64 rad |
-| MoveIt-free set: MoveIt 2 | 66 | 20.1 ms | 29 ms | 6.73 rad |
+| straight path blocked | solved | median | p95 | median path | collision-free paths |
+|---|---|---|---|---|---|
+| robot_manipulation | 74/74 ×3 | 16–18 ms | 36–46 ms | 6.53–6.72 rad | 74/74 ×3 |
+| MoveIt 2 | 57–61/74 | 18–22 ms | 40–44 ms | 6.88–6.93 rad | 50–52 |
 
-On all 55 and 80 blocked queries, including the 8 and 14 MoveIt does not
-solve, this crate solves every one, with a p95 of 30–34 ms and 28 ms. The
-paths are short because shortcuts run between random points anywhere on
-the path, not only between its vertices (RRT-Connect with a 1.5 rad step
-leaves three or four), and they are quick to find because edges that pass
-within 2 mm of an obstacle count as blocked instead of being chased to
-contact (less where the start or goal is closer than that).
+MoveIt's times and lengths are over the queries it solved, which leaves
+out the hardest. The paths are short because shortcuts run between
+random points anywhere on the path, not only between its vertices
+(RRT-Connect with a 1.5 rad step leaves three or four), and they are
+quick to find because edges that pass within 2 mm of an obstacle count
+as blocked instead of being chased to contact (less where the start or
+goal is closer than that). The search gives up after 20 000 samples (about
+1 s at worst); with 5 000, one query of the table scene failed for one
+seed in twelve (4 of 50), and with 20 000 for none of 50. Restarting the
+trees every 2 000 or 5 000 samples instead of growing them did no better.
 
-The margins on the blocked queries are small: about 1.5 % shorter paths and
-1–4 ms lower p95, from one machine. Durations are not compared (velocity
+The margins on the blocked queries are small: about 3 % shorter paths and
+a p95 that overlaps MoveIt's across runs, from one machine. Durations are not compared (velocity
 limits only here, velocity and acceleration in MoveIt). Setup and caveats:
 `bench/moveit/README.md`.
 

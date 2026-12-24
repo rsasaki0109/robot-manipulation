@@ -28,6 +28,9 @@ python3.12 bench/moveit/moveit_bench.py validate target/bench/queries.json targe
 python3 bench/moveit/summary.py target/bench/queries.json target/bench/ours.json target/bench/moveit.json
 ```
 
+Further runs of this crate with other seeds: `BENCH_SEED=1000` (added to
+every query's seed) before `panda_bench plan`.
+
 Free-space agreement of the two collision models, and a second query set
 sampled free in MoveIt's model (plan, validate and summarize it as above,
 with `--no-blocked` for `summary.py`):
@@ -77,10 +80,10 @@ cd bench/moveit && python3.12 fit_hulls.py > ../../assets/panda_hulls.txt
 - The collision models agree on all 3000 random states of `states`
   (the hulls are MoveIt's meshes), but they are not identical: this crate
   keeps 10 µm of slack and rounds hull vertices to 1 µm, so states closer
-  than that to contact can differ. The first query set was sampled free in
-  an earlier capsule-only model (so it avoids states near the wrist); the
-  second (`moveit-queries`) is sampled free in MoveIt's.
+  than that to contact can differ. The first query set is sampled free in
+  this crate's model; the second (`moveit-queries`) in MoveIt's.
 - The trajectories are timed differently (velocity limits only here;
   velocity and acceleration limits in MoveIt), so durations are not
   compared; path lengths are.
-- One run of a randomized planner on one machine.
+- Three runs of randomized planners on one machine; the times of two runs
+  of the same seed differ by up to a third.
