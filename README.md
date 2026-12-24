@@ -698,6 +698,14 @@ RRT-Connect stays out of queries the straight path solves
 retimed, priced and certified twice. Most queries take half as long
 (median 1.1 ms from 2.2).
 
+Lazy RRT-Connect (trees grown with only their new configurations
+checked, a path's edges checked once it joins the trees, a blocked edge
+cut off with all beyond it) was no quicker: a configuration's full
+clearance now costs about as much as an edge check, and trees grown
+across obstacles find many paths that fail. On the blocked queries the
+median was 7–10 ms against 6–9 ms, the p95 13–27 ms against 11–22 ms, and
+the slowest query 4.2 s against 0.6 s.
+
 On the blocked queries: about 3 % shorter paths, a median a third to a
 half of MoveIt's and a p95 about half (17–26 ms against 36–38 ms), from
 one machine. Durations are not compared (velocity
