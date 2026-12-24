@@ -600,6 +600,14 @@ Dependencies: `robot_foresight`, `glam`, `serde`, `roxmltree`.
 
 ## Against MoveIt 2
 
+![Median planning time against the share of queries answered with a collision-free path, for robot_manipulation, MoveIt 2 and plainmp](docs/planner_comparison.svg)
+
+Each dot is one run of one query set (details below and in "Against
+plainmp"); up and left is better. A query counts when the planner
+returned a path that MoveIt's own collision checker finds free; plainmp's
+share includes the queries it does not attempt because their start or
+goal collides in its sphere model. Drawn by `bench/plot_comparison.py`.
+
 `bench/moveit` plans the same Franka Panda queries with this crate and with
 MoveIt 2 (ROS 2 Jazzy, OMPL RRTConnect, `moveit_resources_panda`), in three
 scenes (no obstacles, a table with a post, a bookcase), and checks every
@@ -697,6 +705,14 @@ RRT-Connect stays out of queries the straight path solves
 (`DetourProposer`), where it only proposed that path again and it was
 retimed, priced and certified twice. Most queries take half as long
 (median 1.1 ms from 2.2).
+
+Lazy RRT-Connect (trees grown with only their new configurations
+checked, a path's edges checked once it joins the trees, a blocked edge
+cut off with all beyond it) was no quicker: a configuration's full
+clearance now costs about as much as an edge check, and trees grown
+across obstacles find many paths that fail. On the blocked queries the
+median was 7–10 ms against 6–9 ms, the p95 13–27 ms against 11–22 ms, and
+the slowest query 4.2 s against 0.6 s.
 
 On the blocked queries: about 3 % shorter paths, a median a third to a
 half of MoveIt's and a p95 about half (17–26 ms against 36–38 ms), from
