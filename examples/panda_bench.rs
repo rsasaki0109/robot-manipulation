@@ -157,7 +157,10 @@ fn profile(input: &str) {
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(input).unwrap()).unwrap();
     let arm = Arc::new(panda());
     let scenes = scenes();
-    let rrt = RrtConnectProposer::default();
+    let mut rrt = RrtConnectProposer::default();
+    if let Ok(n) = std::env::var("SHORTCUTS") {
+        rrt.shortcut_iterations = n.parse().unwrap();
+    }
     let (mut td, mut tg, mut ts, mut tc, mut nb, mut verts) = (0.0, 0.0, 0.0, 0.0, 0, 0);
     for (i, q) in doc["queries"].as_array().unwrap().iter().enumerate() {
         if q.get("moveit_valid").and_then(Value::as_bool) == Some(false) {
