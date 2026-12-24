@@ -621,22 +621,22 @@ Queries sampled free in this crate's model (300, all free for MoveIt):
 
 | | solved | median | p95 | median path | collision-free paths |
 |---|---|---|---|---|---|
-| robot_manipulation | 300/300 ×3 | 2.2 ms | 12–15 ms | 5.26–5.28 rad | 300/300 ×3 |
+| robot_manipulation | 300/300 ×3 | 1.1–1.4 ms | 9–14 ms | 5.26–5.28 rad | 300/300 ×3 |
 | MoveIt 2 | 283–289/300 | 11.6–12.0 ms (own `planning_time` 7.2–7.6 ms) | 26–28 ms | 5.22–5.28 rad | 273–277 |
 
 Queries sampled free in MoveIt's model (300):
 
 | | solved | median | p95 | median path | collision-free paths |
 |---|---|---|---|---|---|
-| robot_manipulation | 300/300 ×3 | 2.2–2.4 ms | 11–14 ms | 5.29–5.30 rad | 300/300 ×3 |
+| robot_manipulation | 300/300 ×3 | 1.1 ms | 8–10 ms | 5.29–5.30 rad | 300/300 ×3 |
 | MoveIt 2 | 284–292/300 | 12.1–13.2 ms (own `planning_time` 7.2–7.8 ms) | 27–31 ms | 5.33–5.37 rad | 279–284 |
 
 So this crate solves every query with a collision-free path, MoveIt
 misses 2–6% and returns a colliding path for a further 3%, and the
-median is about 5× quicker (most queries need only the straight joint
-path, which this crate checks and retimes in about 2 ms). The p95, set by
-the queries that need a search, is about half MoveIt's (11–15 ms against
-26–31 ms).
+median is about 10× quicker (most queries need only the straight joint
+path, which this crate checks, retimes and certifies in about 1 ms). The
+p95, set by the queries that need a search, is about a third of MoveIt's
+(8–14 ms against 26–31 ms).
 
 MoveIt's failures are trajectories its own `ValidateSolution` rejected, and
 its colliding paths are ones that check passed: both come from collisions
@@ -649,7 +649,7 @@ differ (74 of the first set):
 
 | straight path blocked | solved | median | p95 | median path | collision-free paths |
 |---|---|---|---|---|---|
-| robot_manipulation | 74/74 ×3 | 8.5–9.8 ms | 17–24 ms | 6.53–6.72 rad | 74/74 ×3 |
+| robot_manipulation | 74/74 ×3 | 6.3–10 ms | 17–26 ms | 6.53–6.72 rad | 74/74 ×3 |
 | MoveIt 2 | 57–63/74 | 19–22 ms | 36–38 ms | 6.77–7.09 rad | 47–51 |
 
 MoveIt's times and lengths are over the queries it solved, which leaves
@@ -686,9 +686,21 @@ the same decisions bar a few grazing edges, and the blocked queries take
 median 8.5–9.8 ms (from 13–15), p95 17–24 ms (from 32–41), the slowest
 query 0.5 s instead of 1 s.
 
-On the blocked queries: about 3 % shorter paths, a median less than half
-MoveIt's and a p95 about half (17–24 ms against 36–38 ms), from one
-machine. Durations are not compared (velocity
+Three more cuts, each measured by instruction count as well, as the
+wall-clock times of single runs vary by a third: the links are placed once
+per step of the check for the spheres, the capsules and the hulls alike
+(it was up to four times, about a tenth of the check); RRT-Connect's paths
+are retimed without checking their edges again, which the search had
+already found clear with slack to spare (an eighth of the planning; the
+certifier still checks the result); and in the default pipeline
+RRT-Connect stays out of queries the straight path solves
+(`DetourProposer`), where it only proposed that path again and it was
+retimed, priced and certified twice. Most queries take half as long
+(median 1.1 ms from 2.2).
+
+On the blocked queries: about 3 % shorter paths, a median a third to a
+half of MoveIt's and a p95 about half (17–26 ms against 36–38 ms), from
+one machine. Durations are not compared (velocity
 limits only here, velocity and acceleration in MoveIt). Setup and caveats:
 `bench/moveit/README.md`.
 
@@ -708,11 +720,11 @@ geometric path only.
 
 | first set (300) | solved | collision-free paths (MoveIt) | median | p95 | median path |
 |---|---|---|---|---|---|
-| robot_manipulation | 300 | 300 | 2.2 ms | 12–15 ms | 5.26–5.28 rad |
+| robot_manipulation | 300 | 300 | 1.1–1.4 ms | 9–14 ms | 5.26–5.28 rad |
 | MoveIt 2 | 283–289 | 273–277 | 11.6–12.0 ms | 26–28 ms | 5.22–5.28 rad |
 | plainmp | 256 | 213–220 | 0.08–0.18 ms | 0.2–0.4 ms | 6.5–6.9 rad |
 | **straight path blocked (74)** | | | | | |
-| robot_manipulation | 74 | 74 | 8.5–9.8 ms | 17–24 ms | 6.53–6.72 rad |
+| robot_manipulation | 74 | 74 | 6.3–10 ms | 17–26 ms | 6.53–6.72 rad |
 | MoveIt 2 | 57–63 | 47–51 | 19–22 ms | 36–38 ms | 6.77–7.09 rad |
 | plainmp | 62 | 28–32 | 0.10–0.24 ms | 0.2–0.5 ms | 7.9–9.0 rad |
 
@@ -720,8 +732,8 @@ On the second set (sampled free in MoveIt's model), plainmp solves 263
 and 214–225 of its paths are collision-free, in a median of 0.08–0.16 ms
 (p95 0.2–0.4 ms) with paths of 6.8–7.2 rad.
 
-plainmp is 10–100× quicker (on the blocked queries 40–90× by the
-median), and per query this crate is not close to it. What the time buys differs:
+plainmp is 6–14× quicker by the median over all queries and 30–100× on
+the blocked ones, and per query this crate is not close to it. What the time buys differs:
 
 - plainmp models the arm with spheres and checks the self-collision pairs
   its configuration lists. On the 3000 random states, 265 that MoveIt

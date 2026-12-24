@@ -462,7 +462,13 @@ impl SerialChain {
                 })
                 .collect()
         } else {
-            let f = self.link_frames(q);
+            self.capsule_bodies(&self.link_frames(q))
+        }
+    }
+
+    /// The capsule bodies with the links placed by `f`.
+    fn capsule_bodies(&self, f: &[DAffine3]) -> Vec<Body> {
+        {
             self.capsules
                 .iter()
                 .map(|c| Body {
@@ -632,19 +638,21 @@ impl SerialChain {
         warm: &mut crate::hull::WarmStarts,
     ) -> Vec<(f64, usize, usize)> {
         let mut out = Vec::new();
-        self.self_gaps_of(q, |_| true, HULL_REFINE_M, warm, &mut out);
+        self.self_gaps_of(q, |_| true, HULL_REFINE_M, None, warm, &mut out);
         out.into_iter().flatten().collect()
     }
 
     /// [`Self::self_gaps_warm`] of the pairs `need` picks (by index into
     /// [`Self::self_collision_pairs`]), into `out` (one entry per pair,
     /// `None` for those not picked), refining with the hulls only capsule
-    /// gaps below `refine_below_m`.
+    /// gaps below `refine_below_m`; `frames` are [`Self::link_frames`] at
+    /// `q` when the caller has them.
     pub(crate) fn self_gaps_of(
         &self,
         q: &[f64],
         need: impl Fn(usize) -> bool,
         refine_below_m: f64,
+        frames: Option<&[DAffine3]>,
         warm: &mut crate::hull::WarmStarts,
         out: &mut Vec<Option<(f64, usize, usize)>>,
     ) {
@@ -652,12 +660,20 @@ impl SerialChain {
         if self.self_collision_pairs.is_empty() {
             return;
         }
-        let bodies = self.bodies(q);
         let refine = !self.hulls.is_empty() && !self.capsules.is_empty();
-        let frames = if refine {
-            self.link_frames(q)
+        let own;
+        let frames = match frames {
+            Some(f) if !self.capsules.is_empty() => f,
+            _ if !self.capsules.is_empty() => {
+                own = self.link_frames(q);
+                &own[..]
+            }
+            _ => &[],
+        };
+        let bodies = if self.capsules.is_empty() {
+            self.bodies(q)
         } else {
-            Vec::new()
+            self.capsule_bodies(frames)
         };
         // URDF link pairs already measured
         let mut measured: Vec<(&str, &str, f64)> = Vec::new();
@@ -680,7 +696,7 @@ impl SerialChain {
                             .find(|m| (m.0 == ni && m.1 == nj) || (m.0 == nj && m.1 == ni))
                             .map(|m| m.2);
                         let d = known.unwrap_or_else(|| {
-                            let d = self.link_hull_distance(ni, nj, &frames, warm);
+                            let d = self.link_hull_distance(ni, nj, frames, warm);
                             measured.push((ni, nj, d));
                             d
                         });
@@ -750,6 +766,47 @@ impl SerialChain {
         self.spheres_into(q, out, Some(carriers));
     }
 
+    /// The capsules' collision spheres with the links placed by `frames`
+    /// ([`Self::link_frames`]), appended to `out`, with their carriers.
+    pub(crate) fn capsule_spheres_into(
+        &self,
+        f: &[DAffine3],
+        out: &mut Vec<Sphere>,
+        mut carriers: Option<&mut Vec<usize>>,
+    ) {
+        for c in &self.capsules {
+            let (a, b) = (
+                f[c.link].transform_point3(c.a_m),
+                f[c.link].transform_point3(c.b_m),
+            );
+            // spheres spaced at most 0.6 radius apart, grown just enough
+            // to cover the capsule between them
+            let len = a.distance(b);
+            let k = (len / (0.6 * c.radius_m.max(1e-3))).ceil() as usize;
+            if k == 0 {
+                out.push(Sphere {
+                    center_m: a,
+                    radius_m: c.radius_m,
+                });
+                if let Some(cs) = carriers.as_deref_mut() {
+                    cs.push(c.link);
+                }
+                continue;
+            }
+            let half = 0.5 * len / k as f64;
+            let radius_m = c.radius_m.hypot(half);
+            for m in 0..=k {
+                out.push(Sphere {
+                    center_m: a.lerp(b, m as f64 / k as f64),
+                    radius_m,
+                });
+                if let Some(cs) = carriers.as_deref_mut() {
+                    cs.push(c.link);
+                }
+            }
+        }
+    }
+
     fn spheres_into(
         &self,
         q: &[f64],
@@ -758,38 +815,7 @@ impl SerialChain {
     ) {
         out.clear();
         if !self.capsules.is_empty() {
-            let f = self.link_frames(q);
-            for c in &self.capsules {
-                let (a, b) = (
-                    f[c.link].transform_point3(c.a_m),
-                    f[c.link].transform_point3(c.b_m),
-                );
-                // spheres spaced at most 0.6 radius apart, grown just enough
-                // to cover the capsule between them
-                let len = a.distance(b);
-                let k = (len / (0.6 * c.radius_m.max(1e-3))).ceil() as usize;
-                if k == 0 {
-                    out.push(Sphere {
-                        center_m: a,
-                        radius_m: c.radius_m,
-                    });
-                    if let Some(cs) = carriers.as_deref_mut() {
-                        cs.push(c.link);
-                    }
-                    continue;
-                }
-                let half = 0.5 * len / k as f64;
-                let radius_m = c.radius_m.hypot(half);
-                for m in 0..=k {
-                    out.push(Sphere {
-                        center_m: a.lerp(b, m as f64 / k as f64),
-                        radius_m,
-                    });
-                    if let Some(cs) = carriers.as_deref_mut() {
-                        cs.push(c.link);
-                    }
-                }
-            }
+            self.capsule_spheres_into(&self.link_frames(q), out, carriers);
             return;
         }
         let n = self.dof();

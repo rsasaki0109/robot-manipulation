@@ -17,9 +17,9 @@ use robot_foresight::{ForecastSet, HybridPipeline, SplitMix64};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    run_episode, Aabb, Architecture, DirectJointProposer, Episode, JointPathLengthCritic,
-    JointTrajectory, ManipScene, MotionCertifier, MotionDurationCritic, MotionProblem,
-    MotionRiskCritic, ReactiveConfig, RrtConnectProposer, SerialChain, TimeScaling,
+    run_episode, Aabb, Architecture, DetourProposer, DirectJointProposer, Episode,
+    JointPathLengthCritic, JointTrajectory, ManipScene, MotionCertifier, MotionDurationCritic,
+    MotionProblem, MotionRiskCritic, ReactiveConfig, RrtConnectProposer, SerialChain, TimeScaling,
 };
 
 const PANDA_URDF: &str = include_str!("../assets/panda_arm.urdf");
@@ -376,7 +376,7 @@ pub fn panda_pipeline(
     };
     HybridPipeline::new(seed)
         .with_proposer(DirectJointProposer { scaling })
-        .with_proposer(rrt)
+        .with_proposer(DetourProposer { rrt })
         .with_critic(1.0, MotionDurationCritic)
         .with_critic(0.1, JointPathLengthCritic)
         .with_critic(5.0, MotionRiskCritic::default())

@@ -6,6 +6,7 @@ use robot_foresight::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::timing::time_scale_clear_path;
 use crate::{time_scale_path, JointTrajectory, MotionProblem, TimeScaling};
 
 /// Classical proposer: the straight joint-space path, retimed around the
@@ -163,9 +164,25 @@ impl RrtConnectProposer {
         p: &MotionProblem,
         rng: &mut SplitMix64,
     ) -> Result<Vec<Vec<f64>>, ForesightError> {
+        Ok(self
+            .detour(p, rng)?
+            .unwrap_or_else(|| vec![p.start_q.clone(), p.goal_q.clone()]))
+    }
+
+    /// [`Self::geometric_path`], or `None` when the straight joint path is
+    /// clear (it is then the path).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForesightError::NoSolution`] when the budget runs out.
+    fn detour(
+        &self,
+        p: &MotionProblem,
+        rng: &mut SplitMix64,
+    ) -> Result<Option<Vec<Vec<f64>>>, ForesightError> {
         let slack = self.slack_for(p);
         if self.edge_free_with(p, &p.start_q, &p.goal_q, slack) {
-            return Ok(vec![p.start_q.clone(), p.goal_q.clone()]);
+            return Ok(None);
         }
         let mut a = vec![(p.start_q.clone(), 0usize)];
         let mut b = vec![(p.goal_q.clone(), 0usize)];
@@ -188,7 +205,7 @@ impl RrtConnectProposer {
                         if !a_is_start {
                             path.reverse();
                         }
-                        return Ok(self.shortcut(p, path, rng, slack));
+                        return Ok(Some(self.shortcut(p, path, rng, slack)));
                     }
                 }
             }
@@ -288,7 +305,43 @@ impl Proposer<MotionProblem, JointTrajectory> for RrtConnectProposer {
     ) -> Result<Vec<JointTrajectory>, ForesightError> {
         p.validate()?;
         let path = self.geometric_path(p, &mut ctx.rng)?;
-        Ok(vec![time_scale_path(p, &path, &self.scaling)?])
+        // every edge of it was found clear of the margin (with slack to
+        // spare) by the search or the shortcuts
+        Ok(vec![time_scale_clear_path(p, &path, &self.scaling)?])
+    }
+}
+
+/// [`RrtConnectProposer`] beside [`DirectJointProposer`]: proposes nothing
+/// when the straight joint path is clear, as RRT-Connect would only
+/// propose that path again, retimed the same way (the search's edges keep
+/// a little more slack, so a straight path it finds clear the direct
+/// proposer finds clear too). Saves retiming, pricing and certifying the
+/// same trajectory twice on most queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DetourProposer {
+    /// The search.
+    pub rrt: RrtConnectProposer,
+}
+
+impl Proposer<MotionProblem, JointTrajectory> for DetourProposer {
+    fn name(&self) -> &str {
+        "rrt_connect"
+    }
+    fn provenance(&self) -> Provenance {
+        self.rrt.provenance()
+    }
+    fn propose(
+        &self,
+        p: &MotionProblem,
+        ctx: &mut ProposalContext,
+    ) -> Result<Vec<JointTrajectory>, ForesightError> {
+        p.validate()?;
+        let Some(path) = self.rrt.detour(p, &mut ctx.rng)? else {
+            return Err(ForesightError::NoSolution(
+                "the straight path is clear: left to direct_joint".into(),
+            ));
+        };
+        Ok(vec![time_scale_clear_path(p, &path, &self.rrt.scaling)?])
     }
 }
 
@@ -622,6 +675,54 @@ mod tests {
         assert!(
             grid_misses > 0,
             "the sampled check this replaces missed nothing here"
+        );
+    }
+
+    #[test]
+    fn detour_proposer_leaves_straight_paths_and_matches_rrt_connect() {
+        let arm = Arc::new(crate::tuning::panda());
+        let scenes = crate::tuning::panda_scenes();
+        let (rrt, detour) = (RrtConnectProposer::default(), DetourProposer::default());
+        let mut rng = SplitMix64::new(4);
+        let (mut straight, mut searched) = (0, 0);
+        for (_, boxes) in &scenes {
+            let mut n = 0;
+            while n < 12 {
+                let random = |rng: &mut SplitMix64| -> Vec<f64> {
+                    arm.joints
+                        .iter()
+                        .map(|j| rng.uniform(j.lower, j.upper))
+                        .collect()
+                };
+                let (a, b) = (random(&mut rng), random(&mut rng));
+                let p = crate::tuning::static_problem(&arm, boxes, a.clone(), b.clone());
+                if p.static_clearance(&a) <= 0.0 || p.static_clearance(&b) <= 0.0 {
+                    continue;
+                }
+                n += 1;
+                let ctx = || ProposalContext {
+                    rng: SplitMix64::new(n),
+                };
+                let full = rrt.propose(&p, &mut ctx());
+                match detour.propose(&p, &mut ctx()) {
+                    Err(ForesightError::NoSolution(e)) if e.contains("straight path is clear") => {
+                        // RRT-Connect proposes the straight path, which the
+                        // direct proposer proposes too
+                        let path = full.unwrap().remove(0);
+                        let direct = DirectJointProposer::default().propose(&p, &mut ctx());
+                        assert_eq!(path, direct.unwrap().remove(0));
+                        straight += 1;
+                    }
+                    got => {
+                        assert_eq!(got.ok(), full.ok());
+                        searched += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            straight > 3 && searched > 3,
+            "straight {straight}, searched {searched}"
         );
     }
 
