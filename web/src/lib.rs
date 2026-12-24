@@ -2017,6 +2017,10 @@ struct TwoArmPlan {
     #[serde(skip)]
     #[cfg_attr(not(test), allow(dead_code))]
     after: Option<Cloth>,
+    /// The cloth laid, the hands about to let go (for the probes).
+    #[serde(skip)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    laid: Option<Cloth>,
     /// The script's hand that each arm is.
     hand: [usize; 2],
     /// The script frame each sample of `paths` ends with.
@@ -2417,6 +2421,12 @@ fn move_secs(arm: &SerialChain, from: DVec3, to: DVec3, toward: f64) -> f64 {
 /// each arm's joints then.
 type Fine = (Vec<f64>, [Vec<Vec<f64>>; 2]);
 
+thread_local! {
+    /// The cloth as [`play_take`] last had it when the hands were about
+    /// to let go of it (for the probes).
+    static LAID: RefCell<Option<Cloth>> = const { RefCell::new(None) };
+}
+
 /// A take as the robot would play it: both arms on their joint paths
 /// `seqs` passed at `times` (frame `f` of the take ending at `ends[f]`),
 /// the cloth moved by the arms' own fingertips. Each catching hand is
@@ -2525,6 +2535,10 @@ fn play_take(
         if !catching && grip_left <= 1e-9 && emitted != f {
             emitted = f;
             while phase < take.phases.len() && take.phases[phase].0 <= f {
+                if cfg!(test) && take.phases[phase].1 == "let go" {
+                    // the cloth laid, the hands about to let go
+                    LAID.with(|l| *l.borrow_mut() = Some(c.clone()));
+                }
                 script.phases.push((out, take.phases[phase].1.clone()));
                 phase += 1;
             }
@@ -2956,8 +2970,10 @@ fn two_arm_plan_as(
             "the arms would take {paced_s:.3e} s over a {unpaced_s:.0} s move: not done"
         ));
     }
+    LAID.with(|l| l.borrow_mut().take());
     let (script, after, (fine_t, fine), catch_miss) =
         play_take(cloth, &take, hand, &seqs, &times, &ends);
+    let laid = LAID.with(|l| l.borrow_mut().take());
     if catch_miss > PINCH_RADIUS_M {
         return Err(format!(
             "a hand would miss what it catches by {:.0} mm",
@@ -3077,6 +3093,7 @@ fn two_arm_plan_as(
         script,
         settled: rested.coverage(),
         after: Some(rested),
+        laid,
         hand,
         frames,
         held,
@@ -4552,6 +4569,9 @@ mod tests {
             (1.0, [-0.01, 0.0]),
             (1.0, [0.0, -0.01]),
         ];
+        // the frictions the cell weighs (times the one it planned with),
+        // none of them a held-out cell's own
+        const FRICTIONS: [f64; 5] = [0.5, 0.75, 1.0, 1.25, 1.5];
         let retry: f64 = std::env::var("RETRY").map_or(0.9, |p| p.parse().unwrap());
         let tries: usize = std::env::var("TRIES").map_or(1, |p| p.parse().unwrap());
         let q = [&HOME[..], &HOME[..]];
@@ -4619,16 +4639,17 @@ mod tests {
                         continue;
                     }
                     let mu = cloth.friction;
-                    // the cloth as the cell sees it: its friction not known
-                    let seen = |real: &Cloth| {
+                    // the cloth as the cell sees it, the table's friction
+                    // as it believes it (times `est`)
+                    let seen = |real: &Cloth, est: f64| {
                         let mut c = real.clone();
-                        c.friction = mu;
+                        c.friction = mu * est;
                         c
                     };
                     // the fold turned back, if predicted to help
-                    let flip = |real: Cloth, log: &mut Vec<f64>| -> Cloth {
-                        let s = seen(&real);
-                        let out = if real.friction == mu {
+                    let flip = |real: Cloth, est: f64, log: &mut Vec<f64>| -> Cloth {
+                        let s = seen(&real, est);
+                        let out = if real.friction == s.friction {
                             two_arm_flip(&s, &s, q)
                         } else {
                             two_arm_flip(&s, &real, q)
@@ -4642,16 +4663,16 @@ mod tests {
                         }
                     };
                     // spread again on the cloth as it lies, played on it
-                    let again = |real: Cloth, log: &mut Vec<f64>| -> Cloth {
-                        let s = seen(&real);
+                    let again = |real: Cloth, est: f64, log: &mut Vec<f64>| -> Cloth {
+                        let s = seen(&real, est);
                         let mut takes: Takes = Default::default();
                         let Some(p) = choose(&s, &mut takes) else {
                             return real;
                         };
-                        let got = if real.friction == mu {
+                        let got = if real.friction == s.friction {
                             p.after
                         } else {
-                            let f = real.friction / mu;
+                            let f = real.friction / s.friction;
                             two_arm_replay(&s, q, p.way, p.fresh_take, &mut takes, f, [0.0; 2])
                                 .ok()
                                 .and_then(|r| r.after)
@@ -4659,7 +4680,7 @@ mod tests {
                         match got {
                             Some(c) => {
                                 log.push(-c.coverage());
-                                flip(c, log)
+                                flip(c, est, log)
                             }
                             None => real,
                         }
@@ -4669,26 +4690,81 @@ mod tests {
                         println!("{}", json!({"name": name, "refused": true}));
                         continue;
                     };
-                    // the log: each spread's coverage negated, each fold's
-                    let run = |first: Cloth| -> Vec<f64> {
+                    // the table's friction as the cloth the first spread left
+                    // shows it (`ESTIMATE`): the first spread played again
+                    // at each of `FRICTIONS` times the friction planned
+                    // with, the one that leaves the cloth nearest where it
+                    // lies (mean particle distance)
+                    let estimate = std::env::var("ESTIMATE").is_ok();
+                    // (where `LAID` is set, as the cloth lay laid, the
+                    // hands about to let go: after it was drawn over the
+                    // table, before it fell as it would)
+                    let at_laid = std::env::var("LAID").is_ok();
+                    let shot = |r: TwoArmPlan| if at_laid { r.laid } else { r.after };
+                    let candidates: Vec<(f64, Cloth)> = if estimate {
+                        FRICTIONS
+                            .iter()
+                            .filter_map(|&f| {
+                                two_arm_replay(
+                                    &cloth,
+                                    q,
+                                    p.way,
+                                    p.fresh_take,
+                                    &mut takes,
+                                    f,
+                                    [0.0; 2],
+                                )
+                                .ok()
+                                .and_then(shot)
+                                .map(|c| (f, c))
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let judge = |lies: &Cloth| -> f64 {
+                        let off = |c: &Cloth| {
+                            c.positions()
+                                .iter()
+                                .zip(lies.positions())
+                                .map(|(a, b)| a.distance(*b))
+                                .sum::<f64>()
+                        };
+                        candidates
+                            .iter()
+                            .min_by(|a, b| off(&a.1).total_cmp(&off(&b.1)))
+                            .map_or(1.0, |c| c.0)
+                    };
+                    // the log: each spread's coverage negated, each fold's,
+                    // and last the friction estimated
+                    let run_at = |first: Cloth, est: f64| -> Vec<f64> {
                         let mut log = vec![-first.coverage()];
-                        let mut c = flip(first, &mut log);
+                        let mut c = flip(first, est, &mut log);
                         for _ in 0..tries {
                             if c.coverage() >= retry {
                                 break;
                             }
-                            c = again(c, &mut log);
+                            c = again(c, est, &mut log);
                         }
                         log.push(c.coverage());
+                        if estimate {
+                            log.push(1000.0 + est);
+                        }
                         log
+                    };
+                    let run = |first: Cloth, seen_laid: Option<Cloth>| -> Vec<f64> {
+                        let est = judge(seen_laid.as_ref().unwrap_or(&first));
+                        run_at(first, est)
                     };
                     // only the cells `CELLS` names (n: the plan's own; 0-3
                     // the held-out), where it does
                     let cells = std::env::var("CELLS").ok();
                     let wanted =
                         |c: &str| cells.as_ref().is_none_or(|w| w.split(',').any(|x| x == c));
-                    let nominal = if wanted("n") {
-                        run(p.after.clone().unwrap())
+                    let feel_mode = std::env::var("FEEL").is_ok();
+                    let nominal = if wanted("n") && !feel_mode {
+                        let laid = if at_laid { p.laid.clone() } else { None };
+                        run(p.after.clone().unwrap(), laid)
                     } else {
                         Vec::new()
                     };
@@ -4696,15 +4772,114 @@ mod tests {
                         .iter()
                         .enumerate()
                         .map(|(k, &(f, off))| {
-                            if !wanted(&k.to_string()) {
+                            if !wanted(&k.to_string()) || feel_mode {
                                 return Vec::new();
                             }
                             two_arm_replay(&cloth, q, p.way, p.fresh_take, &mut takes, f, off)
                                 .ok()
-                                .and_then(|r| r.after)
-                                .map_or(vec![0.0], run)
+                                .and_then(|r| {
+                                    let laid = if at_laid { r.laid } else { None };
+                                    r.after.map(|a| run(a, laid))
+                                })
+                                .unwrap_or(vec![0.0])
                         })
                         .collect();
+                    if std::env::var("FEEL").is_ok() {
+                        // the friction felt first (`FEEL`): one hand drags
+                        // the highest point 3 cm along x over the table and
+                        // lets go, the cloth seen as it then lies (where it
+                        // was seen 1 cm off, still so) against the drag
+                        // simulated at each of `FRICTIONS`; everything after
+                        // planned at the nearest, played at the true one
+                        let feel = |c: &Cloth| -> Cloth {
+                            let mut c = c.clone();
+                            let top = (0..c.positions().len())
+                                .max_by(|&a, &b| c.positions()[a].z.total_cmp(&c.positions()[b].z))
+                                .unwrap();
+                            let p0 = c.positions()[top];
+                            c.grasp_particle(0, top);
+                            for i in 1..=90 {
+                                c.step(CLOTH_DT, p0 + DVec3::X * (0.03 * f64::from(i) / 90.0));
+                            }
+                            c.release();
+                            for _ in 0..30 {
+                                c.step(CLOTH_DT, DVec3::Z);
+                            }
+                            c
+                        };
+                        let felt: Vec<(f64, Cloth)> = FRICTIONS
+                            .iter()
+                            .map(|&f| {
+                                let mut c = cloth.clone();
+                                c.friction = mu * f;
+                                (f, feel(&c))
+                            })
+                            .collect();
+                        let cell = |f: f64, off: [f64; 2]| -> Vec<f64> {
+                            let shift = DVec3::new(off[0], off[1], 0.0);
+                            let mut real = cloth.clone();
+                            real.friction = mu * f;
+                            real.shift(shift);
+                            let real = feel(&real);
+                            let mut seen = real.clone();
+                            seen.shift(-shift);
+                            let d = |c: &Cloth| {
+                                c.positions()
+                                    .iter()
+                                    .zip(seen.positions())
+                                    .map(|(a, b)| a.distance(*b))
+                                    .sum::<f64>()
+                            };
+                            // (`FEEL_IGNORE`: felt, but planned as before)
+                            let est = if std::env::var("FEEL_IGNORE").is_ok() {
+                                1.0
+                            } else {
+                                felt.iter()
+                                    .min_by(|a, b| d(&a.1).total_cmp(&d(&b.1)))
+                                    .unwrap()
+                                    .0
+                            };
+                            seen.friction = mu * est;
+                            let mut takes: Takes = Default::default();
+                            let Some(p) = choose(&seen, &mut takes) else {
+                                return vec![real.coverage(), 1000.0 + est];
+                            };
+                            let after = if real.friction == seen.friction && off == [0.0; 2] {
+                                p.after
+                            } else {
+                                let k = real.friction / seen.friction;
+                                two_arm_replay(&seen, q, p.way, p.fresh_take, &mut takes, k, off)
+                                    .ok()
+                                    .and_then(|r| r.after)
+                            };
+                            let mut log = after.map_or(vec![0.0], |a| run_at(a, est));
+                            if !estimate {
+                                log.push(1000.0 + est);
+                            }
+                            log
+                        };
+                        let nominal = if wanted("n") {
+                            cell(1.0, [0.0; 2])
+                        } else {
+                            Vec::new()
+                        };
+                        let held: Vec<Vec<f64>> = HELD_OUT
+                            .iter()
+                            .enumerate()
+                            .map(|(k, &(f, off))| {
+                                if wanted(&k.to_string()) {
+                                    cell(f, off)
+                                } else {
+                                    Vec::new()
+                                }
+                            })
+                            .collect();
+                        println!(
+                            "{}",
+                            json!({"name": name, "nominal": nominal, "held": held})
+                        );
+                        continue;
+                    }
                     println!(
                         "{}",
                         json!({"name": name, "way": p.way, "nominal": nominal, "held": held})
@@ -4712,6 +4887,83 @@ mod tests {
                 });
             }
         });
+    }
+    /// Probe: whether a short drag tells the table's friction: one hand
+    /// catches the cloth's highest point, drags it `FEEL_CM` cm along x
+    /// at 2 cm a second just over the table and lets go; the cloth played
+    /// at each held-out friction and judged against the cloth played at
+    /// each candidate (mean particle distance, nearest).
+    #[test]
+    #[ignore]
+    fn probe_feel() {
+        let cm: f64 = std::env::var("FEEL_CM").map_or(5.0, |v| v.parse().unwrap());
+        let feel = |c: &Cloth| -> Cloth {
+            let mut c = c.clone();
+            let top = (0..c.positions().len())
+                .max_by(|&a, &b| c.positions()[a].z.total_cmp(&c.positions()[b].z))
+                .unwrap();
+            let p0 = c.positions()[top];
+            c.grasp_particle(0, top);
+            let n = (cm / 2.0 * 60.0) as usize;
+            for i in 1..=n {
+                let tip = p0 + DVec3::X * (0.01 * cm * i as f64 / n as f64);
+                c.step(CLOTH_DT, tip);
+            }
+            c.release();
+            for _ in 0..30 {
+                c.step(CLOTH_DT, DVec3::Z);
+            }
+            c
+        };
+        const FRICTIONS: [f64; 5] = [0.5, 0.75, 1.0, 1.25, 1.5];
+        let (mut right, mut all) = (0, 0);
+        for (name, cloth) in crumples() {
+            if cloth.coverage() >= ALREADY_FLAT {
+                continue;
+            }
+            let at = |f: f64| {
+                let mut c = cloth.clone();
+                c.friction *= f;
+                feel(&c)
+            };
+            let cands: Vec<(f64, Cloth)> = FRICTIONS.iter().map(|&f| (f, at(f))).collect();
+            let mut line = format!("FEEL {name:8}");
+            let noise: f64 = std::env::var("NOISE_MM").map_or(0.0, |v| v.parse().unwrap()) * 1e-3;
+            let mut rng = SplitMix64::new(name.len() as u64 * 7919);
+            for truth in [0.7, 1.0, 1.3] {
+                // seen with each coordinate off by up to `NOISE_MM`, uniform
+                let seen: Vec<DVec3> = at(truth)
+                    .positions()
+                    .iter()
+                    .map(|p| {
+                        *p + DVec3::new(
+                            rng.uniform(-noise, noise),
+                            rng.uniform(-noise, noise),
+                            rng.uniform(-noise, noise),
+                        )
+                    })
+                    .collect();
+                let off = |c: &Cloth| {
+                    c.positions()
+                        .iter()
+                        .zip(&seen)
+                        .map(|(a, b)| a.distance(*b))
+                        .sum::<f64>()
+                        / c.positions().len() as f64
+                };
+                let (best, d) = cands
+                    .iter()
+                    .map(|(f, c)| (*f, off(c)))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .unwrap();
+                let ok = (best - truth).abs() < 0.2;
+                right += usize::from(ok);
+                all += 1;
+                line += &format!("  {truth}->{best} ({:.1} mm)", 1e3 * d);
+            }
+            eprintln!("{line}");
+        }
+        eprintln!("FEEL {right} of {all} within 0.2");
     }
     /// Probe: how the page leaves each `PICK` crumple (its two-arm
     /// spread and the fold), as a map of the grid: `.` on the table, `+`

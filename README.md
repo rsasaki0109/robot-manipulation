@@ -317,6 +317,29 @@ on the capture machine than the page reports, so that part says only "sped up".<
   further apart: the four scarves by the best way each 81–86% on
   average against 86%).
 
+  **Feeling the table's friction, measured and not kept.** The cells
+  still worst are those whose table is not as slippery as planned on
+  (friction ×0.7 or ×1.3). Judged from how the cloth lies after the
+  first spread, against that spread simulated at five frictions (×0.5,
+  0.75, 1, 1.25, 1.5; neither held-out one among them), the friction
+  comes out no better than chance, often the wrong way (towel0 at ×0.7
+  judged 1.5), and planning the fold and the second spread on it threw
+  towel7 at ×1.3 from 90% to 32%: from the first catch on, a cloth's
+  way is too unsteady to tell its table by. A short drag tells it: one
+  hand catches the highest point and drags it 3 cm over the table, and
+  the cloth as it then lies picks out the nearest of the five frictions
+  for 57 of 57 cloths and frictions (×0.7, 1, 1.3), with each coordinate
+  of what is seen off by up to ±5 mm too (independent per particle,
+  kinder than a camera's errors) (`probe_feel`). Planned on what it
+  felt, everything after on the 19 crumples (`probe_retry` with `FEEL`):
+  on the 38 cells at the other frictions, 22 flatter and 11 less than
+  planned as if the friction were as expected, the held-out cells 87.5%
+  → 89.1% on average and the worst of the four 77.4% → 82.0%. But the
+  drag moves the cloth before the spread is planned, and with it every
+  outcome: against not feeling at all, 94.1% → 93.3% flat on average,
+  90.0% → 89.1% on the held-out cells, the worst of the four 81.2% →
+  82.0%, within what any change moves these by. The page does not feel.
+
   **In air, at real fabric weights.** The page's cloths weighed what
   their bending had been tuned at, 500–900 g/m², and fell as if in a
   vacuum but for a damping that slowed them every way alike. They now
