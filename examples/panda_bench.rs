@@ -86,6 +86,8 @@ fn plan(input: &str, out: &str, overrides: &[String]) {
         serde_json::from_str(&std::fs::read_to_string(input).expect("read")).expect("json");
     let arm = Arc::new(panda());
     let scenes = scenes();
+    // `BENCH_SEED`: added to every query's seed, for further runs
+    let base: u64 = std::env::var("BENCH_SEED").map_or(0, |s| s.parse().expect("number"));
     let mut results = Vec::new();
     for (i, q) in doc["queries"].as_array().unwrap().iter().enumerate() {
         if q.get("moveit_valid").and_then(Value::as_bool) == Some(false) {
@@ -95,9 +97,9 @@ fn plan(input: &str, out: &str, overrides: &[String]) {
         let boxes = &scenes.iter().find(|s| s.0 == name).unwrap().1;
         let p = problem(&arm, boxes, floats(&q["start"]), floats(&q["goal"]));
         let pipeline = if overrides.is_empty() {
-            default_motion_pipeline(i as u64)
+            default_motion_pipeline(base + i as u64)
         } else {
-            panda_pipeline(&params, i as u64)
+            panda_pipeline(&params, base + i as u64)
         };
         let t = Instant::now();
         let d = pipeline.decide(&p);
