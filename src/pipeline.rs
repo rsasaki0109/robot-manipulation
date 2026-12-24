@@ -3,19 +3,21 @@
 use robot_foresight::HybridPipeline;
 
 use crate::{
-    AntipodalGraspSampler, AntipodalQualityCritic, DirectJointProposer, GraspCandidate,
-    GraspProblem, JointPathLengthCritic, JointTrajectory, MotionCertifier, MotionDurationCritic,
-    MotionProblem, MotionRiskCritic, ReachabilityCertifier, RrtConnectProposer,
+    AntipodalGraspSampler, AntipodalQualityCritic, DetourProposer, DirectJointProposer,
+    GraspCandidate, GraspProblem, JointPathLengthCritic, JointTrajectory, MotionCertifier,
+    MotionDurationCritic, MotionProblem, MotionRiskCritic, ReachabilityCertifier,
 };
 
-/// Direct and RRT-Connect proposers (both retimed around the forecast);
+/// Direct and RRT-Connect proposers (both retimed around the forecast;
+/// RRT-Connect only where the straight path is blocked, see
+/// [`DetourProposer`]);
 /// cost = duration + 0.1 x joint path length + 5 x integrated risk; gated by
 /// [`MotionCertifier`].
 #[must_use]
 pub fn default_motion_pipeline(seed: u64) -> HybridPipeline<MotionProblem, JointTrajectory> {
     HybridPipeline::new(seed)
         .with_proposer(DirectJointProposer::default())
-        .with_proposer(RrtConnectProposer::default())
+        .with_proposer(DetourProposer::default())
         .with_critic(1.0, MotionDurationCritic)
         .with_critic(0.1, JointPathLengthCritic)
         .with_critic(5.0, MotionRiskCritic::default())
