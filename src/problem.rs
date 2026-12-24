@@ -135,6 +135,7 @@ impl MotionProblem {
         // only those due are measured again. `check` measures the ones due
         // at u, or all of them without recording (`probe`), and is false
         // when one is too close.
+        let capsules = !self.chain.capsules.is_empty();
         let mut until_s: Vec<f64> = Vec::new();
         let mut until_p: Vec<f64> = Vec::new();
         let mut check = |u: f64,
@@ -148,14 +149,34 @@ impl MotionProblem {
                 *qi = x + (y - x) * u;
             }
             let due = |t: &Vec<f64>, k: usize| probe || t.get(k).is_none_or(|&t| t <= horizon);
-            if probe || until_s.is_empty() || until_s.iter().any(|&t| t <= u) {
-                self.chain
-                    .collision_spheres_with_carriers_into(q, &mut spheres, &mut on);
+            let pairs = self.chain.self_collision_pairs.len();
+            if until_p.len() != pairs {
+                until_p.clear();
+                until_p.resize(pairs, f64::NEG_INFINITY);
+            }
+            let spheres_due = probe || until_s.is_empty() || until_s.iter().any(|&t| t <= u);
+            let pairs_due = probe || until_p.iter().any(|&t| t <= u);
+            // the links placed once for everything measured at u
+            let frames =
+                (capsules && (spheres_due || pairs_due)).then(|| self.chain.link_frames(q));
+            if spheres_due {
+                if let Some(f) = &frames {
+                    spheres.clear();
+                    on.clear();
+                    self.chain
+                        .capsule_spheres_into(f, &mut spheres, Some(&mut on));
+                } else {
+                    self.chain
+                        .collision_spheres_with_carriers_into(q, &mut spheres, &mut on);
+                }
                 if until_s.len() != spheres.len() {
                     until_s.clear();
                     until_s.resize(spheres.len(), f64::NEG_INFINITY);
                 }
-                let mut hulls = HullClearance::default();
+                let mut hulls = HullClearance {
+                    frames: frames.clone(),
+                    links: Vec::new(),
+                };
                 for (k, (s, &c)) in spheres.iter().zip(&on).enumerate() {
                     if !due(until_s, k) {
                         continue;
@@ -172,16 +193,12 @@ impl MotionProblem {
                     }
                 }
             }
-            let pairs = self.chain.self_collision_pairs.len();
-            if until_p.len() != pairs {
-                until_p.clear();
-                until_p.resize(pairs, f64::NEG_INFINITY);
-            }
-            if probe || until_p.iter().any(|&t| t <= u) {
+            if pairs_due {
                 self.chain.self_gaps_of(
                     q,
                     |k| due(until_p, k),
                     SEGMENT_REFINE_M,
+                    frames.as_deref(),
                     &mut warm,
                     &mut gaps,
                 );

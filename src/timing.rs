@@ -80,6 +80,27 @@ pub fn time_scale_path(
     path: &[Vec<f64>],
     scaling: &TimeScaling,
 ) -> Result<JointTrajectory, ForesightError> {
+    retime(problem, path, scaling, true)
+}
+
+/// [`time_scale_path`] for a path whose every segment the caller has
+/// already found clear of `scaling.static_margin_m` along its whole length
+/// ([`MotionProblem::segment_is_clear`] or stricter): the segments are not
+/// checked again.
+pub(crate) fn time_scale_clear_path(
+    problem: &MotionProblem,
+    path: &[Vec<f64>],
+    scaling: &TimeScaling,
+) -> Result<JointTrajectory, ForesightError> {
+    retime(problem, path, scaling, false)
+}
+
+fn retime(
+    problem: &MotionProblem,
+    path: &[Vec<f64>],
+    scaling: &TimeScaling,
+    check_segments: bool,
+) -> Result<JointTrajectory, ForesightError> {
     if path.is_empty() || scaling.substeps == 0 || scaling.dt_s.is_nan() || scaling.dt_s <= 0.0 {
         return Err(ForesightError::InvalidInput(
             "empty path or invalid time scaling".into(),
@@ -102,12 +123,13 @@ pub fn time_scale_path(
     // The trajectory follows the path exactly, so the path must be clear
     // along its whole length, not only at the samples.
     if let Some(k) = path.windows(2).position(|w| {
-        !problem.segment_is_clear(
-            &w[0],
-            &w[1],
-            scaling.static_margin_m,
-            SEGMENT_CHECK_STEP_RAD,
-        )
+        check_segments
+            && !problem.segment_is_clear(
+                &w[0],
+                &w[1],
+                scaling.static_margin_m,
+                SEGMENT_CHECK_STEP_RAD,
+            )
     }) {
         return Err(ForesightError::NoSolution(format!(
             "path collides with the scene on segment {k}"

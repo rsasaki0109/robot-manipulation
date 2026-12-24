@@ -75,8 +75,8 @@ pub use grasp::{
 };
 pub use hull::ConvexHull;
 pub use motion::{
-    DirectJointProposer, JointPathLengthCritic, LearnedViaPointProposer, MotionCertifier,
-    MotionDurationCritic, MotionRiskCritic, RrtConnectProposer,
+    DetourProposer, DirectJointProposer, JointPathLengthCritic, LearnedViaPointProposer,
+    MotionCertifier, MotionDurationCritic, MotionRiskCritic, RrtConnectProposer,
 };
 pub use pipeline::{default_grasp_pipeline, default_motion_pipeline};
 pub use problem::MotionProblem;
