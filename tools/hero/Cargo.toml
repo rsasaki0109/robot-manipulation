@@ -19,6 +19,6 @@ imageproc = { version = "0.25", default-features = false }
 rne_math = { git = "https://github.com/rsasaki0109/RobotNativeEngine", rev = "9b8164de50a42c5ffe44bab8d62e781ae60027fa" }
 rne_render = { git = "https://github.com/rsasaki0109/RobotNativeEngine", rev = "9b8164de50a42c5ffe44bab8d62e781ae60027fa" }
 rne_render_wgpu = { git = "https://github.com/rsasaki0109/RobotNativeEngine", rev = "9b8164de50a42c5ffe44bab8d62e781ae60027fa" }
-robot_foresight = { git = "https://github.com/rsasaki0109/robot-foresight", rev = "0be79eba2f4775317faafa2a314928fe74e23812" }
+robot_foresight = { git = "https://github.com/rsasaki0109/robot-foresight", rev = "2bb12b873f1e7bb4ef7e521c6027d599c3100704" }
 robot_manipulation = { path = "../.." }
 serde_json = "1"

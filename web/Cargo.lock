@@ -44,7 +44,7 @@ dependencies = [
 [[package]]
 name = "robot_foresight"
 version = "0.1.0"
-source = "git+https://github.com/rsasaki0109/robot-foresight?rev=0be79eba2f4775317faafa2a314928fe74e23812#0be79eba2f4775317faafa2a314928fe74e23812"
+source = "git+https://github.com/rsasaki0109/robot-foresight?rev=2bb12b873f1e7bb4ef7e521c6027d599c3100704#2bb12b873f1e7bb4ef7e521c6027d599c3100704"
 dependencies = [
  "glam",
  "serde",
