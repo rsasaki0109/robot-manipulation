@@ -631,8 +631,26 @@ impl SerialChain {
         q: &[f64],
         warm: &mut crate::hull::WarmStarts,
     ) -> Vec<(f64, usize, usize)> {
+        let mut out = Vec::new();
+        self.self_gaps_of(q, |_| true, HULL_REFINE_M, warm, &mut out);
+        out.into_iter().flatten().collect()
+    }
+
+    /// [`Self::self_gaps_warm`] of the pairs `need` picks (by index into
+    /// [`Self::self_collision_pairs`]), into `out` (one entry per pair,
+    /// `None` for those not picked), refining with the hulls only capsule
+    /// gaps below `refine_below_m`.
+    pub(crate) fn self_gaps_of(
+        &self,
+        q: &[f64],
+        need: impl Fn(usize) -> bool,
+        refine_below_m: f64,
+        warm: &mut crate::hull::WarmStarts,
+        out: &mut Vec<Option<(f64, usize, usize)>>,
+    ) {
+        out.clear();
         if self.self_collision_pairs.is_empty() {
-            return Vec::new();
+            return;
         }
         let bodies = self.bodies(q);
         let refine = !self.hulls.is_empty() && !self.capsules.is_empty();
@@ -643,29 +661,34 @@ impl SerialChain {
         };
         // URDF link pairs already measured
         let mut measured: Vec<(&str, &str, f64)> = Vec::new();
-        self.self_collision_pairs
-            .iter()
-            .map(|&(i, j)| {
-                let mut gap = bodies[i].gap(&bodies[j]);
-                if refine && gap < HULL_REFINE_M {
-                    let (ni, nj) = (
-                        self.capsules[i].link_name.as_str(),
-                        self.capsules[j].link_name.as_str(),
-                    );
-                    let known = measured
-                        .iter()
-                        .find(|m| (m.0 == ni && m.1 == nj) || (m.0 == nj && m.1 == ni))
-                        .map(|m| m.2);
-                    let d = known.unwrap_or_else(|| {
-                        let d = self.link_hull_distance(ni, nj, &frames, warm);
-                        measured.push((ni, nj, d));
-                        d
-                    });
-                    gap = gap.max(d);
-                }
-                (gap, bodies[i].carrier, bodies[j].carrier)
-            })
-            .collect()
+        out.extend(
+            self.self_collision_pairs
+                .iter()
+                .enumerate()
+                .map(|(k, &(i, j))| {
+                    if !need(k) {
+                        return None;
+                    }
+                    let mut gap = bodies[i].gap(&bodies[j]);
+                    if refine && gap < refine_below_m {
+                        let (ni, nj) = (
+                            self.capsules[i].link_name.as_str(),
+                            self.capsules[j].link_name.as_str(),
+                        );
+                        let known = measured
+                            .iter()
+                            .find(|m| (m.0 == ni && m.1 == nj) || (m.0 == nj && m.1 == ni))
+                            .map(|m| m.2);
+                        let d = known.unwrap_or_else(|| {
+                            let d = self.link_hull_distance(ni, nj, &frames, warm);
+                            measured.push((ni, nj, d));
+                            d
+                        });
+                        gap = gap.max(d);
+                    }
+                    Some((gap, bodies[i].carrier, bodies[j].carrier))
+                }),
+        );
     }
 
     fn hulls_of<'s>(&'s self, name: &'s str) -> impl Iterator<Item = usize> + 's {
