@@ -61,7 +61,7 @@ impl Default for RrtConnectProposer {
             step_rad: 1.5,
             max_iterations: 20_000,
             shortcut_iterations: 40,
-            check_resolution_rad: 0.05,
+            check_resolution_rad: 0.5,
             scaling: TimeScaling::default(),
         }
     }

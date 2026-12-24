@@ -615,27 +615,28 @@ calls free is lost.
 Three runs of each planner (this crate with three seeds, MoveIt three
 times), ranges across the runs; the times vary as much between two runs
 of the same seed on this machine (median 3.0–3.9 ms, p95 27–35 ms for
-this crate on the second set).
+this crate on the second set, before the change below).
 
 Queries sampled free in this crate's model (300, all free for MoveIt):
 
 | | solved | median | p95 | median path | collision-free paths |
 |---|---|---|---|---|---|
-| robot_manipulation | 300/300 ×3 | 2.9–3.0 ms | 23–24 ms | 5.26–5.28 rad | 300/300 ×3 |
-| MoveIt 2 | 283–287/300 | 10.3–11.9 ms (own `planning_time` 6.4–7.5 ms) | 26–29 ms | 5.21–5.24 rad | 276–278 |
+| robot_manipulation | 300/300 ×3 | 2.5–2.7 ms | 19–22 ms | 5.26–5.28 rad | 300/300 ×3 |
+| MoveIt 2 | 283–289/300 | 11.6–12.0 ms (own `planning_time` 7.2–7.6 ms) | 26–28 ms | 5.22–5.28 rad | 273–277 |
 
 Queries sampled free in MoveIt's model (300):
 
 | | solved | median | p95 | median path | collision-free paths |
 |---|---|---|---|---|---|
-| robot_manipulation | 300/300 ×3 | 3.0–5.4 ms | 23–46 ms | 5.29–5.30 rad | 300/300 ×3 |
-| MoveIt 2 | 290–293/300 | 10.7–11.7 ms (own `planning_time` 6.5–7.3 ms) | 26–28 ms | 5.36–5.40 rad | 279–285 |
+| robot_manipulation | 300/300 ×3 | 2.7–3.5 ms | 21–29 ms | 5.29–5.30 rad | 300/300 ×3 |
+| MoveIt 2 | 284–292/300 | 12.1–13.2 ms (own `planning_time` 7.2–7.8 ms) | 27–31 ms | 5.33–5.37 rad | 279–284 |
 
 So this crate solves every query with a collision-free path, MoveIt
 misses 2–6% and returns a colliding path for a further 3%, and the
-median is 2–4× quicker (most queries need only the straight joint path,
-which this crate checks and retimes in about 3 ms). The p95, set by the
-queries that need a search, is no better: 23–46 ms against 26–29 ms.
+median is about 4× quicker (most queries need only the straight joint
+path, which this crate checks and retimes in about 3 ms). The p95, set by
+the queries that need a search, is lower in five of the six runs and
+level in the sixth (19–29 ms against 26–31 ms).
 
 MoveIt's failures are trajectories its own `ValidateSolution` rejected, and
 its colliding paths are ones that check passed: both come from collisions
@@ -648,8 +649,8 @@ differ (74 of the first set):
 
 | straight path blocked | solved | median | p95 | median path | collision-free paths |
 |---|---|---|---|---|---|
-| robot_manipulation | 74/74 ×3 | 16–18 ms | 36–46 ms | 6.53–6.72 rad | 74/74 ×3 |
-| MoveIt 2 | 57–61/74 | 18–22 ms | 40–44 ms | 6.88–6.93 rad | 50–52 |
+| robot_manipulation | 74/74 ×3 | 13–15 ms | 32–41 ms | 6.53–6.72 rad | 74/74 ×3 |
+| MoveIt 2 | 57–63/74 | 19–22 ms | 36–38 ms | 6.77–7.09 rad | 47–51 |
 
 MoveIt's times and lengths are over the queries it solved, which leaves
 out the hardest. The paths are short because shortcuts run between
@@ -662,8 +663,20 @@ goal is closer than that). The search gives up after 20 000 samples (about
 seed in twelve (4 of 50), and with 20 000 for none of 50. Restarting the
 trees every 2 000 or 5 000 samples instead of growing them did no better.
 
-The margins on the blocked queries are small: about 3 % shorter paths and
-a p95 that overlaps MoveIt's across runs, from one machine. Durations are not compared (velocity
+The edge check advanced at most 0.05 rad a step, a cap left from when
+edges were checked only at samples; the check is exact at any step, and
+capped at 0.5 rad, as the retimed path's check already was, the search
+takes the same decisions (the same paths, seed for seed) about a quarter
+sooner (blocked queries: median 17.5 → 13.3 ms, p95 about 41 → 33 ms over
+three seeds of each set). Kept from the same search: the three points in
+the middle each edge check looks at first (none or one is slower by a
+fifth to a half, seven is the same), the 2 mm edge slack (1 or 5 mm is
+the same), and edges kept whole (adding the clear part of a blocked edge
+to the tree is a quarter slower).
+
+The margins on the blocked queries are small: about 3 % shorter paths, a
+median about a third lower, and a p95 that still overlaps MoveIt's across
+runs (32–41 ms against 36–38 ms), from one machine. Durations are not compared (velocity
 limits only here, velocity and acceleration in MoveIt). Setup and caveats:
 `bench/moveit/README.md`.
 

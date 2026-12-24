@@ -231,7 +231,7 @@ impl Suite {
                     spec("rrt.step_rad", "RRT-Connect extension step (rad).", 0.05, 1.5, false, rrt.step_rad),
                     spec("rrt.max_iterations", "RRT-Connect sample budget before giving up.", 100.0, 50_000.0, true, rrt.max_iterations as f64),
                     spec("rrt.shortcut_iterations", "Random shortcut attempts on the found path: shorter paths, more time.", 0.0, 2000.0, true, rrt.shortcut_iterations as f64),
-                    spec("rrt.check_resolution_rad", "Largest step (rad) of the continuous edge collision check. Edges are checked along their whole length at any value; smaller steps only add checks.", 0.005, 0.3, false, rrt.check_resolution_rad),
+                    spec("rrt.check_resolution_rad", "Largest step (rad) of the continuous edge collision check. Edges are checked along their whole length at any value; smaller steps only add checks.", 0.005, 1.5, false, rrt.check_resolution_rad),
                     spec("scaling.dt_s", "Time step (s) of the retiming search and of the output waypoints.", 0.02, 0.5, false, ts.dt_s),
                     spec("scaling.substeps", "Path samples per retiming step at full speed.", 1.0, 16.0, true, ts.substeps as f64),
                     spec("scaling.static_margin_m", "Clearance (m) every planned sample must keep from obstacles and the arm itself.", 0.0, 0.05, false, ts.static_margin_m),
