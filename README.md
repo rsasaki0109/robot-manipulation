@@ -680,6 +680,56 @@ runs (32–41 ms against 36–38 ms), from one machine. Durations are not compar
 limits only here, velocity and acceleration in MoveIt). Setup and caveats:
 `bench/moveit/README.md`.
 
+## Against plainmp
+
+[plainmp](https://github.com/HiroIshida/plainmp) (C++ with Python
+bindings) is a planner built for speed. Its README reports Panda queries
+in 0.17–0.65 ms and timings within 1.1–12.5× of VAMP's.
+`bench/plainmp/plainmp_bench.py` plans the same queries with it (0.3.9,
+its default `PlainmpRRTC`, 0.05 rad between checked states as in its own
+benchmark, 5 s timeout; with and without its shortcut), on the same
+machine, three runs each, and the paths are checked with MoveIt's
+collision checker as above. Times are of the whole `solve()` call and
+over the queries solved, as in the MoveIt tables. This crate's times also
+include retiming and certification, about 3 ms; plainmp returns a
+geometric path only.
+
+| first set (300) | solved | collision-free paths (MoveIt) | median | p95 | median path |
+|---|---|---|---|---|---|
+| robot_manipulation | 300 | 300 | 2.5–2.7 ms | 19–23 ms | 5.26–5.28 rad |
+| MoveIt 2 | 283–289 | 273–277 | 11.6–12.0 ms | 26–28 ms | 5.22–5.28 rad |
+| plainmp | 256 | 213–220 | 0.08–0.18 ms | 0.2–0.4 ms | 6.5–6.9 rad |
+| **straight path blocked (74)** | | | | | |
+| robot_manipulation | 74 | 74 | 13–15 ms | 32–41 ms | 6.53–6.72 rad |
+| MoveIt 2 | 57–63 | 47–51 | 19–22 ms | 36–38 ms | 6.77–7.09 rad |
+| plainmp | 62 | 28–32 | 0.10–0.24 ms | 0.2–0.5 ms | 7.9–9.0 rad |
+
+On the second set (sampled free in MoveIt's model), plainmp solves 263
+and 214–225 of its paths are collision-free, in a median of 0.08–0.16 ms
+(p95 0.2–0.4 ms) with paths of 6.8–7.2 rad.
+
+plainmp is 15–100× quicker, and per query this crate is not close to
+it. What the time buys differs:
+
+- plainmp models the arm with spheres and checks the self-collision pairs
+  its configuration lists. On the 3000 random states, 265 that MoveIt
+  finds colliding (76, 119 and 70 by scene) are free for plainmp, and
+  138 that MoveIt finds free collide. This crate agrees with MoveIt on
+  every one.
+- So 44 queries of the first set and 37 of the second start or end in
+  collision for plainmp and are not attempted, and 14–17% of the paths it
+  returns collide in MoveIt's check (half of those of the blocked
+  queries), most in the table scene. This crate returns a collision-free
+  path for every query.
+- Its paths are 25–30% longer, with the shortcut too.
+
+Caveats: plainmp loads the Panda URDF from scikit-robot's models, which
+this machine could not download; it was given MoveIt's
+(`moveit_resources_panda_description`), and a difference in link frames
+between the two would misplace its spheres. plainmp's README notes its
+dependence on the sphere approximation. A finer resolution or larger
+spheres would trade some of its speed for validity, and were not tried.
+
 ## Tuning with an agent
 
 `robot-manipulation-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)

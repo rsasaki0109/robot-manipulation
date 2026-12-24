@@ -31,6 +31,19 @@ python3 bench/moveit/summary.py target/bench/queries.json target/bench/ours.json
 Further runs of this crate with other seeds: `BENCH_SEED=1000` (added to
 every query's seed) before `panda_bench plan`.
 
+plainmp (`bench/plainmp/plainmp_bench.py`), in a virtualenv with
+`pip install plainmp` (needs `libompl-dev libeigen3-dev libspatialindex-dev`)
+and without ROS sourced, then validated and compared as above:
+
+```bash
+python3 bench/plainmp/plainmp_bench.py target/bench/queries.json target/bench/plainmp.json [shortcut]
+python3.12 bench/moveit/moveit_bench.py validate target/bench/queries.json target/bench/plainmp.json
+```
+
+It needs the Panda URDF at `~/.skrobot/franka_description/panda.urdf`;
+the comparison used MoveIt's, with the meshes beside it and `package://`
+paths made absolute.
+
 Free-space agreement of the two collision models, and a second query set
 sampled free in MoveIt's model (plan, validate and summarize it as above,
 with `--no-blocked` for `summary.py`):
