@@ -330,8 +330,10 @@ function stepPlayback(dt) {
   applySample(s, Math.min(s.q.length - 1, Math.floor(p.t)), p.obj);
 }
 
+let handMesh = null; // the hand of the Plan tab, moved by samples that carry it
 function applySample(s, i, obj) {
   const k = s.q.length > 1 ? (i + 1) / s.q.length : 1;
+  if (s.hand && handMesh && s.hand[i]) handMesh.position.fromArray(s.hand[i]);
   arm.set(s.q[i], s.o ? s.o[i] : s.opening[0] + (s.opening[1] - s.opening[0]) * k);
   if (s.q2) arm2.set(s.q2[i], s.o2 ? s.o2[i] : s.opening2[0] + (s.opening2[1] - s.opening2[0]) * k);
   if (obj && s.object && s.object[i]) {
@@ -466,6 +468,16 @@ const modes = {};
   for (const s of INIT.scenes) sceneSel.add(new Option(s.name.replace('_', ' + '), s.name));
   sceneSel.value = 'table_post';
 
+  // a hand resting in the workspace (drawn as the sphere the planner sees)
+  handMesh = new THREE.Mesh(new THREE.SphereGeometry(0.06, 32, 16),
+    new THREE.MeshStandardMaterial({ color: 0xf0b48a, roughness: 0.6 }));
+  handMesh.castShadow = true;
+  handMesh.visible = false;
+  handMesh.userData.editable = false;
+  group.add(handMesh);
+  const handOn = () => $('handon').checked;
+  let handHome = null; // where the user left the hand (it is put back after a take)
+
   function loadScene(name) {
     for (const m of meshes) group.remove(m);
     if (benchLines) { group.remove(benchLines); benchLines = null; }
@@ -508,6 +520,7 @@ const modes = {};
 
   transform.addEventListener('objectChange', () => {
     if (mode !== 'plan') return;
+    if (selected === handMesh) { handHome = handMesh.position.clone(); return; }
     if (selected && selected !== goal) {
       // keep boxes above the floor and non-degenerate
       selected.scale.set(Math.max(0.02, Math.abs(selected.scale.x)), Math.max(0.02, Math.abs(selected.scale.y)),
@@ -522,6 +535,40 @@ const modes = {};
     await nextFrame();
     const t0 = performance.now();
     try {
+      if (handOn()) {
+        handHome = handHome ?? handMesh.position.clone();
+        handMesh.position.copy(handHome);
+        const leave = +$('handleave').value;
+        const r = call({ cmd: 'plan_hand', start: arm.q, goal: goalQ, boxes: boxes(), seed: seed++,
+          hand: { pos: handHome.toArray(), leave_s: leave, radius: 0.06 } });
+        const ms = performance.now() - t0;
+        if (pathLine) group.remove(pathLine);
+        if (benchLines) { group.remove(benchLines); benchLines = null; }
+        pathLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints(r.tool_path.map(v3)),
+          new THREE.LineBasicMaterial({ color: 0x58a6ff }));
+        group.add(pathLine);
+        const b = r.info.blind;
+        const blind = !b ? 'no plan'
+          : b.hits_hand_at_s == null ? `misses it (${b.duration_s.toFixed(2)} s)`
+            : `hits it at ${b.hits_hand_at_s.toFixed(2)} s`;
+        stats([
+          ['hand', `rests ${leave} s, then withdraws (forecast given to the planner)`],
+          ['planning time', `${ms.toFixed(1)} ms, both plans`],
+          ['with the forecast', `${r.info.wait_s > 0 ? `waits ${r.info.wait_s.toFixed(1)} s, ` : ''}arrives at ${r.info.duration_s.toFixed(2)} s`],
+          ['closest to the hand', cm(r.info.closest_m)],
+          ['planned blind to it', blind],
+          ['pace', "a real cell's joint speeds; the hand keeps its own clock"],
+        ]);
+        log(`around the hand: ${r.info.wait_s > 0 ? `waited ${r.info.wait_s.toFixed(1)} s` : 'no wait'}, closest ${cm(r.info.closest_m)}; blind: ${blind}`, 'ok');
+        select(null);
+        await play([{ label: 'moving around the hand', q: r.q, opening: [OPEN, OPEN], object: null, hand: r.hand }]);
+        await new Promise((res) => setTimeout(res, 400));
+        handMesh.position.copy(handHome);
+        select(goal);
+        updateGhost();
+        setBusy(false);
+        return;
+      }
       const r = call({ cmd: 'plan', start: arm.q, goal: goalQ, boxes: boxes(), seed: seed++ });
       const ms = performance.now() - t0;
       if (pathLine) group.remove(pathLine);
@@ -551,6 +598,19 @@ const modes = {};
     planTo(ghostQ);
   };
   $('home').onclick = () => planTo(HOME);
+  $('handon').onchange = () => {
+    handMesh.visible = handOn();
+    if (handOn()) {
+      // halfway between the gripper and the goal, a little higher
+      const tip = new THREE.Vector3().setFromMatrixPosition(arm.tool);
+      handMesh.position.copy(tip.lerp(goal.position, 0.5));
+      handMesh.position.z = Math.max(0.1, handMesh.position.z + 0.05);
+      handHome = handMesh.position.clone();
+      select(handMesh);
+      log('drag the hand; it is forecast to rest, then withdraw away from the arm', 'info');
+    } else if (selected === handMesh) select(goal);
+  };
+  $('handleave').oninput = (e) => { $('handleavev').textContent = `${e.target.value} s`; };
 
   // In-page benchmark: random free start/goal pairs in the scene as it is,
   // each planned by the library's default pipeline (only that call timed),
@@ -686,7 +746,8 @@ const modes = {};
     },
     click(ray) {
       if (busy) return;
-      const hit = ray.intersectObjects([...meshes.filter((m) => m.userData.editable), ...goal.children])[0];
+      const hand = handMesh.visible ? [handMesh] : [];
+      const hit = ray.intersectObjects([...meshes.filter((m) => m.userData.editable), ...goal.children, ...hand])[0];
       if (!hit) return select(goal);
       transform.setMode('translate');
       select(goal.children.includes(hit.object) ? goal : hit.object);

@@ -19,7 +19,9 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use glam::{DAffine3, DMat3, DQuat, DVec3};
-use robot_foresight::{HybridPipeline, SplitMix64};
+use robot_foresight::{
+    AgentForecast, ForecastSet, HybridPipeline, SplitMix64, TimedState, TrajectoryMode,
+};
 use robot_manipulation::tuning::{panda, panda_scenes, static_problem};
 use robot_manipulation::{
     action_reading, aligned_by_jaws, default_motion_pipeline, joints_at, limit_use, retime_samples,
@@ -124,6 +126,7 @@ pub fn handle(request: &str) -> String {
                 "check" => check(&req),
                 "ik" => ik_request(&req),
                 "plan" => plan_request(&req),
+                "plan_hand" => plan_hand(&req),
                 "bench_pair" => bench_pair(&req),
                 "bench_plan" => bench_plan(&req),
                 "path_clearance" => path_clearance(&req),
@@ -496,6 +499,140 @@ fn plan_request(req: &Value) -> Res<Value> {
         .map(|q| arm.end_effector(q).translation.to_array())
         .collect();
     Ok(json!({ "q": q, "tool_path": tool, "info": info }))
+}
+
+/// How long (s) the hand of [`plan_hand`] takes to withdraw, and how far
+/// (m).
+const HAND_LEAVE_S: f64 = 0.5;
+const HAND_RISE_M: f64 = 0.6;
+
+/// The way the hand at `at` withdraws: level, away from the arm's base.
+fn hand_away(at: DVec3) -> DVec3 {
+    DVec3::new(at.x, at.y, 0.0)
+        .try_normalize()
+        .unwrap_or(DVec3::X)
+}
+
+/// Where the hand of [`plan_hand`] is at `t_s`: still at `at` until
+/// `leave_s`, then withdrawn level, away from the arm.
+fn hand_at(at: DVec3, leave_s: f64, t_s: f64) -> DVec3 {
+    at + hand_away(at) * HAND_RISE_M * ((t_s - leave_s) / HAND_LEAVE_S).clamp(0.0, 1.0)
+}
+
+/// That hand as the planner knows it: a forecast with one mode.
+fn hand_forecast(at: DVec3, leave_s: f64, radius_m: f64) -> ForecastSet {
+    let state = |t_s: f64, moving: bool| TimedState {
+        t_s,
+        position_m: hand_at(at, leave_s, t_s),
+        velocity_mps: if moving {
+            hand_away(at) * HAND_RISE_M / HAND_LEAVE_S
+        } else {
+            DVec3::ZERO
+        },
+    };
+    ForecastSet {
+        created_at_s: 0.0,
+        horizon_s: leave_s + 30.0,
+        agents: vec![AgentForecast {
+            agent_id: 1,
+            radius_m,
+            half_height_m: 0.0,
+            sigma0_m: 0.01,
+            sigma_growth_mps: 0.0,
+            modes: vec![TrajectoryMode {
+                probability: 1.0,
+                states: vec![
+                    state(0.0, false),
+                    state(leave_s, false),
+                    state(leave_s + HAND_LEAVE_S, true),
+                    state(leave_s + 30.0, false),
+                ],
+            }],
+        }],
+    }
+}
+
+/// Plans `start` to `goal` among `boxes` with a hand in the workspace
+/// (`hand`: `{pos, leave_s, radius}`): it rests at `pos` and withdraws
+/// level, away from the arm, at `leave_s`, and the planner is told so. The arm is planned at
+/// a real cell's pace (the hand's clock is not slowed), and the same query
+/// planned blind to the hand is checked against it. Joints and the hand's
+/// centre every [`DT`], and how the two plans fare.
+fn plan_hand(req: &Value) -> Res<Value> {
+    let start = joints(&req["start"], &arm())?;
+    let goal = joints(&req["goal"], &arm())?;
+    let scene = boxes(&req["boxes"])?;
+    let seed = req["seed"].as_u64().unwrap_or(1);
+    let h = &req["hand"];
+    let at = DVec3::from_array(vec3(&h["pos"])?.to_array());
+    let leave_s = h["leave_s"].as_f64().unwrap_or(2.0).clamp(0.0, 10.0);
+    let radius_m = h["radius"].as_f64().unwrap_or(0.06).clamp(0.02, 0.2);
+    // the joints at the cell's pace, so the plan's times are the cell's
+    let mut slow = (*arm()).clone();
+    let limits = cell_limits();
+    for (j, v) in slow.joints.iter_mut().zip(&limits.velocity) {
+        j.max_velocity = v * ONE_ARM_SHARE;
+    }
+    let slow = Arc::new(slow);
+    let mut p = static_problem(&slow, &scene, start.clone(), goal.clone());
+    if p.static_clearance(&goal) <= 0.0 {
+        return Err("the goal configuration is in collision".into());
+    }
+    p.forecast = Arc::new(hand_forecast(at, leave_s, radius_m));
+    p.max_duration_s = leave_s + 20.0;
+    if p.agent_clearance(&goal, leave_s + HAND_LEAVE_S + 1.0) <= 0.0 {
+        return Err("the goal is where the hand withdraws to".into());
+    }
+    if p.agent_clearance(&start, 0.0) <= 0.0 {
+        return Err("the arm starts inside the hand".into());
+    }
+    let d = default_motion_pipeline(seed).decide(&p);
+    let Some(sel) = d.selected() else {
+        return Err(format!(
+            "no path keeps clear of the hand and the scene: {}",
+            d.summary()
+        ));
+    };
+    let traj = &sel.candidate.solution;
+    let end = traj.end_t_s().max(leave_s + HAND_LEAVE_S) + 0.5;
+    let n = (end / DT).ceil() as usize;
+    let mut q = Vec::with_capacity(n);
+    let mut hand = Vec::with_capacity(n);
+    let mut closest = f64::INFINITY;
+    for i in 1..=n {
+        let t = i as f64 * DT;
+        let qi = traj
+            .q_at(t.min(traj.end_t_s()))
+            .unwrap_or_else(|| goal.clone());
+        closest = closest.min(p.agent_clearance(&qi, t));
+        hand.push(hand_at(at, leave_s, t).to_array());
+        q.push(qi);
+    }
+    let tool: Vec<[f64; 3]> = q
+        .iter()
+        .map(|q| slow.end_effector(q).translation.to_array())
+        .collect();
+    // the same query planned without the forecast, played against the hand
+    let mut blind_p = p.clone();
+    blind_p.forecast = Arc::new(ForecastSet::empty(0.0));
+    let blind = default_motion_pipeline(seed)
+        .decide(&blind_p)
+        .into_solution()
+        .map(|b| {
+            let m = (b.end_t_s() / (DT / 4.0)).ceil() as usize;
+            let hit = (0..=m)
+                .map(|i| i as f64 * DT / 4.0)
+                .find(|&t| b.q_at(t).is_some_and(|qb| p.agent_clearance(&qb, t) <= 0.0));
+            json!({ "duration_s": b.end_t_s(), "hits_hand_at_s": hit })
+        });
+    let info = json!({
+        "proposer": sel.candidate.proposer,
+        "duration_s": traj.end_t_s(),
+        "wait_s": traj.wait_time_s(),
+        "closest_m": finite(closest),
+        "blind": blind,
+    });
+    Ok(json!({ "q": q, "hand": hand, "tool_path": tool, "info": info }))
 }
 
 /// A random query for the in-page benchmark: a start and a goal drawn
@@ -3615,6 +3752,28 @@ mod tests {
         assert!(goal.is_array(), "{goal}");
         let plan = call(json!({"cmd": "plan", "start": HOME, "goal": goal, "boxes": scene}));
         assert!(plan["q"].as_array().unwrap().len() > 5, "{plan}");
+    }
+
+    #[test]
+    fn plans_around_a_hand_the_blind_plan_would_hit() {
+        let a = arm();
+        let mut goal = HOME.to_vec();
+        goal[0] += 1.6;
+        // the hand where the straight path's tool passes halfway
+        let mid: Vec<f64> = HOME.iter().zip(&goal).map(|(x, y)| 0.5 * (x + y)).collect();
+        let at = a.end_effector(&mid).translation.to_array();
+        let r = call(
+            json!({"cmd": "plan_hand", "start": HOME, "goal": goal, "boxes": [],
+            "hand": {"pos": at, "leave_s": 2.0, "radius": 0.06}}),
+        );
+        let info = &r["info"];
+        assert!(info.is_object(), "{r}");
+        assert!(info["closest_m"].as_f64().unwrap() > 0.0, "{info}");
+        assert!(info["blind"]["hits_hand_at_s"].is_number(), "{info}");
+        assert_eq!(
+            r["q"].as_array().unwrap().len(),
+            r["hand"].as_array().unwrap().len()
+        );
     }
 
     #[test]

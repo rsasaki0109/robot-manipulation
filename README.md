@@ -84,7 +84,12 @@ on the capture machine than the page reports, so that part says only "sped up".<
 
 - **Plan**: drag the goal gripper and the obstacles; the ghost arm is the
   pose IK solution (red when it collides), and *Plan & move* runs
-  `default_motion_pipeline` in the page. *Benchmark* plans 100 random
+  `default_motion_pipeline` in the page. With *A hand in the way* a hand
+  rests where you drag it and withdraws after the time you set; the
+  planner is given that forecast, and the arm, at a real cell's joint
+  speeds, is timed around it (it waits only as long as it must). The same
+  query planned blind to the hand is played against it, and the page
+  says when it would have hit. *Benchmark* plans 100 random
   queries (start and goal clear of the scene as it stands, obstacles you
   moved or added included), times the planner alone, draws every path,
   and checks each path again every 0.01 rad to report the least

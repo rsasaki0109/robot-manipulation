@@ -23,7 +23,7 @@
     </nav>
 
     <section data-for="plan">
-      <p class="hint">Drag the <b class="goal">goal gripper</b>. Click an obstacle to move it (<kbd>R</kbd> resize, <kbd>T</kbd> move). The ghost arm is the IK solution: green when free, red when it collides.</p>
+      <p class="hint">Drag the <b class="goal">goal gripper</b>. Click an obstacle to move it (<kbd>R</kbd> resize, <kbd>T</kbd> move). The ghost arm is the IK solution: green when free, red when it collides. With a hand in the way, the planner is given its forecast: it rests, then withdraws, and the arm is timed around it.</p>
       <label>Scene
         <select id="scene"></select>
       </label>
@@ -32,6 +32,8 @@
         <button id="plan" class="primary">Plan &amp; move</button>
         <button id="randgoal">Random goal</button>
       </div>
+      <label><input id="handon" type="checkbox"> A <b class="hand">hand</b> in the way, leaving after</label>
+      <label class="sub"><input id="handleave" type="range" min="0" max="4" step="0.5" value="2"> <span id="handleavev">2 s</span></label>
       <div class="row">
         <button id="addbox">Add box</button>
         <button id="delbox" disabled>Delete box</button>
