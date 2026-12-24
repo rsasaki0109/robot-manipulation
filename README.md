@@ -600,6 +600,14 @@ Dependencies: `robot_foresight`, `glam`, `serde`, `roxmltree`.
 
 ## Against MoveIt 2
 
+![Median planning time against the share of queries answered with a collision-free path, for robot_manipulation, MoveIt 2 and plainmp](docs/planner_comparison.svg)
+
+Each dot is one run of one query set (details below and in "Against
+plainmp"); up and left is better. A query counts when the planner
+returned a path that MoveIt's own collision checker finds free; plainmp's
+share includes the queries it does not attempt because their start or
+goal collides in its sphere model. Drawn by `bench/plot_comparison.py`.
+
 `bench/moveit` plans the same Franka Panda queries with this crate and with
 MoveIt 2 (ROS 2 Jazzy, OMPL RRTConnect, `moveit_resources_panda`), in three
 scenes (no obstacles, a table with a post, a bookcase), and checks every
