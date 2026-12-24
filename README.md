@@ -84,7 +84,12 @@ on the capture machine than the page reports, so that part says only "sped up".<
 
 - **Plan**: drag the goal gripper and the obstacles; the ghost arm is the
   pose IK solution (red when it collides), and *Plan & move* runs
-  `default_motion_pipeline` in the page. *Benchmark* plans 100 random
+  `default_motion_pipeline` in the page. With *A hand in the way* a hand
+  rests where you drag it and withdraws after the time you set; the
+  planner is given that forecast, and the arm, at a real cell's joint
+  speeds, is timed around it (it waits only as long as it must). The same
+  query planned blind to the hand is played against it, and the page
+  says when it would have hit. *Benchmark* plans 100 random
   queries (start and goal clear of the scene as it stands, obstacles you
   moved or added included), times the planner alone, draws every path,
   and checks each path again every 0.01 rad to report the least
@@ -725,6 +730,11 @@ pairs, none above 5%. Placing only the capsules with a sphere due cut
 (coordinates stored as columns) added 4% and ran slower. Neither was
 kept; plainmp's lead comes from checking points of a sphere model rather
 than whole motions of the meshes' hulls, not from vector instructions.
+A sphere screen in front of the exact check (an edge refused where a
+capsule's axis enters a box at 1, 3 or 7 evenly spaced points) changed
+no path and saved nothing: the exact check already looks at the middle
+of an edge first, and an edge that is clear has to be checked whole
+either way. Blocked-query medians were 6.8–9.7 ms against 6.3–6.5 ms.
 
 On the blocked queries: about 3 % shorter paths, a median a third to a
 half of MoveIt's and a p95 about half (17–26 ms against 36–38 ms), from

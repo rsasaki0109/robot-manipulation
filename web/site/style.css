@@ -20,7 +20,7 @@ body { display: flex; }
 h1 { font-size: 18px; margin: 0 0 4px; }
 .muted { color: var(--muted); font-size: 12px; margin: 0; }
 .hint { color: var(--muted); font-size: 13px; margin: 0 0 10px; }
-.hint b.goal { color: var(--green); } .hint b.obj { color: #d2a8ff; } .hint b.place { color: var(--blue); }
+.hint b.goal { color: var(--green); } b.hand { color: #f0b48a; } .hint b.obj { color: #d2a8ff; } .hint b.place { color: var(--blue); }
 .hint b.steel { color: #c9d1d9; } .hint b.dots { color: var(--blue); } .hint b.com { color: var(--orange); }
 #tabs { display: flex; gap: 4px; }
 #tabs button { flex: 1; }
@@ -67,3 +67,4 @@ footer a { color: var(--blue); }
 #benchplot text { fill: var(--muted); font-size: 10px; }
 #benchplot .key { display: flex; gap: 12px; margin-top: 2px; }
 #benchplot .key i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
+label.sub { padding-left: 24px; }
