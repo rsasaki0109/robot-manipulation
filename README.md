@@ -718,6 +718,14 @@ across obstacles find many paths that fail. On the blocked queries the
 median was 7–10 ms against 6–9 ms, the p95 13–27 ms against 11–22 ms, and
 the slowest query 4.2 s against 0.6 s.
 
+Vectorizing the checks found little to vectorize: the instructions spread
+over link placement, sphere-box distances, GJK on the hulls and the self
+pairs, none above 5%. Placing only the capsules with a sphere due cut
+5% of the instructions; scanning hull vertices four lanes at a time
+(coordinates stored as columns) added 4% and ran slower. Neither was
+kept; plainmp's lead comes from checking points of a sphere model rather
+than whole motions of the meshes' hulls, not from vector instructions.
+
 On the blocked queries: about 3 % shorter paths, a median a third to a
 half of MoveIt's and a p95 about half (17–26 ms against 36–38 ms), from
 one machine. Durations are not compared (velocity
