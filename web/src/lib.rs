@@ -4752,7 +4752,55 @@ mod tests {
                         }
                         log
                     };
+                    // the friction felt after the first spread
+                    // (`FEEL_AFTER`): one hand drags the highest point 3 cm
+                    // along x and lets go; the cloth as it then lies against
+                    // that drag simulated from how it lay before, at each of
+                    // `FRICTIONS`
+                    let drag = |c: &Cloth| -> Cloth {
+                        let mut c = c.clone();
+                        let top = (0..c.positions().len())
+                            .max_by(|&a, &b| c.positions()[a].z.total_cmp(&c.positions()[b].z))
+                            .unwrap();
+                        let p0 = c.positions()[top];
+                        c.grasp_particle(0, top);
+                        for i in 1..=90 {
+                            c.step(CLOTH_DT, p0 + DVec3::X * (0.03 * f64::from(i) / 90.0));
+                        }
+                        c.release();
+                        for _ in 0..30 {
+                            c.step(CLOTH_DT, DVec3::Z);
+                        }
+                        settled(&c)
+                    };
+                    let feel_after = std::env::var("FEEL_AFTER").is_ok();
                     let run = |first: Cloth, seen_laid: Option<Cloth>| -> Vec<f64> {
+                        if feel_after {
+                            let felt = drag(&first);
+                            let d = |f: f64| {
+                                let mut c = first.clone();
+                                c.friction = mu * f;
+                                drag(&c)
+                                    .positions()
+                                    .iter()
+                                    .zip(felt.positions())
+                                    .map(|(a, b)| a.distance(*b))
+                                    .sum::<f64>()
+                            };
+                            let est = if std::env::var("FEEL_IGNORE").is_ok() {
+                                1.0
+                            } else {
+                                FRICTIONS
+                                    .iter()
+                                    .copied()
+                                    .min_by(|&a, &b| d(a).total_cmp(&d(b)))
+                                    .unwrap()
+                            };
+                            let mut log = run_at(felt, est);
+                            log.insert(0, -first.coverage());
+                            log.push(1000.0 + est);
+                            return log;
+                        }
                         let est = judge(seen_laid.as_ref().unwrap_or(&first));
                         run_at(first, est)
                     };

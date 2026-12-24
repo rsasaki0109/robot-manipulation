@@ -338,7 +338,12 @@ on the capture machine than the page reports, so that part says only "sped up".<
   drag moves the cloth before the spread is planned, and with it every
   outcome: against not feeling at all, 94.1% → 93.3% flat on average,
   90.0% → 89.1% on the held-out cells, the worst of the four 81.2% →
-  82.0%, within what any change moves these by. The page does not feel.
+  82.0%, within what any change moves these by. Felt only once the
+  first spread has left the cloth flat, for the fold and the second
+  spread alone (the first spread as now, `FEEL_AFTER`), likewise:
+  94.1% → 94.0% on average, 90.0% → 90.6% on the held-out cells, the
+  worst of the four 81.2% → 81.8%, 31 of the 95 cells flatter and 34
+  less. The page does not feel.
 
   **In air, at real fabric weights.** The page's cloths weighed what
   their bending had been tuned at, 500–900 g/m², and fell as if in a
