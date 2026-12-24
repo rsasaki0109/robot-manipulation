@@ -9,6 +9,17 @@ use glam::{DAffine3, DVec3};
 use crate::hull::{Points, WarmStarts};
 use crate::{ManipScene, SerialChain, Sphere, HULL_REFINE_M};
 
+/// When some sphere or pair is due to be measured again, every one due
+/// within this many of the last step's length is measured with it: fewer,
+/// longer steps than measuring each alone (about a third quicker than
+/// measuring all of them at every step; 2 is slower, 5 the same).
+const DUE_BATCH: f64 = 3.0;
+/// Along a motion, capsules this close (m) to the scene or to each other
+/// are measured again by their hulls. Farther, the capsule gap (a lower
+/// bound) gives a step about as long and costs no hull distance: 1 cm is
+/// a fifth quicker than [`HULL_REFINE_M`], and 5 mm no quicker.
+const SEGMENT_REFINE_M: f64 = 0.01;
+
 /// Plan a timed joint trajectory from `start_q` to `goal_q`.
 #[derive(Clone, Debug)]
 pub struct MotionProblem {
@@ -117,50 +128,98 @@ impl MotionProblem {
         let (mut q, mut spheres, mut on) =
             (a.to_vec(), Vec::with_capacity(64), Vec::with_capacity(64));
         let mut warm = WarmStarts::default();
-        // the largest safe step from u, or None when u itself is too close
-        let mut step_at = |u: f64, q: &mut Vec<f64>| -> Option<f64> {
+        let mut gaps = Vec::new();
+        // Each sphere (against the scene) and each self-collision pair
+        // stays clear from where it was last measured until `until` (a
+        // margin + s clear stays so for the next s / rate of the motion):
+        // only those due are measured again. `check` measures the ones due
+        // at u, or all of them without recording (`probe`), and is false
+        // when one is too close.
+        let mut until_s: Vec<f64> = Vec::new();
+        let mut until_p: Vec<f64> = Vec::new();
+        let mut check = |u: f64,
+                         horizon: f64,
+                         q: &mut Vec<f64>,
+                         probe: bool,
+                         until_s: &mut Vec<f64>,
+                         until_p: &mut Vec<f64>|
+         -> bool {
             for ((qi, x), y) in q.iter_mut().zip(a).zip(b) {
                 *qi = x + (y - x) * u;
             }
-            self.chain
-                .collision_spheres_with_carriers_into(q, &mut spheres, &mut on);
-            let mut du = max_du;
-            let mut hulls = HullClearance::default();
-            for (s, &c) in spheres.iter().zip(&on) {
-                let mut slack = self.scene.clearance(s.center_m, s.radius_m) - margin_m;
-                if slack < HULL_REFINE_M && self.refines_with_hulls() {
-                    slack = slack.max(hulls.of(self, q, c, &mut warm) - margin_m);
+            let due = |t: &Vec<f64>, k: usize| probe || t.get(k).is_none_or(|&t| t <= horizon);
+            if probe || until_s.is_empty() || until_s.iter().any(|&t| t <= u) {
+                self.chain
+                    .collision_spheres_with_carriers_into(q, &mut spheres, &mut on);
+                if until_s.len() != spheres.len() {
+                    until_s.clear();
+                    until_s.resize(spheres.len(), f64::NEG_INFINITY);
                 }
-                if slack.is_nan() || slack <= min_slack_m {
-                    return None;
+                let mut hulls = HullClearance::default();
+                for (k, (s, &c)) in spheres.iter().zip(&on).enumerate() {
+                    if !due(until_s, k) {
+                        continue;
+                    }
+                    let mut slack = self.scene.clearance(s.center_m, s.radius_m) - margin_m;
+                    if slack < SEGMENT_REFINE_M && self.refines_with_hulls() {
+                        slack = slack.max(hulls.of(self, q, c, &mut warm) - margin_m);
+                    }
+                    if slack.is_nan() || slack <= min_slack_m {
+                        return false;
+                    }
+                    if !probe {
+                        until_s[k] = u + slack / rate[c];
+                    }
                 }
-                du = du.min(slack / rate[c]);
             }
-            for (gap, c1, c2) in self.chain.self_gaps_warm(q, &mut warm) {
-                let slack = gap - 2.0 * margin_m;
-                if slack.is_nan() || slack <= 2.0 * min_slack_m {
-                    return None;
-                }
-                du = du.min(slack / pair_rate[c1.min(c2)][c1.max(c2)]);
+            let pairs = self.chain.self_collision_pairs.len();
+            if until_p.len() != pairs {
+                until_p.clear();
+                until_p.resize(pairs, f64::NEG_INFINITY);
             }
-            Some(du)
+            if probe || until_p.iter().any(|&t| t <= u) {
+                self.chain.self_gaps_of(
+                    q,
+                    |k| due(until_p, k),
+                    SEGMENT_REFINE_M,
+                    &mut warm,
+                    &mut gaps,
+                );
+                for (k, g) in gaps.iter().enumerate() {
+                    let Some((gap, c1, c2)) = *g else { continue };
+                    let slack = gap - 2.0 * margin_m;
+                    if slack.is_nan() || slack <= 2.0 * min_slack_m {
+                        return false;
+                    }
+                    if !probe {
+                        until_p[k] = u + slack / pair_rate[c1.min(c2)][c1.max(c2)];
+                    }
+                }
+            }
+            true
         };
         // A blocked motion is usually blocked in the middle: look there
         // first (any point that collides decides the answer).
         for u in [0.5, 0.25, 0.75] {
-            if step_at(u, &mut q).is_none() {
+            if !check(u, u, &mut q, true, &mut until_s, &mut until_p) {
                 return false;
             }
         }
-        let mut u = 0.0;
+        let (mut u, mut last) = (0.0, 0.0);
         loop {
-            let Some(du) = step_at(u, &mut q) else {
+            let horizon = u + DUE_BATCH * (u - last);
+            if !check(u, horizon, &mut q, false, &mut until_s, &mut until_p) {
                 return false;
-            };
+            }
             if u >= 1.0 {
                 return true;
             }
-            u = (u + du).min(1.0);
+            let next = until_s
+                .iter()
+                .chain(&until_p)
+                .fold(u + max_du, |m, &t| m.min(t));
+            last = u;
+            u = next.min(1.0);
         }
     }
 
