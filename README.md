@@ -725,6 +725,11 @@ pairs, none above 5%. Placing only the capsules with a sphere due cut
 (coordinates stored as columns) added 4% and ran slower. Neither was
 kept; plainmp's lead comes from checking points of a sphere model rather
 than whole motions of the meshes' hulls, not from vector instructions.
+A sphere screen in front of the exact check (an edge refused where a
+capsule's axis enters a box at 1, 3 or 7 evenly spaced points) changed
+no path and saved nothing: the exact check already looks at the middle
+of an edge first, and an edge that is clear has to be checked whole
+either way. Blocked-query medians were 6.8–9.7 ms against 6.3–6.5 ms.
 
 On the blocked queries: about 3 % shorter paths, a median a third to a
 half of MoveIt's and a p95 about half (17–26 ms against 36–38 ms), from
