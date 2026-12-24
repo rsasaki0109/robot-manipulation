@@ -84,7 +84,11 @@ on the capture machine than the page reports, so that part says only "sped up".<
 
 - **Plan**: drag the goal gripper and the obstacles; the ghost arm is the
   pose IK solution (red when it collides), and *Plan & move* runs
-  `default_motion_pipeline` in the page.
+  `default_motion_pipeline` in the page. *Benchmark* plans 100 random
+  queries (start and goal clear of the scene as it stands, obstacles you
+  moved or added included), times the planner alone, draws every path,
+  and checks each path again every 0.01 rad to report the least
+  clearance found. In WebAssembly it runs about twice as slow as native.
 - **Pick & place**: choose a cube, a tea box, a can, a bottle, a ball, a
   domino or a box too wide for the jaws, scale and turn it, and drag it and
   a place marker. Grasps are antipodal pairs sampled on the object's
@@ -713,6 +717,14 @@ clearance now costs about as much as an edge check, and trees grown
 across obstacles find many paths that fail. On the blocked queries the
 median was 7–10 ms against 6–9 ms, the p95 13–27 ms against 11–22 ms, and
 the slowest query 4.2 s against 0.6 s.
+
+Vectorizing the checks found little to vectorize: the instructions spread
+over link placement, sphere-box distances, GJK on the hulls and the self
+pairs, none above 5%. Placing only the capsules with a sphere due cut
+5% of the instructions; scanning hull vertices four lanes at a time
+(coordinates stored as columns) added 4% and ran slower. Neither was
+kept; plainmp's lead comes from checking points of a sphere model rather
+than whole motions of the meshes' hulls, not from vector instructions.
 
 On the blocked queries: about 3 % shorter paths, a median a third to a
 half of MoveIt's and a p95 about half (17–26 ms against 36–38 ms), from
