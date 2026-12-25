@@ -27,9 +27,9 @@ use robot_manipulation::{
     action_reading, aligned_by_jaws, default_motion_pipeline, joints_at, limit_use, retime_samples,
     sample_at, Aabb, ActivePolicy, AntipodalGraspSampler, AntipodalQualityCritic, BarObject, Cloth,
     ClothMove, DirectJointProposer, GraspOutcome, GraspProblem, HandEvent, JointRateLimits,
-    ManipAction, MotionCertifier, MotionDurationCritic, ObjectBelief, ObjectState, ParallelGripper,
-    PointCloud, ReachabilityCertifier, Reading, SerialChain, TwoHandScript, AIR_DENSITY,
-    ROLLOUT_FPS,
+    JointTrajectory, JointWaypoint, ManipAction, MotionCertifier, MotionDurationCritic,
+    ObjectBelief, ObjectState, ParallelGripper, PointCloud, ReachabilityCertifier, Reading,
+    SerialChain, TwoHandScript, AIR_DENSITY, ROLLOUT_FPS,
 };
 use serde_json::{json, Value};
 
@@ -502,6 +502,12 @@ fn plan_request(req: &Value) -> Res<Value> {
     Ok(json!({ "q": q, "tool_path": tool, "info": info }))
 }
 
+/// How far (m) the hand of [`plan_hand`] may be seen from its forecast
+/// before the arm is replanned, and how much longer (s) a hand still
+/// resting past its forecast is then expected to rest.
+const SEEN_OFF_M: f64 = 0.02;
+const REST_AGAIN_S: f64 = 1.0;
+
 /// How long (s) the hand of [`plan_hand`] takes to withdraw, and how far
 /// (m).
 const HAND_LEAVE_S: f64 = 0.5;
@@ -589,58 +595,144 @@ fn plan_hand(req: &Value) -> Res<Value> {
     }
     // `around: false` leaves the arm only the straight path, timed to the
     // hand (the default pipeline without its forecast detour)
-    let pipeline = if req["around"].as_bool().unwrap_or(true) {
-        default_motion_pipeline(seed)
-    } else {
-        HybridPipeline::new(seed)
-            .with_proposer(DirectJointProposer::default())
-            .with_critic(1.0, MotionDurationCritic)
-            .with_certifier(MotionCertifier::default())
+    let around_ok = req["around"].as_bool().unwrap_or(true);
+    let pipeline = |seed: u64| {
+        if around_ok {
+            default_motion_pipeline(seed)
+        } else {
+            HybridPipeline::new(seed)
+                .with_proposer(DirectJointProposer::default())
+                .with_critic(1.0, MotionDurationCritic)
+                .with_certifier(MotionCertifier::default())
+        }
     };
-    let d = pipeline.decide(&p);
+    let d = pipeline(seed).decide(&p);
     let Some(sel) = d.selected() else {
         return Err(format!(
             "no path keeps clear of the hand and the scene: {}",
             d.summary()
         ));
     };
-    let traj = &sel.candidate.solution;
-    let end = traj.end_t_s().max(leave_s + HAND_LEAVE_S) + 0.5;
-    let n = (end / DT).ceil() as usize;
-    let mut q = Vec::with_capacity(n);
-    let mut hand = Vec::with_capacity(n);
+    let first = sel.candidate.solution.clone();
+    // The hand as it actually goes: as forecast, unless `actual_leave_s`
+    // says it leaves later or sooner.
+    let actual_leave = h["actual_leave_s"]
+        .as_f64()
+        .unwrap_or(leave_s)
+        .clamp(0.0, 15.0);
+    let replan = req["replan"].as_bool().unwrap_or(true);
+    let mut real = p.clone();
+    real.forecast = Arc::new(hand_forecast(at, actual_leave, radius_m));
+    // Played every DT against the hand as it goes. Where the hand is seen
+    // more than SEEN_OFF_M from where it was forecast, it is forecast
+    // again from what is seen (still where it rested: resting another
+    // REST_AGAIN_S; on its way: leaving when its progress says it left),
+    // and the arm is replanned from where it will be one step later (the
+    // plan takes a step). Where no plan is found the arm holds still and
+    // tries again every step.
+    let (mut traj, mut expected_leave) = (first.clone(), leave_s);
+    let (mut q, mut hand, mut events) = (Vec::new(), Vec::new(), Vec::new());
     let mut closest = f64::INFINITY;
-    for i in 1..=n {
+    let mut holding = false;
+    let mut replans = 0usize;
+    let mut proposer = sel.candidate.proposer.clone();
+    let end_by = actual_leave + HAND_LEAVE_S + 20.0;
+    let mut i = 0usize;
+    loop {
+        i += 1;
         let t = i as f64 * DT;
-        let qi = traj
-            .q_at(t.min(traj.end_t_s()))
-            .unwrap_or_else(|| goal.clone());
-        closest = closest.min(p.agent_clearance(&qi, t));
-        hand.push(hand_at(at, leave_s, t).to_array());
+        let seen = hand_at(at, actual_leave, t);
+        let off = seen.distance(hand_at(at, expected_leave, t));
+        // once at the goal there is nothing left to replan
+        let parked = !holding
+            && t >= traj.end_t_s()
+            && dist(&traj.q_at(t).unwrap_or_default(), &goal) < 1e-6;
+        let retry = holding && i.is_multiple_of(3);
+        if replan && !parked && replans < 40 && (retry || off > SEEN_OFF_M) {
+            if off > SEEN_OFF_M {
+                let gone = seen.distance(at);
+                expected_leave = if gone < 1e-6 {
+                    t + REST_AGAIN_S
+                } else {
+                    t - gone / HAND_RISE_M * HAND_LEAVE_S
+                };
+            }
+            let t0 = t + DT;
+            let q0 = traj.q_at(t0).unwrap_or_else(|| goal.clone());
+            let mut rp = p.clone();
+            rp.start_q = q0.clone();
+            rp.start_t_s = t0;
+            rp.forecast = Arc::new(hand_forecast(at, expected_leave, radius_m));
+            rp.max_duration_s = expected_leave + 20.0;
+            if off > SEEN_OFF_M {
+                replans += 1;
+            }
+            let found = pipeline(seed + i as u64)
+                .decide(&rp)
+                .selected()
+                .map(|e| (e.candidate.solution.clone(), e.candidate.proposer.clone()));
+            holding = found.is_none();
+            let event = if let Some((tr, by)) = found {
+                traj = tr;
+                proposer = by.clone();
+                json!({ "t_s": t, "proposer": by, "hand_leaves_s": expected_leave })
+            } else {
+                traj = JointTrajectory {
+                    waypoints: vec![JointWaypoint { t_s: t0, q: q0 }],
+                };
+                json!({ "t_s": t, "proposer": null, "hand_leaves_s": expected_leave })
+            };
+            // a run of failed tries is one event
+            if !(holding
+                && events
+                    .last()
+                    .is_some_and(|e: &Value| e["proposer"].is_null()))
+            {
+                events.push(event);
+            }
+        }
+        let qi = traj.q_at(t).unwrap_or_else(|| goal.clone());
+        closest = closest.min(real.agent_clearance(&qi, t));
+        let arrived = !holding && t >= traj.end_t_s() && dist(&qi, &goal) < 1e-6;
+        hand.push(seen.to_array());
         q.push(qi);
+        if (arrived && t >= actual_leave.max(expected_leave) + HAND_LEAVE_S + 0.3) || t > end_by {
+            break;
+        }
     }
+    let arrived_s = q
+        .iter()
+        .position(|qi| dist(qi, &goal) < 1e-6)
+        .map(|k| (k + 1) as f64 * DT);
     let tool: Vec<[f64; 3]> = q
         .iter()
         .map(|q| slow.end_effector(q).translation.to_array())
         .collect();
-    // the same query planned without the forecast, played against the hand
+    // a plan played to the end against the hand as it goes: when it hits
+    let hits = |b: &JointTrajectory| {
+        let m = (b.end_t_s() / (DT / 4.0)).ceil() as usize;
+        (0..=m).map(|i| i as f64 * DT / 4.0).find(|&t| {
+            b.q_at(t)
+                .is_some_and(|qb: Vec<f64>| real.agent_clearance(&qb, t) <= 0.0)
+        })
+    };
+    // the first plan, never replanned
+    let kept = (actual_leave != leave_s).then(|| json!({ "hits_hand_at_s": hits(&first) }));
+    // the same query planned without the forecast
     let mut blind_p = p.clone();
     blind_p.forecast = Arc::new(ForecastSet::empty(0.0));
     let blind = default_motion_pipeline(seed)
         .decide(&blind_p)
         .into_solution()
         .map(|b| {
-            let m = (b.end_t_s() / (DT / 4.0)).ceil() as usize;
-            let hit = (0..=m)
-                .map(|i| i as f64 * DT / 4.0)
-                .find(|&t| b.q_at(t).is_some_and(|qb| p.agent_clearance(&qb, t) <= 0.0));
+            let hit = hits(&b);
             // its joints every DT, up to where it hits the hand
             let until = hit.unwrap_or(b.end_t_s());
             let q: Vec<Vec<f64>> = (1..=(until / DT).ceil().max(1.0) as usize)
                 .filter_map(|i| b.q_at((i as f64 * DT).min(until)))
                 .collect();
             let hand: Vec<[f64; 3]> = (1..=q.len())
-                .map(|i| hand_at(at, leave_s, i as f64 * DT).to_array())
+                .map(|i| hand_at(at, actual_leave, i as f64 * DT).to_array())
                 .collect();
             json!({ "duration_s": b.end_t_s(), "hits_hand_at_s": hit, "q": q, "hand": hand })
         });
@@ -652,10 +744,14 @@ fn plan_hand(req: &Value) -> Res<Value> {
         .map(|f| f.error.clone());
     let info = json!({
         "proposer": sel.candidate.proposer,
+        "last_proposer": proposer,
         "around_failed": around,
-        "duration_s": traj.end_t_s(),
-        "wait_s": traj.wait_time_s(),
+        "duration_s": first.end_t_s(),
+        "wait_s": first.wait_time_s(),
+        "arrived_s": arrived_s,
         "closest_m": finite(closest),
+        "replans": events,
+        "kept": kept,
         "blind": blind,
     });
     Ok(json!({ "q": q, "hand": hand, "tool_path": tool, "info": info }))
@@ -3819,6 +3915,46 @@ mod tests {
             assert!(info["wait_s"].as_f64().unwrap() < 1e-9, "{info}");
             assert!(info["closest_m"].as_f64().unwrap() > 0.0, "{info}");
         }
+    }
+
+    #[test]
+    fn replans_when_the_hand_does_not_leave_when_forecast() {
+        let a = arm();
+        let mut goal = HOME.to_vec();
+        goal[0] += 1.6;
+        let mid: Vec<f64> = HOME.iter().zip(&goal).map(|(x, y)| 0.5 * (x + y)).collect();
+        let at = a.end_effector(&mid).translation.to_array();
+        let run = |around: bool, actual: f64, replan: bool| {
+            call(
+                json!({"cmd": "plan_hand", "start": HOME, "goal": goal, "boxes": [],
+                "around": around, "replan": replan,
+                "hand": {"pos": at, "leave_s": 2.0, "actual_leave_s": actual, "radius": 0.06}}),
+            )["info"]
+                .clone()
+        };
+        // it stays 1.5 s or 4 s longer: the straight plan kept would hit it,
+        // replanned the arm waits on and arrives clear of it
+        for actual in [3.5, 6.0] {
+            let i = run(false, actual, true);
+            assert!(i["kept"]["hits_hand_at_s"].is_number(), "{i}");
+            assert!(!i["replans"].as_array().unwrap().is_empty(), "{i}");
+            assert!(i["closest_m"].as_f64().unwrap() > 0.0, "{i}");
+            assert!(i["arrived_s"].as_f64().unwrap() > actual, "{i}");
+        }
+        // without replanning the arm plays the first plan into the hand
+        let i = run(false, 3.5, false);
+        assert!(i["closest_m"].as_f64().unwrap() <= 0.0, "{i}");
+        // it leaves a second early: replanned, the arm goes sooner
+        let early = run(false, 1.0, true);
+        let on_time = run(false, 2.0, true);
+        assert!(
+            early["arrived_s"].as_f64().unwrap() < on_time["arrived_s"].as_f64().unwrap(),
+            "{early} {on_time}"
+        );
+        // going around, a hand that stays longer changes nothing
+        let i = run(true, 3.5, true);
+        assert!(i["replans"].as_array().unwrap().is_empty(), "{i}");
+        assert!(i["closest_m"].as_f64().unwrap() > 0.0, "{i}");
     }
 
     #[test]
