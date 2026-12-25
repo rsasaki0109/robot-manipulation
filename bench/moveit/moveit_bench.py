@@ -2,7 +2,7 @@
 
 python3.12 moveit_bench.py filter QUERIES.json      # mark moveit_valid in place
 python3.12 moveit_bench.py plan QUERIES.json OUT.json [planner_id] [timeout_s]
-python3.12 moveit_bench.py validate QUERIES.json RESULTS.json  # mesh-check paths
+python3.12 moveit_bench.py validate QUERIES.json RESULTS.json [step_rad]  # mesh-check paths
 python3.12 moveit_bench.py states STATES.json QUERIES.json     # free-space agreement
 python3.12 moveit_bench.py moveit-queries STATES.json QUERIES.json OUT.json  # MoveIt-free pairs
 """
@@ -29,6 +29,10 @@ def start():
         .moveit_cpp(file_path=os.path.join(HERE, "moveit_cpp.yaml"))
         .to_moveit_configs()
     ).to_dict()
+    # `LVSF`: OMPL's edge-check resolution for the arm, as a fraction of
+    # the state space's extent (MoveIt's default 0.005 when unset)
+    if os.environ.get("LVSF"):
+        cfg["ompl"]["panda_arm"]["longest_valid_segment_fraction"] = float(os.environ["LVSF"])
     m = MoveItPy(node_name="panda_bench", config_dict=cfg)
     return m, m.get_robot_model(), m.get_planning_scene_monitor()
 
@@ -205,4 +209,4 @@ if __name__ == "__main__":
     elif cmd == "states":
         states(*a)
     elif cmd == "validate":
-        validate(*a)
+        validate(a[0], a[1], *(float(x) for x in a[2:3]))

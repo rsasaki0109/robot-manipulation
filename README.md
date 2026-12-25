@@ -764,6 +764,35 @@ one machine. Durations are not compared (velocity
 limits only here, velocity and acceleration in MoveIt). Setup and caveats:
 `bench/moveit/README.md`.
 
+### Thin obstacles: MoveIt's speed–safety knob, not needed here
+
+MoveIt checks a motion at samples along it, so an arm can step over
+anything thinner than the gap between two samples. The documented fix is
+to lower `longest_valid_segment_fraction`, which costs planning time
+roughly in proportion. This crate checks each edge continuously (a
+motion is accepted only where the clearance left covers how far the arm
+can sweep), so there is no such knob and nothing thin gets stepped over.
+
+`SCENES=thin panda_bench queries` makes two scenes on the table: a 6 mm
+panel standing across it, and a 1 cm bar above it with a 1 cm post. 100
+queries each, all free in MoveIt's model too. MoveIt's paths are checked
+by MoveIt on the meshes at 0.002 rad, five times finer than above. Three
+runs of each (this crate with three seeds; MoveIt with `LVSF` set in
+`moveit_bench.py`):
+
+| thin scenes (200) | solved | median | p95 | colliding paths |
+|---|---|---|---|---|
+| robot_manipulation | 200/200 ×3 | 1.1–1.6 ms | 6–9 ms | 0 ×3 |
+| MoveIt 2, default 0.005 | 195–199 | 9.7–11.2 ms | 24–25 ms | 3, 4, 5 |
+| MoveIt 2, 0.001 | 199–200 | 73–80 ms | 143–162 ms | 1, 2, 2 |
+| MoveIt 2, 0.0005 | 200/200 ×3 | 156–166 ms | 295–326 ms | 0, 0, 2 |
+
+At its default MoveIt returns a path through a thin obstacle for about
+2% of the queries. Ten times the resolution takes 15× the time and still
+leaves a few (not traced here; the time-parameterized trajectory is not
+checked again, as above). This crate is about 100× quicker than MoveIt
+at that resolution, with none.
+
 ## Against plainmp
 
 [plainmp](https://github.com/HiroIshida/plainmp) (C++ with Python

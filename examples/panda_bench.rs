@@ -26,8 +26,53 @@ fn problem(
     static_problem(arm, boxes, start, goal)
 }
 
+/// The benchmark's scenes, or with `SCENES=thin` thin ones: a 6 mm
+/// panel dividing the table, and a 1 cm bar across it, which a check at
+/// samples along each motion can step over.
 fn scenes() -> Vec<(&'static str, Vec<Aabb>)> {
-    panda_scenes()
+    if std::env::var("SCENES").as_deref() != Ok("thin") {
+        return panda_scenes();
+    }
+    let b = |min: [f64; 3], max: [f64; 3]| Aabb {
+        min_m: min.into(),
+        max_m: max.into(),
+    };
+    let table = b([0.3, -0.8, -0.05], [1.1, 0.8, 0.0]);
+    vec![
+        (
+            "thin_panel",
+            vec![table, b([0.25, -0.003, 0.0], [0.85, 0.003, 0.45])],
+        ),
+        (
+            "thin_bar",
+            vec![
+                table,
+                b([0.2, -0.6, 0.3], [0.8, 0.6, 0.31]),
+                b([0.6, -0.005, 0.0], [0.61, 0.005, 0.3]),
+            ],
+        ),
+    ]
+}
+
+/// The scenes a query file names, from the file itself.
+fn scenes_of(doc: &Value) -> Vec<(String, Vec<Aabb>)> {
+    doc["scenes"]
+        .as_array()
+        .expect("scenes")
+        .iter()
+        .map(|s| {
+            let boxes = s["boxes"]
+                .as_array()
+                .expect("boxes")
+                .iter()
+                .map(|b| Aabb {
+                    min_m: glam::DVec3::from_slice(&floats(&b["min"])),
+                    max_m: glam::DVec3::from_slice(&floats(&b["max"])),
+                })
+                .collect();
+            (s["name"].as_str().expect("name").to_string(), boxes)
+        })
+        .collect()
 }
 
 fn floats(v: &Value) -> Vec<f64> {
@@ -85,7 +130,7 @@ fn plan(input: &str, out: &str, overrides: &[String]) {
     let doc: Value =
         serde_json::from_str(&std::fs::read_to_string(input).expect("read")).expect("json");
     let arm = Arc::new(panda());
-    let scenes = scenes();
+    let scenes = scenes_of(&doc);
     // `BENCH_SEED`: added to every query's seed, for further runs
     let base: u64 = std::env::var("BENCH_SEED").map_or(0, |s| s.parse().expect("number"));
     let mut results = Vec::new();
@@ -156,7 +201,7 @@ fn profile(input: &str) {
     };
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(input).unwrap()).unwrap();
     let arm = Arc::new(panda());
-    let scenes = scenes();
+    let scenes = scenes_of(&doc);
     let mut rrt = RrtConnectProposer::default();
     if let Ok(n) = std::env::var("SHORTCUTS") {
         rrt.shortcut_iterations = n.parse().unwrap();
