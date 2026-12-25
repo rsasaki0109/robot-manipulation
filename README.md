@@ -84,15 +84,26 @@ advances the page by exactly 1/30 s, so the motion plays at the page's own pace;
 the parts marked sped up are sped up in the video only. The look-ahead was slower
 on the capture machine than the page reports, so that part says only "sped up".</sub></p>
 
+<p align="center">
+  <a href="docs/hand.mp4"><picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/hand.png">
+    <img src="docs/hand.gif" alt="Captured from the page: a hand rests where the Panda's straight sweep passes and withdraws after 2 s. Planned blind to it, the arm hits it at 0.30 s and the hand turns red; told the hand's forecast but kept to the straight path, the arm waits 1.8 s and arrives at 2.90 s, 2.4 cm from it; with the default pipeline it goes around where the hand will be and arrives at 1.10 s, 5.6 cm from it" width="900">
+  </picture></a>
+</p>
+
+<p align="center"><sub>The same query three ways, captured from the page's Plan tab at its own pace
+(<a href="docs/hand.mp4">MP4</a>, <a href="tools/hand">how</a>).</sub></p>
+
 - **Plan**: drag the goal gripper and the obstacles; the ghost arm is the
   pose IK solution (red when it collides), and *Plan & move* runs
   `default_motion_pipeline` in the page. With *A hand in the way* a hand
   rests where you drag it and withdraws after the time you set; the
   planner is given that forecast, and the arm, at a real cell's joint
   speeds, goes around where the hand will be or waits for it, whichever
-  arrives first (`ForecastDetourProposer` against the straight path). The same
-  query planned blind to the hand is played against it, and the page
-  says when it would have hit. *Benchmark* plans 100 random
+  arrives first (`ForecastDetourProposer` against the straight path;
+  untick *may go around it* to see it wait). The same query planned blind
+  to the hand is checked against it: the page says when it would hit, and
+  *Replay* plays it up to there. *Benchmark* plans 100 random
   queries (start and goal clear of the scene as it stands, obstacles you
   moved or added included), times the planner alone, draws every path,
   and checks each path again every 0.01 rad to report the least
