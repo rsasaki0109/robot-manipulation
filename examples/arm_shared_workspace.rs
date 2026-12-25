@@ -8,11 +8,14 @@
 //! 1. A grasp pipeline proposes antipodal grasps (classical), prices them
 //!    with friction-cone usage (classical) plus a learned success scorer
 //!    (a stand-in, see `grasp_scorer`), and certifies reachability by IK.
-//! 2. A motion pipeline proposes the direct sweep, RRT-Connect and a learned
+//! 2. A motion pipeline proposes the direct sweep, RRT-Connect, RRT-Connect
+//!    around where the hand will be (`ForecastDetourProposer`) and a learned
 //!    via-point prior; every geometric path is retimed around the forecast
-//!    (path-velocity decomposition) and certified against it. The classical
-//!    sweeps wait for the hand to leave; the learned prior swings the arm
-//!    under it and arrives first, and is selected because it certifies.
+//!    (path-velocity decomposition) and certified against it. The direct
+//!    sweep waits for the hand to leave; the learned prior swings the arm
+//!    under it; the forecast detour goes around it, arrives first and is
+//!    selected. (`docs/hero.gif` was rendered before that proposer, when
+//!    the learned route won.)
 //!
 //! ```bash
 //! cargo run --example arm_shared_workspace
@@ -246,7 +249,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classical_sweep_waits_and_the_learned_route_under_the_hand_wins() {
+    fn the_sweep_waits_and_the_route_around_the_hand_wins() {
         let o = run();
         assert!(o.grasp.is_some(), "{}", o.grasp_summary);
         let d = o.direct.expect("direct sweep");
@@ -257,6 +260,18 @@ mod tests {
         );
         let m = o.motion.expect("certified motion");
         assert!(m.end_t_s() < d.end_t_s(), "{}", o.motion_summary);
-        assert!(o.selected_provenance.unwrap().starts_with("learned:"));
+        assert!(m.wait_time_s() < 1e-9, "{}", o.motion_summary);
+        assert!(
+            o.motion_summary.contains("* [ 1] forecast_detour"),
+            "{}",
+            o.motion_summary
+        );
+        // the learned route still certifies, behind it
+        assert!(
+            o.motion_summary.contains("learned_via_point")
+                && !o.motion_summary.contains("learned_via_point        failed"),
+            "{}",
+            o.motion_summary
+        );
     }
 }

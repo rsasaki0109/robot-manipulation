@@ -73,20 +73,34 @@ fn mid_tip() -> DVec3 {
 }
 
 #[test]
-fn the_arm_waits_for_the_hand_instead_of_stopping_or_hitting_it() {
+fn the_arm_goes_around_the_hand_or_waits_for_it_never_hits_it() {
     let p = problem(ManipScene::default(), hand(mid_tip()));
-    let d = default_motion_pipeline(1).decide(&p);
-    let traj = &d
-        .selected()
-        .unwrap_or_else(|| panic!("{}", d.summary()))
-        .candidate
-        .solution;
+    // the straight sweep waits for the hand to leave...
+    let direct = DirectJointProposer::default()
+        .propose(
+            &p,
+            &mut ProposalContext {
+                rng: SplitMix64::new(0),
+            },
+        )
+        .unwrap();
+    let waited = &direct[0];
+    assert!(waited.end_t_s() > 2.0, "arrived at {} s", waited.end_t_s());
     assert!(
-        traj.end_t_s() > 2.0,
-        "arrived at {} s, before the hand left",
-        traj.end_t_s()
+        waited.wait_time_s() > 0.5,
+        "waited {}",
+        waited.wait_time_s()
     );
-    assert!(traj.wait_time_s() > 0.5, "waited {}", traj.wait_time_s());
+    assert!(MotionCertifier::default()
+        .certify(&p, waited)
+        .is_certified());
+    // ...and the default pipeline goes around it instead, sooner
+    let d = default_motion_pipeline(1).decide(&p);
+    let sel = d.selected().unwrap_or_else(|| panic!("{}", d.summary()));
+    assert_eq!(sel.candidate.proposer, "forecast_detour", "{}", d.summary());
+    let traj = &sel.candidate.solution;
+    assert!(traj.end_t_s() < 2.0, "arrived at {} s", traj.end_t_s());
+    assert!(traj.wait_time_s() < 1e-9, "waited {}", traj.wait_time_s());
     // Without the hand it is a full-speed 1.07 s sweep.
     let free = problem(ManipScene::default(), ForecastSet::empty(0.0));
     let fast = DirectJointProposer::default()

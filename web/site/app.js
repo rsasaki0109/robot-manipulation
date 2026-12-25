@@ -554,11 +554,13 @@ const modes = {};
         stats([
           ['hand', `rests ${leave} s, then withdraws (forecast given to the planner)`],
           ['planning time', `${ms.toFixed(1)} ms, both plans`],
+          ['route', r.info.proposer === 'forecast_detour' ? 'around where the hand will be' : 'the straight path, timed to the hand'],
           ['with the forecast', `${r.info.wait_s > 0 ? `waits ${r.info.wait_s.toFixed(1)} s, ` : ''}arrives at ${r.info.duration_s.toFixed(2)} s`],
           ['closest to the hand', cm(r.info.closest_m)],
           ['planned blind to it', blind],
           ['pace', "a real cell's joint speeds; the hand keeps its own clock"],
         ]);
+        if (r.info.proposer !== 'forecast_detour' && r.info.around_failed) log(`no way around: ${r.info.around_failed}`, 'info');
         log(`around the hand: ${r.info.wait_s > 0 ? `waited ${r.info.wait_s.toFixed(1)} s` : 'no wait'}, closest ${cm(r.info.closest_m)}; blind: ${blind}`, 'ok');
         select(null);
         await play([{ label: 'moving around the hand', q: r.q, opening: [OPEN, OPEN], object: null, hand: r.hand }]);
@@ -598,13 +600,29 @@ const modes = {};
     planTo(ghostQ);
   };
   $('home').onclick = () => planTo(HOME);
+  // for scripted captures and checks
+  window.__setGoal = (x, y, z) => { goal.position.set(x, y, z); ghostQ = null; updateGhost(); };
   $('handon').onchange = () => {
     handMesh.visible = handOn();
     if (handOn()) {
-      // halfway between the gripper and the goal, a little higher
+      // a goal near the gripper leaves no room for a hand between: move it
+      // across the table
       const tip = new THREE.Vector3().setFromMatrixPosition(arm.tool);
-      handMesh.position.copy(tip.lerp(goal.position, 0.5));
-      handMesh.position.z = Math.max(0.1, handMesh.position.z + 0.05);
+      if (tip.distanceTo(goal.position) < 0.6) {
+        goal.position.set(0.45, tip.y > 0 ? -0.4 : 0.4, 0.3);
+        goal.rotation.set(0, 0, yaw());
+        const r = call({ cmd: 'ik', pos: goal.position.toArray(), yaw: yaw(), seed: arm.q });
+        ghostQ = call({ cmd: 'check', q: r.q, boxes: boxes() }).colliding ? null : r.q;
+        updateGhost();
+      }
+      // where the gripper passes halfway along the straight joint path
+      if (ghostQ) {
+        const mid = arm.q.map((x, i) => 0.5 * (x + ghostQ[i]));
+        handMesh.position.setFromMatrixPosition(frameMatrix(call({ cmd: 'fk', q: mid }).tool));
+      } else {
+        handMesh.position.setFromMatrixPosition(arm.tool).lerp(goal.position, 0.5);
+      }
+      handMesh.position.z = Math.max(0.1, handMesh.position.z);
       handHome = handMesh.position.clone();
       select(handMesh);
       log('drag the hand; it is forecast to rest, then withdraw away from the arm', 'info');
