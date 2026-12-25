@@ -540,7 +540,8 @@ const modes = {};
         handMesh.position.copy(handHome);
         const leave = +$('handleave').value;
         const r = call({ cmd: 'plan_hand', start: arm.q, goal: goalQ, boxes: boxes(), seed: seed++,
-          hand: { pos: handHome.toArray(), leave_s: leave, radius: 0.06 }, around: $('handaround').checked });
+          hand: { pos: handHome.toArray(), leave_s: leave, actual_leave_s: +$('handreal').value, radius: 0.06 },
+          around: $('handaround').checked, replan: $('handreplan').checked });
         lastBlind = r.info.blind ? { start: arm.q.slice(), ...r.info.blind } : null;
         const ms = performance.now() - t0;
         if (pathLine) group.remove(pathLine);
@@ -552,12 +553,21 @@ const modes = {};
         const blind = !b ? 'no plan'
           : b.hits_hand_at_s == null ? `misses it (${b.duration_s.toFixed(2)} s)`
             : `hits it at ${b.hits_hand_at_s.toFixed(2)} s`;
+        const real = +$('handreal').value;
+        const reps = r.info.replans;
+        const kept = r.info.kept;
+        const touched = r.info.closest_m <= 0;
         stats([
-          ['hand', `rests ${leave} s, then withdraws (forecast given to the planner)`],
-          ['planning time', `${ms.toFixed(1)} ms, both plans`],
+          ['hand', `forecast to rest ${leave} s${real !== leave ? `; really ${real} s` : ''}, then it withdraws`],
+          ['planning time', `${ms.toFixed(1)} ms, every plan`],
           ['route', r.info.proposer === 'forecast_detour' ? 'around where the hand will be' : 'the straight path, timed to the hand'],
           ['with the forecast', `${r.info.wait_s > 0 ? `waits ${r.info.wait_s.toFixed(1)} s, ` : ''}arrives at ${r.info.duration_s.toFixed(2)} s`],
-          ['closest to the hand', cm(r.info.closest_m)],
+          ...(real !== leave ? [
+            ['replanned', reps.length ? `${reps.length}× (${reps.map((e) => `${e.t_s.toFixed(2)} s${e.proposer ? '' : ' holds'}`).join(', ')})` : (touched || !$('handreplan').checked ? 'off' : 'not needed')],
+            ['first plan kept', kept && kept.hits_hand_at_s != null ? `hits it at ${kept.hits_hand_at_s.toFixed(2)} s` : 'stays clear'],
+            ['arrived', r.info.arrived_s != null ? `${r.info.arrived_s.toFixed(2)} s` : 'not yet'],
+          ] : []),
+          ['closest to the hand', touched ? 'touches it!' : cm(r.info.closest_m)],
           ['planned blind to it', blind],
           ['pace', "a real cell's joint speeds; the hand keeps its own clock"],
         ]);
@@ -566,7 +576,30 @@ const modes = {};
         select(null);
         const label = r.info.proposer === 'forecast_detour' ? 'going around the hand'
           : r.info.wait_s > 0 ? 'timed to the hand: waits for it' : 'clear of the hand';
-        await play([{ label, q: r.q, opening: [OPEN, OPEN], object: null, hand: r.hand }]);
+        // one segment per plan: the label says what the arm is doing
+        const cuts = reps.map((e) => ({ at: Math.min(r.q.length, Math.round(e.t_s * 30)), e }));
+        const segs = [];
+        let from = 0, lab = label;
+        for (const c of [...cuts, { at: r.q.length, e: null }]) {
+          if (c.at > from) segs.push({ label: lab, q: r.q.slice(from, c.at), opening: [OPEN, OPEN], object: null, hand: r.hand.slice(from, c.at) });
+          if (c.e) {
+            from = Math.max(from, c.at);
+            lab = c.e.proposer == null ? 'the hand is still there: no plan yet, holds still'
+              : `the hand is not where forecast: replanned (${c.e.proposer === 'forecast_detour' ? 'around it' : `expects it gone at ${c.e.hand_leaves_s.toFixed(1)} s`})`;
+          }
+        }
+        if (touched && kept && kept.hits_hand_at_s != null) {
+          // played into the hand: it turns red where they meet
+          log(`the arm touches the hand at ${kept.hits_hand_at_s.toFixed(2)} s: replanning is off`, 'bad');
+          const k = Math.min(r.q.length, Math.round(kept.hits_hand_at_s * 30));
+          const m = handMesh.material, was = m.color.getHex();
+          await play([{ ...segs[0], q: r.q.slice(0, k), hand: r.hand.slice(0, k) }]);
+          m.color.set(0xf85149);
+          await play([{ ...segs[0], label: 'touching the hand', q: r.q.slice(k), hand: r.hand.slice(k) }]);
+          m.color.setHex(was);
+        } else {
+          await play(segs);
+        }
         await new Promise((res) => setTimeout(res, 400));
         handMesh.position.copy(handHome);
         select(goal);
@@ -659,7 +692,13 @@ const modes = {};
     setBusy(false);
     $('handblind').disabled = false;
   };
-  $('handleave').oninput = (e) => { $('handleavev').textContent = `${e.target.value} s`; };
+  $('handleave').oninput = (e) => {
+    $('handleavev').textContent = `${e.target.value} s`;
+    // the hand really does as forecast unless told otherwise
+    $('handreal').value = e.target.value;
+    $('handrealv').textContent = `${e.target.value} s`;
+  };
+  $('handreal').oninput = (e) => { $('handrealv').textContent = `${e.target.value} s`; };
 
   // In-page benchmark: random free start/goal pairs in the scene as it is,
   // each planned by the library's default pipeline (only that call timed),

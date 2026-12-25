@@ -103,7 +103,15 @@ on the capture machine than the page reports, so that part says only "sped up".<
   arrives first (`ForecastDetourProposer` against the straight path;
   untick *may go around it* to see it wait). The same query planned blind
   to the hand is checked against it: the page says when it would hit, and
-  *Replay* plays it up to there. *Benchmark* plans 100 random
+  *Replay* plays it up to there. The hand can also really leave later or
+  sooner than forecast: the arm is played against the hand as it goes,
+  and each step where the hand is seen more than 2 cm from its forecast it
+  is forecast again from what is seen (still resting: another second;
+  on its way: from when its progress says it left) and the arm replanned
+  from where it will be a step later. With replanning off, the first plan
+  plays into a hand that stays, which turns red. Replans start from the
+  arm in motion as from rest (the retiming knows positions and speeds,
+  not accelerations). *Benchmark* plans 100 random
   queries (start and goal clear of the scene as it stands, obstacles you
   moved or added included), times the planner alone, draws every path,
   and checks each path again every 0.01 rad to report the least
