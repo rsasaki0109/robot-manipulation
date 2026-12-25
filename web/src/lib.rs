@@ -26,9 +26,10 @@ use robot_manipulation::tuning::{panda, panda_scenes, static_problem};
 use robot_manipulation::{
     action_reading, aligned_by_jaws, default_motion_pipeline, joints_at, limit_use, retime_samples,
     sample_at, Aabb, ActivePolicy, AntipodalGraspSampler, AntipodalQualityCritic, BarObject, Cloth,
-    ClothMove, GraspOutcome, GraspProblem, HandEvent, JointRateLimits, ManipAction, ObjectBelief,
-    ObjectState, ParallelGripper, PointCloud, ReachabilityCertifier, Reading, SerialChain,
-    TwoHandScript, AIR_DENSITY, ROLLOUT_FPS,
+    ClothMove, DirectJointProposer, GraspOutcome, GraspProblem, HandEvent, JointRateLimits,
+    ManipAction, MotionCertifier, MotionDurationCritic, ObjectBelief, ObjectState, ParallelGripper,
+    PointCloud, ReachabilityCertifier, Reading, SerialChain, TwoHandScript, AIR_DENSITY,
+    ROLLOUT_FPS,
 };
 use serde_json::{json, Value};
 
@@ -586,7 +587,17 @@ fn plan_hand(req: &Value) -> Res<Value> {
     if p.agent_clearance(&start, 0.0) <= 0.0 {
         return Err("the arm starts inside the hand".into());
     }
-    let d = default_motion_pipeline(seed).decide(&p);
+    // `around: false` leaves the arm only the straight path, timed to the
+    // hand (the default pipeline without its forecast detour)
+    let pipeline = if req["around"].as_bool().unwrap_or(true) {
+        default_motion_pipeline(seed)
+    } else {
+        HybridPipeline::new(seed)
+            .with_proposer(DirectJointProposer::default())
+            .with_critic(1.0, MotionDurationCritic)
+            .with_certifier(MotionCertifier::default())
+    };
+    let d = pipeline.decide(&p);
     let Some(sel) = d.selected() else {
         return Err(format!(
             "no path keeps clear of the hand and the scene: {}",
@@ -623,7 +634,15 @@ fn plan_hand(req: &Value) -> Res<Value> {
             let hit = (0..=m)
                 .map(|i| i as f64 * DT / 4.0)
                 .find(|&t| b.q_at(t).is_some_and(|qb| p.agent_clearance(&qb, t) <= 0.0));
-            json!({ "duration_s": b.end_t_s(), "hits_hand_at_s": hit })
+            // its joints every DT, up to where it hits the hand
+            let until = hit.unwrap_or(b.end_t_s());
+            let q: Vec<Vec<f64>> = (1..=(until / DT).ceil().max(1.0) as usize)
+                .filter_map(|i| b.q_at((i as f64 * DT).min(until)))
+                .collect();
+            let hand: Vec<[f64; 3]> = (1..=q.len())
+                .map(|i| hand_at(at, leave_s, i as f64 * DT).to_array())
+                .collect();
+            json!({ "duration_s": b.end_t_s(), "hits_hand_at_s": hit, "q": q, "hand": hand })
         });
     // why the route around the hand was not taken, where it was not
     let around = d
@@ -3781,6 +3800,14 @@ mod tests {
             r["q"].as_array().unwrap().len(),
             r["hand"].as_array().unwrap().len()
         );
+        assert!(!info["blind"]["q"].as_array().unwrap().is_empty(), "{info}");
+        // told to keep to the straight path, it waits instead
+        let r = call(
+            json!({"cmd": "plan_hand", "start": HOME, "goal": goal, "boxes": [],
+            "hand": {"pos": at, "leave_s": 2.0, "radius": 0.06}, "around": false}),
+        );
+        assert_eq!(r["info"]["proposer"], "direct_joint", "{}", r["info"]);
+        assert!(r["info"]["wait_s"].as_f64().unwrap() > 0.5, "{}", r["info"]);
         // it goes around the hand, not waiting for it, however long it stays
         for leave in [1.0, 4.0] {
             let r = call(

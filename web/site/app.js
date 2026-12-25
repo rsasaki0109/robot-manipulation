@@ -540,7 +540,8 @@ const modes = {};
         handMesh.position.copy(handHome);
         const leave = +$('handleave').value;
         const r = call({ cmd: 'plan_hand', start: arm.q, goal: goalQ, boxes: boxes(), seed: seed++,
-          hand: { pos: handHome.toArray(), leave_s: leave, radius: 0.06 } });
+          hand: { pos: handHome.toArray(), leave_s: leave, radius: 0.06 }, around: $('handaround').checked });
+        lastBlind = r.info.blind ? { start: arm.q.slice(), ...r.info.blind } : null;
         const ms = performance.now() - t0;
         if (pathLine) group.remove(pathLine);
         if (benchLines) { group.remove(benchLines); benchLines = null; }
@@ -563,12 +564,15 @@ const modes = {};
         if (r.info.proposer !== 'forecast_detour' && r.info.around_failed) log(`no way around: ${r.info.around_failed}`, 'info');
         log(`around the hand: ${r.info.wait_s > 0 ? `waited ${r.info.wait_s.toFixed(1)} s` : 'no wait'}, closest ${cm(r.info.closest_m)}; blind: ${blind}`, 'ok');
         select(null);
-        await play([{ label: 'moving around the hand', q: r.q, opening: [OPEN, OPEN], object: null, hand: r.hand }]);
+        const label = r.info.proposer === 'forecast_detour' ? 'going around the hand'
+          : r.info.wait_s > 0 ? 'timed to the hand: waits for it' : 'clear of the hand';
+        await play([{ label, q: r.q, opening: [OPEN, OPEN], object: null, hand: r.hand }]);
         await new Promise((res) => setTimeout(res, 400));
         handMesh.position.copy(handHome);
         select(goal);
         updateGhost();
         setBusy(false);
+        $('handblind').disabled = !lastBlind;
         return;
       }
       const r = call({ cmd: 'plan', start: arm.q, goal: goalQ, boxes: boxes(), seed: seed++ });
@@ -602,6 +606,8 @@ const modes = {};
   $('home').onclick = () => planTo(HOME);
   // for scripted captures and checks
   window.__setGoal = (x, y, z) => { goal.position.set(x, y, z); ghostQ = null; updateGhost(); };
+  window.__view = (pos, target) => { camera.position.set(...pos); orbit.target.set(...target); orbit.update(); };
+  window.__setArm = (q = HOME) => { arm.set(q, OPEN); ghostQ = null; updateGhost(); };
   $('handon').onchange = () => {
     handMesh.visible = handOn();
     if (handOn()) {
@@ -627,6 +633,31 @@ const modes = {};
       select(handMesh);
       log('drag the hand; it is forecast to rest, then withdraw away from the arm', 'info');
     } else if (selected === handMesh) select(goal);
+  };
+  // the last hand plan's blind twin: played from the same start, up to
+  // where it would hit the hand (which turns red there)
+  let lastBlind = null;
+  $('handblind').onclick = async () => {
+    if (!lastBlind) return;
+    const b = lastBlind;
+    setBusy(true);
+    select(null);
+    const leave = +$('handleave').value;
+    arm.set(b.start, OPEN);
+    handMesh.position.copy(handHome);
+    await play([{ label: 'planned blind to the hand', q: b.q, opening: [OPEN, OPEN], object: null, hand: b.hand }]);
+    if (b.hits_hand_at_s != null) {
+      const m = handMesh.material;
+      const was = m.color.getHex();
+      m.color.set(0xf85149);
+      statusEl.textContent = `hits the hand at ${b.hits_hand_at_s.toFixed(2)} s`;
+      log(`blind to the hand: hits it at ${b.hits_hand_at_s.toFixed(2)} s (it rests until ${leave} s)`, 'bad');
+      await new Promise((res) => setTimeout(res, 1500));
+      m.color.setHex(was);
+      statusEl.textContent = '';
+    }
+    setBusy(false);
+    $('handblind').disabled = false;
   };
   $('handleave').oninput = (e) => { $('handleavev').textContent = `${e.target.value} s`; };
 
