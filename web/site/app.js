@@ -486,6 +486,7 @@ const modes = {};
     meshes = s.boxes.map((b) => boxMesh(b, isTable(b) ? tableMat : obstacleMat, !isTable(b)));
     for (const m of meshes) group.add(m);
     legs.visible = s.boxes.some(isTable);
+    goal.visible = true;
     updateGhost();
   }
   const legs = tableLegs();
@@ -665,6 +666,52 @@ const modes = {};
     planTo(ghostQ);
   };
   $('home').onclick = () => planTo(HOME);
+  // for the comparison capture (tools/moveit): a query's boxes, and any
+  // planner's joint path replayed at one pace, lit where it collides
+  window.__setBoxes = (bs) => {
+    blame([]);
+    for (const m of meshes) group.remove(m);
+    meshes = bs.map((b) => boxMesh(b, isTable(b) ? tableMat : obstacleMat, !isTable(b)));
+    for (const m of meshes) group.add(m);
+    legs.visible = bs.some(isTable);
+    ghost.visible = false;
+    goal.visible = false;
+    select(null);
+  };
+  window.__replay = async (way, label, color = 0x58a6ff) => {
+    // resampled so the joint that moves most turns 1 rad/s
+    const q = [way[0]];
+    for (let i = 1; i < way.length; i++) {
+      const a = way[i - 1], b = way[i];
+      const n = Math.max(1, Math.ceil(Math.max(...a.map((x, k) => Math.abs(b[k] - x))) / (1 / 30)));
+      for (let k = 1; k <= n; k++) q.push(a.map((x, j) => x + ((b[j] - x) * k) / n));
+    }
+    if (pathLine) group.remove(pathLine);
+    pathLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints(
+      q.map((x) => v3(call({ cmd: 'fk', q: x }).tool.slice(9, 12)))),
+    new THREE.LineBasicMaterial({ color }));
+    group.add(pathLine);
+    blame([]);
+    // one segment per run of free or colliding samples
+    const segs = [];
+    let hits = 0, first = null;
+    for (const x of q) {
+      const c = call({ cmd: 'check', q: x, boxes: boxes() });
+      const text = c.colliding ? `${label}: ${contactText(c.contacts)} — through it` : label;
+      if (c.colliding) {
+        hits++;
+        first = first ?? { at: q.indexOf(x), what: contactText(c.contacts), contacts: c.contacts };
+      }
+      const last = segs.at(-1);
+      if (last && last.label === text) last.q.push(x);
+      else segs.push({ label: text, q: [x], opening: [OPEN, OPEN], object: null, contacts: c.contacts });
+    }
+    for (const sg of segs) {
+      if (sg.contacts.length) blame(sg.contacts);
+      await play([sg]);
+    }
+    return { frames: q.length, colliding: hits, first };
+  };
   // for scripted captures and checks
   window.__setGoal = (x, y, z) => { goal.position.set(x, y, z); ghostQ = null; updateGhost(); };
   window.__view = (pos, target) => { camera.position.set(...pos); orbit.target.set(...target); orbit.update(); };
@@ -1701,4 +1748,5 @@ renderer.setAnimationLoop(() => {
 
 modes.plan.enter();
 $('loading').remove();
+window.__call = call;
 window.__ready = true;

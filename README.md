@@ -766,6 +766,14 @@ limits only here, velocity and acceleration in MoveIt). Setup and caveats:
 
 ### Thin obstacles: MoveIt's speed–safety knob, not needed here
 
+![MoveIt 2's own path for a thin-panel query, replayed in the page: the gripper cuts a 6 mm panel; this crate's path for the same query goes over it; then a goal inside a post, with the links that touch it named and the post lit red](docs/moveit.gif)
+
+MoveIt 2's own path for one of the queries below, replayed in the browser
+demo and checked there frame by frame: the gripper cuts the 6 mm panel by
+1.4 cm. This crate's path for the same query goes over it. Then a goal
+inside the post, explained (next section). Captured by `tools/moveit`
+([MP4](docs/moveit.mp4)).
+
 MoveIt checks a motion at samples along it, so an arm can step over
 anything thinner than the gap between two samples. The documented fix is
 to lower `longest_valid_segment_fraction`, which costs planning time
