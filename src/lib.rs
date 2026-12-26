@@ -41,6 +41,7 @@
 mod active;
 mod chain;
 mod cloth;
+mod diagnose;
 mod grasp;
 mod hull;
 #[cfg(feature = "mcp")]
@@ -68,6 +69,7 @@ pub use cloth::{
     Cloth, ClothMove, HandEvent, SpreadChoice, TwoHandScript, AIR_DENSITY, AIR_DRAG_COEFFICIENT,
     CARRY_TIP_SPEED, JAWS_OPEN_M, PAD_HEIGHT_M, PAD_WIDTH_M, ROLLOUT_FPS,
 };
+pub use diagnose::{BlockedStretch, Contact, Diagnosis, LimitViolation};
 pub use grasp::{
     grasp_features, AntipodalGraspSampler, AntipodalQualityCritic, GraspCandidate,
     GraspConfigurations, GraspProblem, LearnedGraspScorer, PointCloud, ReachabilityCertifier,

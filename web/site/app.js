@@ -494,6 +494,26 @@ const modes = {};
   const boxes = () => meshes.map(boxOf);
   const yaw = () => (+$('yaw').value * Math.PI) / 180;
 
+  // what the planner says is in the way: named, and lit red in the scene
+  const blameMat = new THREE.MeshStandardMaterial({ color: 0xf85149, emissive: 0x5c1010, transparent: true, opacity: 0.8 });
+  let blamed = [];
+  const boxName = (k) => (meshes[k] && isTable(boxOf(meshes[k])) ? 'the table' : `obstacle ${k}`);
+  const plain = (text) => text.replace(/box (\d+)/g, (_, k) => boxName(+k)).replace(/panda_/g, '');
+  function blame(contacts) {
+    for (const m of blamed) m.material = m.userData.ownMat;
+    blamed = [];
+    for (const c of contacts || []) {
+      const k = /^box (\d+)$/.exec(c.obstacle);
+      const m = k && meshes[+k[1]];
+      if (m && !blamed.includes(m)) {
+        m.userData.ownMat = m.material;
+        m.material = blameMat;
+        blamed.push(m);
+      }
+    }
+  }
+  const contactText = (cs) => cs.slice(0, 2).map((c) => plain(`${c.link} into ${c.obstacle}`)).join(', ');
+
   let pending = false;
   function updateGhost() {
     if (pending) return;
@@ -508,11 +528,13 @@ const modes = {};
         ghost.set(ghostQ, OPEN);
         ghost.visible = true;
         ghostMat.color.set(c.colliding ? 0xf85149 : 0x3fb950);
-        statusEl.textContent = c.colliding ? 'goal in collision' : '';
+        statusEl.textContent = c.colliding ? `goal in collision: ${contactText(c.contacts)}` : '';
+        blame(c.colliding ? c.contacts : []);
         ghostQ = c.colliding ? null : ghostQ;
       } catch (err) {
         ghostQ = null;
         ghost.visible = false;
+        blame([]);
         statusEl.textContent = 'goal out of reach';
       }
     });
@@ -626,14 +648,20 @@ const modes = {};
       await play([{ label: 'moving', q: r.q, opening: [OPEN, OPEN], object: null }]);
       updateGhost();
     } catch (err) {
-      log(err.message, 'bad');
-      statusEl.textContent = err.message;
+      // not just "failed": what is in the way, lit in the scene
+      const msg = plain(err.message);
+      log(msg, 'bad');
+      statusEl.textContent = msg;
+      try {
+        const d = call({ cmd: 'diagnose', start: arm.q, goal: goalQ, boxes: boxes() });
+        blame([...d.start, ...d.goal, ...d.straight.flatMap((b) => b.contacts)]);
+      } catch (_) { /* the message is enough */ }
     }
     setBusy(false);
   }
 
   $('plan').onclick = () => {
-    if (!ghostQ) return log('the goal is unreachable or in collision', 'bad');
+    if (!ghostQ) return log(statusEl.textContent || 'the goal is unreachable or in collision', 'bad');
     planTo(ghostQ);
   };
   $('home').onclick = () => planTo(HOME);

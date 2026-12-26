@@ -125,6 +125,7 @@ pub fn handle(request: &str) -> String {
                 "init" => Ok(init()),
                 "fk" => fk(&req),
                 "check" => check(&req),
+                "diagnose" => diagnose(&req),
                 "ik" => ik_request(&req),
                 "plan" => plan_request(&req),
                 "plan_hand" => plan_hand(&req),
@@ -365,15 +366,15 @@ fn transit(
     seed: u64,
 ) -> Res<(Vec<Vec<f64>>, Value)> {
     let p = static_problem(arm, scene, from.to_vec(), to.to_vec());
-    if p.static_clearance(to) <= 0.0 {
-        return Err("the goal configuration is in collision".into());
-    }
-    if p.static_clearance(from) <= 0.0 {
-        return Err("the start configuration is in collision".into());
+    if p.static_clearance(to) <= 0.0 || p.static_clearance(from) <= 0.0 {
+        return Err(p.diagnose().summary());
     }
     let d = default_motion_pipeline(seed).decide(&p);
     let Some(sel) = d.selected() else {
-        return Err("no collision-free path found".into());
+        return Err(format!(
+            "no collision-free path found. {}",
+            p.diagnose().summary()
+        ));
     };
     let traj = &sel.candidate.solution;
     let (t0, t1) = (traj.start_t_s(), traj.end_t_s());
@@ -453,7 +454,21 @@ fn check(req: &Value) -> Res<Value> {
     let scene = boxes(&req["boxes"])?;
     let p = static_problem(&arm, &scene, q.clone(), q.clone());
     let c = p.static_clearance(&q);
-    Ok(json!({ "clearance": finite(c), "colliding": c <= 0.0 }))
+    let contacts = if c <= 0.0 { p.contacts(&q) } else { Vec::new() };
+    Ok(json!({ "clearance": finite(c), "colliding": c <= 0.0, "contacts": contacts }))
+}
+
+/// Why a plan from `start` to `goal` fails or is hard: what each touches,
+/// what blocks the straight motion (see `MotionProblem::diagnose`).
+fn diagnose(req: &Value) -> Res<Value> {
+    let arm = arm();
+    let start = joints(&req["start"], &arm)?;
+    let goal = joints(&req["goal"], &arm)?;
+    let scene = boxes(&req["boxes"])?;
+    let d = static_problem(&arm, &scene, start, goal).diagnose();
+    let mut v = serde_json::to_value(&d).map_err(|e| e.to_string())?;
+    v["summary"] = json!(d.summary());
+    Ok(v)
 }
 
 fn ik_request(req: &Value) -> Res<Value> {
@@ -583,7 +598,7 @@ fn plan_hand(req: &Value) -> Res<Value> {
     let slow = Arc::new(slow);
     let mut p = static_problem(&slow, &scene, start.clone(), goal.clone());
     if p.static_clearance(&goal) <= 0.0 {
-        return Err("the goal configuration is in collision".into());
+        return Err(p.diagnose().summary());
     }
     p.forecast = Arc::new(hand_forecast(at, leave_s, radius_m));
     p.max_duration_s = leave_s + 20.0;
@@ -3955,6 +3970,34 @@ mod tests {
         let i = run(true, 3.5, true);
         assert!(i["replans"].as_array().unwrap().is_empty(), "{i}");
         assert!(i["closest_m"].as_f64().unwrap() > 0.0, "{i}");
+    }
+
+    #[test]
+    fn failures_say_what_is_in_the_way() {
+        let a = arm();
+        let tip = a.end_effector(&HOME).translation;
+        let block = json!({"min": (tip - DVec3::splat(0.05)).to_array(), "max": (tip + DVec3::splat(0.05)).to_array()});
+        let c = call(json!({"cmd": "check", "q": HOME, "boxes": [block]}));
+        assert_eq!(c["colliding"], true, "{c}");
+        assert!(
+            c["contacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|x| x["obstacle"] == "box 0"),
+            "{c}"
+        );
+        let mut start = HOME.to_vec();
+        start[0] += 1.0;
+        let r = call(json!({"cmd": "plan", "start": start, "goal": HOME, "boxes": [block]}));
+        let e = r["error"].as_str().unwrap();
+        assert!(
+            e.starts_with("The goal collides: ") && e.contains("box 0"),
+            "{r}"
+        );
+        let d = call(json!({"cmd": "diagnose", "start": start, "goal": HOME, "boxes": [block]}));
+        assert!(!d["goal"].as_array().unwrap().is_empty(), "{d}");
+        assert_eq!(d["summary"].as_str(), Some(e), "{d}");
     }
 
     #[test]
