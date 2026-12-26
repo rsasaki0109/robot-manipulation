@@ -269,7 +269,7 @@ impl Body {
 }
 
 /// Closest distance between segments `p0-p1` and `q0-q1`.
-fn segment_distance(p0: DVec3, p1: DVec3, q0: DVec3, q1: DVec3) -> f64 {
+pub(crate) fn segment_distance(p0: DVec3, p1: DVec3, q0: DVec3, q1: DVec3) -> f64 {
     let (d1, d2, r) = (p1 - p0, q1 - q0, p0 - q0);
     let (a, e, f) = (d1.length_squared(), d2.length_squared(), d2.dot(r));
     let (s, t) = if a <= 1e-18 && e <= 1e-18 {
@@ -445,6 +445,26 @@ impl SerialChain {
             out.push(t);
         }
         out
+    }
+
+    /// The collision bodies at `q` with their names (the URDF link of a
+    /// capsule, else `link k`), carriers (see [`Self::reach_table`]), axis
+    /// ends (m) and radii (m), in the order [`Self::self_collision_pairs`]
+    /// indexes them.
+    pub(crate) fn named_bodies(&self, q: &[f64]) -> Vec<(String, usize, DVec3, DVec3, f64)> {
+        self.bodies(q)
+            .into_iter()
+            .enumerate()
+            .map(|(k, b)| {
+                let name = self
+                    .capsules
+                    .get(k)
+                    .map(|c| c.link_name.clone())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| format!("link {}", b.carrier));
+                (name, b.carrier, b.a, b.b, b.r)
+            })
+            .collect()
     }
 
     /// The collision bodies at `q` (see [`Self::self_collision_pairs`]).

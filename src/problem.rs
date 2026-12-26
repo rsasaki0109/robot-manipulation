@@ -414,13 +414,19 @@ pub(crate) fn motion_rates(table: &[Vec<f64>], a: &[f64], b: &[f64]) -> (Vec<f64
 /// [`MotionProblem::link_scene_clearance`] at one configuration, computed
 /// per link on demand.
 #[derive(Default)]
-struct HullClearance {
+pub(crate) struct HullClearance {
     frames: Option<Vec<DAffine3>>,
     links: Vec<Option<f64>>,
 }
 
 impl HullClearance {
-    fn of(&mut self, p: &MotionProblem, q: &[f64], link: usize, warm: &mut WarmStarts) -> f64 {
+    pub(crate) fn of(
+        &mut self,
+        p: &MotionProblem,
+        q: &[f64],
+        link: usize,
+        warm: &mut WarmStarts,
+    ) -> f64 {
         let frames = self.frames.get_or_insert_with(|| p.chain.link_frames(q));
         if self.links.len() < frames.len() {
             self.links.resize(frames.len(), None);

@@ -793,6 +793,29 @@ leaves a few (not traced here; the time-parameterized trajectory is not
 checked again, as above). This crate is about 100× quicker than MoveIt
 at that resolution, with none.
 
+### Why a plan failed, not just that it did
+
+Where MoveIt answers `PLANNING_FAILED` (or "Unable to solve the planning
+problem"), `MotionProblem::diagnose` says what is in the way, by name:
+joints of the start or goal outside their limits; which link touches
+which box, sphere or other link at the start and goal, and how deep;
+which stretches of the straight joint motion collide, and with what; and
+how boxed in the start and goal are (the share of configurations within
+0.2 rad that are free, low where a search struggles to get out).
+`Diagnosis::summary` puts it in sentences:
+
+```text
+The goal collides: panda_hand into box 1 (3.6 cm).
+The straight joint motion is blocked: 66–77% of the way, panda_link6 into box 1 (0.4 cm).
+The goal collides: panda_link5 into panda_hand (6.0 cm), panda_link5 into panda_link7 (4.8 cm).
+```
+
+It takes 10–20 ms for the Panda in the benchmark's scenes. The verdicts
+are those of the planner's own check (the exact convex link meshes near
+contact); the depths come from the capsules, as an estimate. In the
+browser demo a goal in collision, or a plan that fails, is explained the
+same way and what is in the way is lit red.
+
 ## Against plainmp
 
 [plainmp](https://github.com/HiroIshida/plainmp) (C++ with Python
