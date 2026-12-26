@@ -221,3 +221,34 @@ fn the_planner_goes_around_a_self_collision() {
         assert!(arm.self_clearance(&q) > 0.0, "self-collision at sample {k}");
     }
 }
+
+#[test]
+fn the_arm_is_found_without_naming_its_links() {
+    assert_eq!(
+        SerialChain::urdf_arm_ends(PANDA).unwrap(),
+        ("panda_link0".to_string(), "panda_hand_tcp".to_string())
+    );
+    let arm = SerialChain::from_urdf_arm(PANDA).unwrap();
+    assert_eq!(arm.dof(), 7);
+    // a gripper: the path stops where the fingers branch off, and a fixed
+    // joint written with a zero axis is accepted
+    let xml = r#"<robot name="r">
+      <link name="base"/><link name="l1"/><link name="l2"/><link name="hand"/>
+      <link name="finger_a"/><link name="finger_b"/>
+      <joint name="j1" type="revolute"><parent link="base"/><child link="l1"/>
+        <axis xyz="0 0 1"/><limit lower="-1" upper="1" velocity="1"/></joint>
+      <joint name="j2" type="revolute"><parent link="l1"/><child link="l2"/>
+        <origin xyz="0 0 0.3"/><axis xyz="0 1 0"/><limit lower="-1" upper="1" velocity="1"/></joint>
+      <joint name="mount" type="fixed"><parent link="l2"/><child link="hand"/>
+        <origin xyz="0 0 0.3"/><axis xyz="0 0 0"/></joint>
+      <joint name="fa" type="prismatic"><parent link="hand"/><child link="finger_a"/>
+        <axis xyz="0 1 0"/><limit lower="0" upper="0.04" velocity="1"/></joint>
+      <joint name="fb" type="prismatic"><parent link="hand"/><child link="finger_b"/>
+        <axis xyz="0 -1 0"/><limit lower="0" upper="0.04" velocity="1"/></joint>
+    </robot>"#;
+    assert_eq!(
+        SerialChain::urdf_arm_ends(xml).unwrap(),
+        ("base".to_string(), "hand".to_string())
+    );
+    assert_eq!(SerialChain::from_urdf_arm(xml).unwrap().dof(), 2);
+}

@@ -824,6 +824,62 @@ contact); the depths come from the capsules, as an estimate. In the
 browser demo a goal in collision, or a plan that fails, is explained the
 same way and what is in the way is lit red.
 
+### Setup: a URDF, nothing else
+
+MoveIt 2 needs ROS 2, then a configuration package made with its Setup
+Assistant, built with colcon and launched. For the Panda that package
+(`moveit_resources_panda_moveit_config`) holds 41 files: SRDF, kinematics,
+joint limits, a planning config per planner (OMPL, CHOMP, STOMP, Pilz),
+controllers, ros2_control xacros and launch files.
+
+Here a URDF is enough. The arm's base and tip are found in it
+(`SerialChain::urdf_arm_ends`: from the root link to where the fingers or
+jaw branch off), and self-collision pairs are sampled the way the Setup
+Assistant builds its allowed-collision matrix (`with_self_collision`), so
+no SRDF is needed:
+
+```sh
+cargo run --release --example plan_urdf -- robot.urdf
+```
+
+```text
+arm: panda_link0 -> panda_hand_tcp, 7 joints (panda_joint1, ..., panda_joint7)
+collision: 17 capsules from the URDF's primitives; 91 self-collision pairs; loaded in 3 ms
+scene: a post at 0.63 m (half the arm's 1.26 m reach)
+planned 20/20 random queries: median 0.9 ms, slowest 6.0 ms; 5 needed a way around
+```
+
+In code:
+
+```rust
+let xml = std::fs::read_to_string("robot.urdf")?;
+let arm = Arc::new(SerialChain::from_urdf_arm(&xml)?.with_self_collision(1000, 1));
+let p = static_problem(&arm, &boxes, start, goal);
+let plan = default_motion_pipeline(0).decide(&p);
+match plan.selected() {
+    Some(sel) => run(&sel.candidate.solution), // a timed, certified trajectory
+    None => eprintln!("{}", p.diagnose().summary()),
+}
+```
+
+URDFs it was tried on, unmodified (20 random queries around a post, each
+planned 20/20):
+
+| URDF | arm found | collision model | median |
+|---|---|---|---|
+| `assets/panda_arm.urdf` | `panda_link0` → `panda_hand_tcp`, 7 joints | 17 capsules | 0.9 ms |
+| SO-101 (LeRobot) | `base_link` → `gripper_link`, 5 joints (jaw left out) | sphere chain | 0.1 ms |
+| Unitree G1, left arm | `--base torso_link --tip left_wrist_roll_rubber_hand`, 5 joints | sphere chain | 0.1 ms |
+
+Limits, honestly: collision meshes are not read, so a URDF with mesh
+collision geometry (most) gets a 5 cm sphere chain along its links, far
+coarser than MoveIt's meshes; for the Panda, capsules and convex hulls
+were fitted to its meshes once (`bench/moveit/fit_capsules.py`,
+`fit_hulls.py`). The arm finder follows a single path, so a humanoid's
+links have to be named (left alone on the H1 it picks a leg). And MoveIt
+is much more than a planner (perception, controllers, execution); this
+compares only what it takes to plan.
+
 ## Against plainmp
 
 [plainmp](https://github.com/HiroIshida/plainmp) (C++ with Python
