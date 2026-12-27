@@ -909,6 +909,7 @@ planned 20/20):
 | SO-101 (LeRobot) | `base_link` → `gripper_link`, 5 joints (jaw on the hand) | 17 meshes in 40 pieces, loaded in 1.6 s | 2.0 ms |
 | Unitree G1, left arm | `--base torso_link --tip left_wrist_roll_rubber_hand`, 5 joints | 4 meshes in 11 pieces, loaded in 0.5 s | 0.3 ms |
 | AgiBot X2 Ultra, left arm | `--base torso_link --tip left_wrist_roll_link`, 7 joints (the hand on the wrist) | meshes in 40 pieces, loaded in 1.2 s | 2.5 ms |
+| AgiBot G1 (Genie Sim's `G1_omnipicker.urdf`), left arm | `--base arm_base_link --tip arm_l_link7`, 7 joints | 7 cylinders (primitives; the URDF has no body collision) | 0.2 ms |
 
 How much room the pieces give back, as the volume a collision model
 claims beyond the link's own solid (`convex_pieces` in `src/mesh.rs`),
