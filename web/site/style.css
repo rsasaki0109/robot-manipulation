@@ -68,3 +68,12 @@ footer a { color: var(--blue); }
 #benchplot .key { display: flex; gap: 12px; margin-top: 2px; }
 #benchplot .key i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
 label.sub { padding-left: 24px; }
+.drop { border: 2px dashed var(--line); border-radius: 8px; padding: 18px 12px; text-align: center;
+  color: var(--muted); font-size: 13px; }
+.drop b { color: var(--fg); }
+.drop.over { border-color: var(--blue); background: rgba(88, 166, 255, 0.08); }
+input[type=text] { flex: 1; background: #0d1117; color: var(--fg); border: 1px solid var(--line);
+  border-radius: 6px; padding: 5px 8px; font: inherit; min-width: 0; }
+label.joint span { width: 120px; flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; color: var(--muted); }
+.muted a { color: var(--blue); }

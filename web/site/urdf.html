@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>robot-manipulation · your robot from its URDF</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    { "imports": { "three": "./vendor/three/three.module.min.js" } }
+  </script>
+</head>
+<body>
+  <aside id="panel">
+    <header>
+      <h1>Your robot</h1>
+      <p class="muted">Drop a URDF and its meshes: the arm is found in it, its collision meshes read (split into convex pieces where concave) and its self-collision pairs sampled, then it is planned live in your browser. No SRDF, no configuration package, no server. <a href="./">← the Panda simulation</a></p>
+    </header>
+
+    <section>
+      <div id="drop" class="drop">
+        <b>Drop a robot folder here</b><br>
+        (the URDF and the STL / OBJ meshes it names)
+      </div>
+      <div class="row">
+        <button id="pickdir">Choose a folder</button>
+        <button id="pickfiles">Choose files</button>
+        <button id="sample">Try the Panda</button>
+      </div>
+      <input id="dirinput" type="file" webkitdirectory multiple hidden>
+      <input id="fileinput" type="file" multiple accept=".urdf,.xml,.stl,.obj" hidden>
+      <label>URDF <select id="urdfsel" disabled></select></label>
+      <label>Base <input id="base" type="text" placeholder="found in the URDF"></label>
+      <label>Tip <input id="tip" type="text" placeholder="found in the URDF"></label>
+      <button id="reload" disabled>Load again with these links</button>
+    </section>
+
+    <section id="controls" hidden>
+      <p class="hint">Set the <b class="goal">goal</b> with the sliders (the ghost turns red where it collides) or draw one at random, then plan.</p>
+      <div id="sliders"></div>
+      <label><input id="post" type="checkbox" checked> A post in the way (at half the arm's reach)</label>
+      <div class="row">
+        <button id="plan" class="primary">Plan &amp; move</button>
+        <button id="randgoal">Random goal</button>
+      </div>
+      <button id="tour">Plan 20 random queries</button>
+    </section>
+
+    <div id="stats"></div>
+    <div id="log"></div>
+    <label class="speed">Playback <input id="speed" type="range" min="0.25" max="2" step="0.25" value="1"> <span id="speedv">1×</span></label>
+    <footer class="muted">
+      <a href="https://github.com/rsasaki0109/robot-manipulation">Source on GitHub</a> ·
+      files stay in your browser: nothing is uploaded
+    </footer>
+  </aside>
+  <main id="view">
+    <div id="status"></div>
+    <div id="loading">Loading the planner…</div>
+  </main>
+  <script type="module" src="urdf.js"></script>
+</body>
+</html>
