@@ -252,3 +252,80 @@ fn the_arm_is_found_without_naming_its_links() {
     );
     assert_eq!(SerialChain::from_urdf_arm(xml).unwrap().dof(), 2);
 }
+
+/// A link whose collision geometry is a mesh file.
+const MESH_ARM: &str = r#"<robot name="m">
+  <link name="base"/>
+  <link name="l1"><collision><origin xyz="0 0 0.2"/>
+    <geometry><mesh filename="package://m/meshes/block.obj" scale="0.05 0.05 0.2"/></geometry>
+  </collision></link>
+  <joint name="j1" type="revolute"><parent link="base"/><child link="l1"/>
+    <axis xyz="0 0 1"/><limit lower="-3" upper="3" velocity="1"/></joint>
+</robot>"#;
+
+/// A cube from -1 to 1, as OBJ, with points inside it too.
+fn block_obj() -> String {
+    let mut s = String::new();
+    for x in [-1, 1] {
+        for y in [-1, 1] {
+            for z in [-1, 1] {
+                s += &format!("v {x} {y} {z}\n");
+            }
+        }
+    }
+    s + "v 0 0 0\nv 0.5 -0.2 0.9\n"
+}
+
+#[test]
+fn mesh_collision_geometry_becomes_a_hull_in_a_capsule() {
+    let obj = block_obj();
+    let load = |f: &str| (f == "package://m/meshes/block.obj").then(|| obj.clone().into_bytes());
+    let arm = SerialChain::from_urdf_with_meshes(MESH_ARM, "base", "l1", &load).unwrap();
+    assert_eq!(arm.hulls.len(), 1);
+    assert_eq!(
+        arm.hulls[0].vertices_m.len(),
+        8,
+        "the inside points are not on the hull"
+    );
+    assert_eq!(arm.hulls[0].link_name, "l1");
+    // the block is 10 x 10 x 40 cm, centred 20 cm up
+    let top = arm.hulls[0]
+        .vertices_m
+        .iter()
+        .map(|v| v.z)
+        .fold(f64::MIN, f64::max);
+    assert!((top - 0.4).abs() < 1e-9, "{top}");
+    let c = &arm.capsules[0];
+    let seg = |p: DVec3| {
+        let t = ((p - c.a_m).dot(c.b_m - c.a_m) / (c.b_m - c.a_m).length_squared()).clamp(0.0, 1.0);
+        p.distance(c.a_m + (c.b_m - c.a_m) * t)
+    };
+    assert!(arm.hulls[0]
+        .vertices_m
+        .iter()
+        .all(|v| seg(*v) <= c.radius_m + 1e-9));
+    // a mesh that cannot be loaded: the sphere chain, as before
+    let none = |_: &str| None;
+    let arm = SerialChain::from_urdf_with_meshes(MESH_ARM, "base", "l1", &none).unwrap();
+    assert!(arm.capsules.is_empty() && arm.hulls.is_empty());
+    // without a loader, meshes are not read
+    assert!(SerialChain::from_urdf(MESH_ARM, "base", "l1")
+        .unwrap()
+        .hulls
+        .is_empty());
+}
+
+#[test]
+fn package_paths_are_found_beside_the_urdf() {
+    let dir = std::env::temp_dir().join(format!("rm_mesh_{}", std::process::id()));
+    let pkg = dir.join("m");
+    std::fs::create_dir_all(pkg.join("meshes")).unwrap();
+    std::fs::create_dir_all(pkg.join("urdf")).unwrap();
+    std::fs::write(pkg.join("meshes/block.obj"), block_obj()).unwrap();
+    let urdf = pkg.join("urdf/m.urdf");
+    std::fs::write(&urdf, MESH_ARM).unwrap();
+    let arm = SerialChain::from_urdf_file(&urdf, None).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(arm.dof(), 1);
+    assert_eq!(arm.hulls.len(), 1);
+}

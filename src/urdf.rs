@@ -6,12 +6,16 @@
 //! folded into the next moving joint's origin, or into the tool offset when
 //! they come after the last one.
 //!
-//! `<collision>` primitives of the links on the path become
+//! `<collision>` primitives of the links on the path, and of the links
+//! beyond the tip (fingers, held at their joints' zero), become
 //! [`SerialChain::capsules`]: a cylinder is read as the capsule around its
 //! axis (it contains the cylinder), a sphere as a zero-length capsule and a
-//! box as the capsule along its longest edge that contains it. Meshes are
-//! not read; if any link on the path has one, all collision geometry is
-//! ignored and the chain keeps the sphere chain of
+//! box as the capsule along its longest edge that contains it. Meshes (STL
+//! or OBJ) are read by [`SerialChain::from_urdf_with_meshes`] and
+//! [`SerialChain::from_urdf_file`]: each becomes its convex hull and the
+//! capsule around it. Where a mesh is not read (by [`SerialChain::from_urdf`],
+//! or a file that cannot be loaded) or the geometry is of another kind, all
+//! collision geometry is ignored and the chain keeps the sphere chain of
 //! [`SerialChain::link_radius_m`] along the links.
 
 use glam::{DAffine3, DMat3, DVec3};
@@ -112,9 +116,22 @@ fn parse_origin(node: Node<'_, '_>) -> Result<DAffine3, UrdfError> {
 /// A capsule in a link's frame: axis ends and radius.
 type LinkCapsule = (DVec3, DVec3, f64);
 
-/// The capsules containing the `<collision>` primitives of `link`, in
-/// the link's frame; `None` if one of them is a mesh (or unknown).
-fn link_capsules(link: Node<'_, '_>) -> Result<Option<Vec<LinkCapsule>>, UrdfError> {
+/// One `<collision>` of a link, in the link's frame.
+enum LinkCollision {
+    /// A primitive, as the capsule containing it.
+    Capsule(LinkCapsule),
+    /// A mesh file, its scale and placement.
+    Mesh {
+        file: String,
+        scale: DVec3,
+        origin: DAffine3,
+    },
+    /// Geometry this crate does not read.
+    Other,
+}
+
+/// The `<collision>` elements of `link`.
+fn link_collisions(link: Node<'_, '_>) -> Result<Vec<LinkCollision>, UrdfError> {
     let name = link.attribute("name").unwrap_or("?");
     let mut out = Vec::new();
     for c in link.children().filter(|n| n.has_tag_name("collision")) {
@@ -148,15 +165,32 @@ fn link_capsules(link: Node<'_, '_>) -> Result<Option<Vec<LinkCapsule>>, UrdfErr
                 let (p, q) = ((long + 1) % 3, (long + 2) % 3);
                 (DVec3::AXES[long] * 0.5 * v[long], 0.5 * v[p].hypot(v[q]))
             }
-            _ => return Ok(None),
+            "mesh" => {
+                let file = shape.attribute("filename").ok_or_else(|| {
+                    UrdfError::Malformed(format!("link `{name}`: <mesh> needs a filename"))
+                })?;
+                let scale = shape
+                    .attribute("scale")
+                    .map_or(Ok(vec![1.0; 3]), |s| numbers(s, 3, "mesh scale"))?;
+                out.push(LinkCollision::Mesh {
+                    file: file.to_owned(),
+                    scale: DVec3::from_slice(&scale),
+                    origin,
+                });
+                continue;
+            }
+            _ => {
+                out.push(LinkCollision::Other);
+                continue;
+            }
         };
-        out.push((
+        out.push(LinkCollision::Capsule((
             origin.transform_point3(-half),
             origin.transform_point3(half),
             r,
-        ));
+        )));
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 fn parse_joint(node: Node<'_, '_>) -> Result<UrdfJoint, UrdfError> {
@@ -237,6 +271,57 @@ impl SerialChain {
     /// links, or a joint on the path is floating, planar or mimics another.
     pub fn from_urdf(xml: &str, base_link: &str, tip_link: &str) -> Result<Self, UrdfError> {
         Self::parse_urdf(xml, base_link, tip_link).map(|(chain, _)| chain)
+    }
+
+    /// [`Self::from_urdf`], also reading `<mesh>` collision geometry (STL or
+    /// OBJ) through `load`, which turns a file name as the URDF writes it
+    /// into the file's bytes: each mesh becomes its convex hull
+    /// ([`SerialChain::hulls`], which decide near contact) and the capsule
+    /// around that hull (the quick first test). A hull contains its mesh,
+    /// so a concave link is treated as its hull. If any mesh cannot be
+    /// loaded or read, the chain keeps the sphere chain, as without
+    /// meshes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_urdf`].
+    pub fn from_urdf_with_meshes(
+        xml: &str,
+        base_link: &str,
+        tip_link: &str,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+    ) -> Result<Self, UrdfError> {
+        Self::parse_urdf_loading(xml, base_link, tip_link, Some(load)).map(|(chain, _)| chain)
+    }
+
+    /// The arm in the URDF file at `path`, its links found
+    /// ([`Self::urdf_arm_ends`]) unless `ends` names them, with its mesh
+    /// collision geometry ([`Self::from_urdf_with_meshes`]). Mesh files are
+    /// found as written: `package://PKG/rest` in a directory `PKG` above
+    /// the URDF, beside it, or under a share directory of
+    /// `AMENT_PREFIX_PATH` or a directory of `ROS_PACKAGE_PATH`;
+    /// `file://` and plain paths as given or beside the URDF.
+    ///
+    /// # Errors
+    ///
+    /// [`UrdfError::Malformed`] when the file cannot be read, or as
+    /// [`Self::from_urdf`].
+    pub fn from_urdf_file(
+        path: &std::path::Path,
+        ends: Option<(&str, &str)>,
+    ) -> Result<Self, UrdfError> {
+        let xml = std::fs::read_to_string(path)
+            .map_err(|e| UrdfError::Malformed(format!("{}: {e}", path.display())))?;
+        let (base, tip) = match ends {
+            Some((b, t)) => (b.to_owned(), t.to_owned()),
+            None => Self::urdf_arm_ends(&xml)?,
+        };
+        let dir = path
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        let load = move |file: &str| resolve_mesh(&dir, file).and_then(|p| std::fs::read(p).ok());
+        Self::from_urdf_with_meshes(&xml, &base, &tip, &load)
     }
 
     /// The arm a URDF most likely describes, without naming its links:
@@ -379,6 +464,18 @@ impl SerialChain {
         base_link: &str,
         tip_link: &str,
     ) -> Result<(Self, Vec<(String, usize, DAffine3)>), UrdfError> {
+        Self::parse_urdf_loading(xml, base_link, tip_link, None)
+    }
+
+    /// [`Self::parse_urdf`], reading `<mesh>` collision geometry through
+    /// `load` (file name as written to bytes) when given.
+    #[allow(clippy::type_complexity)]
+    fn parse_urdf_loading(
+        xml: &str,
+        base_link: &str,
+        tip_link: &str,
+        load: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
+    ) -> Result<(Self, Vec<(String, usize, DAffine3)>), UrdfError> {
         let doc = Document::parse(xml).map_err(|e| UrdfError::Xml(e.to_string()))?;
         let robot = doc.root_element();
         if !robot.has_tag_name("robot") {
@@ -479,30 +576,16 @@ impl SerialChain {
             attached.push((&j.child, chain.joints.len(), pending));
         }
         chain.tool = pending;
+        let last = chain.joints.len();
+        add_links_beyond_tip(&joints, &mut attached, last);
         let owned: Vec<(String, usize, DAffine3)> = attached
             .iter()
             .map(|&(name, link, pose)| (name.to_owned(), link, pose))
             .collect();
-        let mut capsules = Vec::new();
-        for (name, link, pose) in attached {
-            let Some(node) = robot
-                .children()
-                .find(|n| n.has_tag_name("link") && n.attribute("name") == Some(name))
-            else {
-                continue;
-            };
-            let Some(caps) = link_capsules(node)? else {
-                return Ok((chain, owned));
-            };
-            capsules.extend(caps.into_iter().map(|(a, b, r)| Capsule {
-                link,
-                link_name: name.to_owned(),
-                a_m: pose.transform_point3(a),
-                b_m: pose.transform_point3(b),
-                radius_m: r,
-            }));
+        if let Some((capsules, hulls)) = collision_geometry(robot, &attached, load)? {
+            chain.capsules = capsules;
+            chain.hulls = hulls;
         }
-        chain.capsules = capsules;
         Ok((chain, owned))
     }
 
@@ -551,6 +634,134 @@ impl SerialChain {
             .collect();
         Ok(self)
     }
+}
+
+/// Adds the links beyond the tip (fingers, a jaw) to `attached`: they ride
+/// on chain link `last`, at their joints' zero clamped into the limits
+/// (closed, as MoveIt's default).
+fn add_links_beyond_tip<'a>(
+    joints: &'a [UrdfJoint],
+    attached: &mut Vec<(&'a str, usize, DAffine3)>,
+    last: usize,
+) {
+    // from the tip, through every link added after it
+    let mut k = attached.len() - 1;
+    while k < attached.len() {
+        let (parent, _, parent_pose) = attached[k];
+        for j in joints.iter().filter(|j| j.parent == parent) {
+            if attached.iter().any(|a| a.0 == j.child) {
+                continue;
+            }
+            let q = j
+                .limit
+                .map_or(0.0, |(lo, hi, _)| 0.0f64.clamp(lo, hi.max(lo)));
+            let motion = match j.kind.as_str() {
+                "revolute" | "continuous" => DAffine3::from_axis_angle(j.axis, q),
+                "prismatic" => DAffine3::from_translation(j.axis * q),
+                _ => DAffine3::IDENTITY,
+            };
+            attached.push((&j.child, last, parent_pose * j.origin * motion));
+        }
+        k += 1;
+    }
+}
+
+/// The capsules and hulls of the collision geometry of the `attached`
+/// links, or `None` where some of it is not read (the chain then keeps
+/// its sphere chain).
+#[allow(clippy::type_complexity)]
+fn collision_geometry(
+    robot: Node<'_, '_>,
+    attached: &[(&str, usize, DAffine3)],
+    load: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
+) -> Result<Option<(Vec<Capsule>, Vec<crate::ConvexHull>)>, UrdfError> {
+    let (mut capsules, mut hulls) = (Vec::new(), Vec::new());
+    for &(name, link, pose) in attached {
+        let Some(node) = robot
+            .children()
+            .find(|n| n.has_tag_name("link") && n.attribute("name") == Some(name))
+        else {
+            continue;
+        };
+        let capsule = |(a, b, r): LinkCapsule| Capsule {
+            link,
+            link_name: name.to_owned(),
+            a_m: pose.transform_point3(a),
+            b_m: pose.transform_point3(b),
+            radius_m: r,
+        };
+        for c in link_collisions(node)? {
+            match c {
+                LinkCollision::Capsule(c) => capsules.push(capsule(c)),
+                LinkCollision::Mesh {
+                    file,
+                    scale,
+                    origin,
+                } => {
+                    // a mesh that cannot be read: the sphere chain for all
+                    let Some(points) = load
+                        .and_then(|l| l(&file))
+                        .and_then(|b| crate::mesh::mesh_vertices(&b).ok())
+                    else {
+                        return Ok(None);
+                    };
+                    let placed: Vec<DVec3> = points
+                        .iter()
+                        .map(|p| origin.transform_point3(*p * scale))
+                        .collect();
+                    let (verts, faces, _) = crate::mesh::bounding_hull(&placed);
+                    capsules.push(capsule(crate::mesh::enclosing_capsule(&verts)));
+                    let in_link: Vec<DVec3> =
+                        verts.iter().map(|v| pose.transform_point3(*v)).collect();
+                    hulls.push(crate::ConvexHull::new(link, name, in_link, &faces));
+                }
+                LinkCollision::Other => return Ok(None),
+            }
+        }
+    }
+    Ok(Some((capsules, hulls)))
+}
+
+/// Where the mesh file `file`, as a URDF beside `dir` names it, is.
+fn resolve_mesh(dir: &std::path::Path, file: &str) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let existing = |p: PathBuf| p.is_file().then_some(p);
+    if let Some(rest) = file.strip_prefix("package://") {
+        let (pkg, inner) = rest.split_once('/')?;
+        // a directory named after the package above the URDF, or beside it
+        let mut up = Some(dir);
+        while let Some(d) = up {
+            if d.file_name().is_some_and(|n| n == pkg) {
+                if let Some(p) = existing(d.join(inner)) {
+                    return Some(p);
+                }
+            }
+            if let Some(p) = existing(d.join(pkg).join(inner)) {
+                return Some(p);
+            }
+            up = d.parent();
+        }
+        let roots = std::env::var("AMENT_PREFIX_PATH")
+            .into_iter()
+            .flat_map(|v| {
+                v.split(':')
+                    .map(|r| PathBuf::from(r).join("share"))
+                    .collect::<Vec<_>>()
+            })
+            .chain(
+                std::env::var("ROS_PACKAGE_PATH")
+                    .into_iter()
+                    .flat_map(|v| v.split(':').map(PathBuf::from).collect::<Vec<_>>()),
+            );
+        for r in roots {
+            if let Some(p) = existing(r.join(pkg).join(inner)) {
+                return Some(p);
+            }
+        }
+        return None;
+    }
+    let plain = file.strip_prefix("file://").unwrap_or(file);
+    existing(PathBuf::from(plain)).or_else(|| existing(dir.join(plain)))
 }
 
 #[cfg(test)]

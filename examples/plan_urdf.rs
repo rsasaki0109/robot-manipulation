@@ -1,4 +1,5 @@
-//! Plans for any arm from its URDF alone: no SRDF, no configuration files.
+//! Plans for any arm from its URDF alone (and the collision meshes it
+//! names): no SRDF, no configuration files.
 //!
 //! ```sh
 //! cargo run --release --example plan_urdf -- assets/panda_arm.urdf
@@ -38,7 +39,7 @@ fn main() {
             (b.unwrap_or(fb), t.unwrap_or(ft))
         }
     };
-    let arm = SerialChain::from_urdf(&xml, &base, &tip)
+    let arm = SerialChain::from_urdf_file(std::path::Path::new(path), Some((&base, &tip)))
         .expect("a serial chain")
         .with_self_collision(1000, 1);
     let arm = Arc::new(arm);
@@ -53,11 +54,17 @@ fn main() {
         "collision: {}; {} self-collision pairs; loaded in {load_ms:.0} ms",
         if arm.capsules.is_empty() {
             format!(
-                "a {:.0} mm sphere chain along the links (the URDF's collision meshes are not read)",
+                "a {:.0} mm sphere chain along the links (collision geometry not read)",
                 1000.0 * arm.link_radius_m
             )
-        } else {
+        } else if arm.hulls.is_empty() {
             format!("{} capsules from the URDF's primitives", arm.capsules.len())
+        } else {
+            format!(
+                "{} collision meshes as convex hulls ({} vertices), each in a capsule",
+                arm.hulls.len(),
+                arm.hulls.iter().map(|h| h.vertices_m.len()).sum::<usize>()
+            )
         },
         arm.self_collision_pairs.len()
     );

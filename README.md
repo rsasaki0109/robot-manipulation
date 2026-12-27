@@ -17,9 +17,10 @@ person reaches into it: stop, or replan from scratch. `robot_manipulation`
 plans against the person's forecast instead:
 
 - `SerialChain`: a serial arm of revolute and prismatic joints, from DH
-  parameters or URDF (`SerialChain::from_urdf`), with forward kinematics,
-  capsule collision geometry (from URDF collision primitives, or a sphere
-  chain along the links), optional exact convex hulls that decide near
+  parameters or URDF (`SerialChain::from_urdf`; `from_urdf_file` also
+  finds the arm and reads its collision meshes), with forward kinematics,
+  capsule collision geometry (from URDF collision primitives or meshes, or
+  a sphere chain along the links), optional exact convex hulls that decide near
   contact (`SerialChain::from_urdf_with_hulls`; GJK lower bounds against
   the arm itself and the scene), self-collision checking (pairs from an
   SRDF, as MoveIt does, or sampled) and damped-least-squares position and
@@ -834,26 +835,30 @@ controllers, ros2_control xacros and launch files.
 
 Here a URDF is enough. The arm's base and tip are found in it
 (`SerialChain::urdf_arm_ends`: from the root link to where the fingers or
-jaw branch off), and self-collision pairs are sampled the way the Setup
-Assistant builds its allowed-collision matrix (`with_self_collision`), so
-no SRDF is needed:
+jaw branch off; the fingers ride on the hand, closed). The collision
+meshes it names are read (`SerialChain::from_urdf_file`: STL or OBJ,
+`package://` paths found above or beside the URDF or through
+`AMENT_PREFIX_PATH` / `ROS_PACKAGE_PATH`): each becomes its convex hull,
+which decides near contact, inside a capsule for the quick first test.
+Self-collision pairs are sampled the way the Setup Assistant builds its
+allowed-collision matrix (`with_self_collision`), so no SRDF is needed:
 
 ```sh
 cargo run --release --example plan_urdf -- robot.urdf
 ```
 
 ```text
-arm: panda_link0 -> panda_hand_tcp, 7 joints (panda_joint1, ..., panda_joint7)
-collision: 17 capsules from the URDF's primitives; 91 self-collision pairs; loaded in 3 ms
-scene: a post at 0.63 m (half the arm's 1.26 m reach)
-planned 20/20 random queries: median 0.9 ms, slowest 6.0 ms; 5 needed a way around
+arm: panda_link0 -> panda_hand, 7 joints (panda_joint1, ..., panda_joint7)
+collision: 11 collision meshes as convex hulls (1204 vertices), each in a capsule; 38 self-collision pairs; loaded in 8 ms
+scene: a post at 0.59 m (half the arm's 1.17 m reach)
+planned 20/20 random queries: median 1.9 ms, slowest 7.5 ms; 7 needed a way around
 ```
 
 In code:
 
 ```rust
-let xml = std::fs::read_to_string("robot.urdf")?;
-let arm = Arc::new(SerialChain::from_urdf_arm(&xml)?.with_self_collision(1000, 1));
+let arm = SerialChain::from_urdf_file(Path::new("robot.urdf"), None)?;
+let arm = Arc::new(arm.with_self_collision(1000, 1));
 let p = static_problem(&arm, &boxes, start, goal);
 let plan = default_motion_pipeline(0).decide(&p);
 match plan.selected() {
@@ -862,23 +867,37 @@ match plan.selected() {
 }
 ```
 
+Read this way, MoveIt's own Panda URDF (`moveit_resources_panda_description`,
+with its SRDF for the pairs) gives the same verdict as the bundled Panda
+model, which agrees with MoveIt, on all 3000 random configurations of the
+benchmark scenes, and plans the same 300 queries (all solved) a little
+quicker: median 0.7–1.6 ms against 0.9–2.0 ms, as one capsule per mesh
+makes fewer spheres than the hand-fitted ones
+(`examples/mesh_agreement.rs`).
+
 URDFs it was tried on, unmodified (20 random queries around a post, each
 planned 20/20):
 
 | URDF | arm found | collision model | median |
 |---|---|---|---|
-| `assets/panda_arm.urdf` | `panda_link0` → `panda_hand_tcp`, 7 joints | 17 capsules | 0.9 ms |
-| SO-101 (LeRobot) | `base_link` → `gripper_link`, 5 joints (jaw left out) | sphere chain | 0.1 ms |
-| Unitree G1, left arm | `--base torso_link --tip left_wrist_roll_rubber_hand`, 5 joints | sphere chain | 0.1 ms |
+| MoveIt's Panda (`panda.urdf`) | `panda_link0` → `panda_hand`, 7 joints | 11 meshes as hulls, loaded in 8 ms | 1.9 ms |
+| `assets/panda_arm.urdf` | `panda_link0` → `panda_hand_tcp`, 7 joints | 17 capsules (primitives) | 0.9 ms |
+| SO-101 (LeRobot) | `base_link` → `gripper_link`, 5 joints (jaw on the hand) | 17 meshes as hulls, loaded in 1.5 s | 2.3 ms |
+| Unitree G1, left arm | `--base torso_link --tip left_wrist_roll_rubber_hand`, 5 joints | 4 meshes as hulls, loaded in 1.0 s | 0.2 ms |
 
-Limits, honestly: collision meshes are not read, so a URDF with mesh
-collision geometry (most) gets a 5 cm sphere chain along its links, far
-coarser than MoveIt's meshes; for the Panda, capsules and convex hulls
-were fitted to its meshes once (`bench/moveit/fit_capsules.py`,
-`fit_hulls.py`). The arm finder follows a single path, so a humanoid's
-links have to be named (left alone on the H1 it picks a leg). And MoveIt
-is much more than a planner (perception, controllers, execution); this
-compares only what it takes to plan.
+Limits, honestly: a link is treated as the convex hull of its mesh, so
+a concave link (a C-shaped bracket) is fuller than it is, where MoveIt
+checks the mesh itself; a convex decomposition would close that. CAD
+meshes of tens of thousands of vertices are bounded by the hull of their
+extreme points in 400 directions, grown just enough to contain every
+vertex again (the second it takes to load the SO-101). COLLADA (`.dae`)
+meshes are not read; a URDF with one falls back to a 5 cm sphere chain
+along the links. Sampled self-collision pairs leave out pairs whose
+capsules overlap in most poses (38 for the Panda, where its SRDF allows
+91); give the SRDF when there is one. The arm finder follows a single
+path, so a humanoid's links have to be named (left alone on the H1 it
+picks a leg). And MoveIt is much more than a planner (perception,
+controllers, execution); this compares only what it takes to plan.
 
 ## Against plainmp
 
@@ -990,12 +1009,15 @@ time, the per-link bounds brought it back to about where it was.
 - IK is local (damped least squares from a seed, with seeded restarts in
   `ReachabilityCertifier`).
 - Collision geometry is capsules (or a sphere chain along the links) and
-  convex hulls; URDF `<collision>` meshes are not read: capsules are fitted
-  around them and hulls taken of them offline (`bench/moveit/fit_capsules.py`,
-  `fit_hulls.py`). Non-convex meshes would need a convex decomposition.
+  convex hulls. URDF `<collision>` meshes (STL, OBJ) are read as their
+  convex hulls (`SerialChain::from_urdf_file`), so a concave link counts
+  as its hull; a convex decomposition would be closer. COLLADA meshes are
+  not read. For the bundled Panda, capsules were fitted to its meshes and
+  hulls taken of them offline (`bench/moveit/fit_capsules.py`, `fit_hulls.py`).
   Agents (forecast hands and people) are checked against the capsules only.
 - URDF: one serial base-to-tip path; mimic, floating and planar joints are
-  rejected; joints off that path (such as the Panda's fingers) are fixed.
+  rejected on it; links beyond the tip (such as the Panda's fingers) ride
+  on the last link at their joints' zero.
 - The collision-probability model assumes isotropic Gaussian error and
   independent agents.
 
