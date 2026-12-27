@@ -862,7 +862,7 @@ Or drop the robot's folder on
 [the page](https://rsasaki0109.github.io/robot-manipulation/urdf.html):
 in a browser the SO-101 loads in 2.4 s and plans 20 random queries around
 a post with a median of 3 ms; the G1's left arm (its links typed in),
-0.9 ms.
+0.9 ms; AgiBot's X2 Ultra's 7-joint left arm, loaded in 3.9 s, 9.4 ms.
 
 <p align="center">
   <a href="docs/urdf.mp4"><picture>
@@ -904,6 +904,7 @@ planned 20/20):
 | `assets/panda_arm.urdf` | `panda_link0` → `panda_hand_tcp`, 7 joints | 17 capsules (primitives) | 0.9 ms |
 | SO-101 (LeRobot) | `base_link` → `gripper_link`, 5 joints (jaw on the hand) | 17 meshes in 40 pieces, loaded in 2.4 s | 2.8 ms |
 | Unitree G1, left arm | `--base torso_link --tip left_wrist_roll_rubber_hand`, 5 joints | 4 meshes in 11 pieces, loaded in 0.8 s | 0.4 ms |
+| AgiBot X2 Ultra, left arm | `--base torso_link --tip left_wrist_roll_link`, 7 joints (the hand on the wrist) | meshes in 40 pieces, loaded in 1.8 s | 9.0 ms |
 
 How much room the pieces give back, as the volume a collision model
 claims beyond the link's own solid (`convex_pieces` in `src/mesh.rs`),
