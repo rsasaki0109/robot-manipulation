@@ -957,6 +957,7 @@ mod tests {
         let mut capsules_only = arm.clone();
         capsules_only.hulls.clear();
         let mut rng = robot_foresight::SplitMix64::new(5);
+        let mut warm = crate::hull::WarmStarts::default();
         let (mut refined, mut tighter) = (0, 0);
         for _ in 0..400 {
             let q: Vec<f64> = arm
@@ -974,6 +975,11 @@ mod tests {
             let hull_of = |c: usize| arm.hulls.iter().find(|h| h.capsule == Some(c)).unwrap();
             let gaps = arm.self_gaps(&q);
             let capsule_gaps = capsules_only.self_gaps(&q);
+            // refining in order of capsule gaps, until none can be less,
+            // finds the least of them all
+            let least = gaps.iter().map(|g| 0.5 * g.0).fold(f64::INFINITY, f64::min);
+            let ordered = arm.self_clearance_warm(&q, &mut warm);
+            assert!((ordered - least).abs() < 1e-9, "{ordered} != {least}");
             for ((&(i, j), &(gap, ..)), &(capsule_gap, ..)) in arm
                 .self_collision_pairs
                 .iter()

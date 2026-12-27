@@ -581,11 +581,12 @@ impl Certifier<MotionProblem, JointTrajectory> for MotionCertifier {
         let n = ((t_end - first.t_s) / self.sample_dt_s).ceil() as usize;
         let mut margin = f64::INFINITY;
         let mut spheres = Vec::new();
+        let mut warm = crate::hull::WarmStarts::default();
         for k in 0..=n {
             let t = (first.t_s + k as f64 * self.sample_dt_s).min(t_end);
             let Some(q) = s.q_at(t) else { break };
             p.chain.collision_spheres_into(&q, &mut spheres);
-            let clear = p.static_clearance_of(&q, &spheres);
+            let clear = p.static_clearance_warm(&q, &spheres, &mut warm);
             if clear <= 0.0 {
                 return reject("static collision", t);
             }
