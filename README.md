@@ -648,6 +648,10 @@ MoveIt 2 (ROS 2 Jazzy, OMPL RRTConnect, `moveit_resources_panda`), in three
 scenes (no obstacles, a table with a post, a bookcase), and checks every
 returned path with MoveIt's own collision checker on the Panda's meshes
 (waypoints interpolated at 0.01 rad). One machine, single-threaded.
+The same comparison on URDFs read as they are, the SO-101 and AgiBot's
+X2 Ultra arm, is in "Against MoveIt on these URDFs" below: medians of
+1.2–1.6 ms against MoveIt's 6–29 ms, every path collision-free against
+96–99% of MoveIt's.
 
 The collision models agree: on 3000 random configurations (1000 per scene)
 this crate and MoveIt give the same verdict on every one. Capsules are the
@@ -905,6 +909,7 @@ planned 20/20):
 | SO-101 (LeRobot) | `base_link` → `gripper_link`, 5 joints (jaw on the hand) | 17 meshes in 40 pieces, loaded in 1.6 s | 2.0 ms |
 | Unitree G1, left arm | `--base torso_link --tip left_wrist_roll_rubber_hand`, 5 joints | 4 meshes in 11 pieces, loaded in 0.5 s | 0.3 ms |
 | AgiBot X2 Ultra, left arm | `--base torso_link --tip left_wrist_roll_link`, 7 joints (the hand on the wrist) | meshes in 40 pieces, loaded in 1.2 s | 2.5 ms |
+| AgiBot G1 (Genie Sim's `G1_omnipicker.urdf`), left arm | `--base arm_base_link --tip arm_l_link7`, 7 joints | 7 cylinders (primitives; the URDF has no body collision) | 0.2 ms |
 
 How much room the pieces give back, as the volume a collision model
 claims beyond the link's own solid (`convex_pieces` in `src/mesh.rs`),
@@ -954,6 +959,37 @@ capsules overlap in most poses (38 for the Panda, where its SRDF allows
 path, so a humanoid's links have to be named (left alone on the H1 it
 picks a leg). And MoveIt is much more than a planner (perception,
 controllers, execution); this compares only what it takes to plan.
+
+#### Against MoveIt on these URDFs
+
+The Panda benchmark's method on two of the URDFs above
+(`examples/urdf_bench.rs`, `bench/moveit/urdf_bench.py`): 100 random
+queries in free space and 100 around the post, sampled free in this crate's
+model (every one is free in MoveIt's mesh model too). MoveIt 2 is given a
+configuration built from the same URDF: an SRDF that checks the same link
+pairs as this crate (every other pair disabled), OMPL RRT-Connect with the
+Panda configuration's defaults, and the URDF's velocity limits. It checks
+the meshes themselves with FCL. Every returned path was then checked at
+0.01 rad with MoveIt's own checker on the meshes. Two runs each:
+
+| robot | planner | solved | median ms | p95 ms | collision-free paths (mesh) |
+|---|---|---|---|---|---|
+| SO-101 | robot_manipulation | 200/200, 200/200 | 1.26, 1.24 | 9.4, 8.0 | 200/200, 200/200 |
+| SO-101 | MoveIt 2 (OMPL RRTConnect) | 198/200, 199/200 | 6.34, 6.08 | 21.1, 21.1 | 187/198, 187/199 |
+| AgiBot X2 Ultra, left arm | robot_manipulation | 200/200, 200/200 | 1.57, 1.53 | 2.6, 2.6 | 200/200, 200/200 |
+| AgiBot X2 Ultra, left arm | MoveIt 2 (OMPL RRTConnect) | 200/200, 200/200 | 26.45, 28.64 | 49.2, 52.0 | 197/200, 196/200 |
+
+Where the straight joint path is blocked (34 SO-101 queries, 5 of the
+X2's), MoveIt's paths collided in 11–12 of 32–33 on the SO-101 and in 3–4
+of 5 on the X2: OMPL checks each edge at samples (MoveIt's default
+resolution), so a thin piece of a link can step over the post between two
+of them (see "Thin obstacles" above). Times are of the whole `plan()` call;
+MoveIt's own `planning_time` medians were 4.8–5.1 ms (SO-101) and
+24–27 ms (X2). The queries are sampled free in this crate's model, which
+is fuller than the meshes (+33% on the SO-101), so it is not asked about
+the poses it gives up. MoveIt loads the X2's whole humanoid; its links
+off the chain were allowed to touch the post, as this crate does not
+model them.
 
 ## Against plainmp
 

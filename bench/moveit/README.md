@@ -63,6 +63,33 @@ python3.12 bench/moveit/fit_capsules.py
 cd bench/moveit && python3.12 fit_hulls.py > ../../assets/panda_hulls.txt
 ```
 
+## Any URDF
+
+The same comparison for any URDF arm (`examples/urdf_bench.rs`,
+`urdf_bench.py`): free space and a post at half the arm's reach. MoveIt's
+configuration is built from the URDF on the fly:
+- its mesh paths are made absolute;
+- an SRDF whose group is the chain from base to tip, and that disables
+  every link pair this crate does not check;
+- the Panda configuration's OMPL settings, with RRT-Connect;
+- the URDF's velocity limits (and five times them as acceleration limits,
+  which MoveIt's time parameterization needs).
+
+Links outside the chain (the rest of a humanoid) are allowed to touch
+the obstacles, as this crate does not model them.
+
+```bash
+mkdir -p target/ubench
+cargo run --release --example urdf_bench -- queries path/to/so101.urdf target/ubench/q.json 100
+# a humanoid's arm: ... queries X2-Ultra.urdf q.json 100 --base torso_link --tip left_wrist_roll_link
+python3.12 bench/moveit/urdf_bench.py filter target/ubench/q.json
+cargo run --release --example urdf_bench -- plan target/ubench/q.json target/ubench/ours.json
+python3.12 bench/moveit/urdf_bench.py plan target/ubench/q.json target/ubench/moveit.json
+python3.12 bench/moveit/urdf_bench.py validate target/ubench/q.json target/ubench/ours.json
+python3.12 bench/moveit/urdf_bench.py validate target/ubench/q.json target/ubench/moveit.json
+python3 bench/moveit/summary.py target/ubench/q.json target/ubench/ours.json target/ubench/moveit.json
+```
+
 ## What is compared
 
 - Scenes (`examples/panda_bench.rs`): no obstacles; a table with a post in
