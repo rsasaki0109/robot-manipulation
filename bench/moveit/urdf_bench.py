@@ -11,6 +11,8 @@ RRTConnect, and the URDF's velocity limits.
 python3.12 urdf_bench.py filter QUERIES.json      # mark moveit_valid in place
 python3.12 urdf_bench.py plan QUERIES.json OUT.json [planner_id] [timeout_s]
 python3.12 urdf_bench.py validate QUERIES.json RESULTS.json [step_rad]
+python3.12 urdf_bench.py states STATES.json               # free-space agreement
+python3.12 urdf_bench.py moveit-queries STATES.json OUT.json [N]  # MoveIt-free pairs
 """
 import itertools
 import json
@@ -162,6 +164,43 @@ def filter_queries(path):
     os._exit(0)
 
 
+def states(path):
+    """MoveIt's verdict on the random states, and the free-space agreement."""
+    doc = json.load(open(path))
+    m, model, psm = start(doc)
+    scenes, current = scenes_of(doc), None
+    for r in sorted(doc["states"], key=lambda r: r["scene"]):
+        if r["scene"] != current:
+            current = r["scene"]
+            set_scene(psm, doc, scenes[current])
+        r["moveit_free"] = not colliding(psm, model, doc, r["q"])
+    json.dump(doc, open(path, "w"))
+    for name in scenes:
+        rs = [r for r in doc["states"] if r["scene"] == name]
+        mf = [r for r in rs if r["moveit_free"]]
+        both = sum(r["ours_free"] for r in mf)
+        extra = sum(r["ours_free"] and not r["moveit_free"] for r in rs)
+        print(f"{name}: MoveIt free {len(mf)}/{len(rs)}, of which free here {both} "
+              f"({100 * both / max(len(mf), 1):.1f} %); free here but not in MoveIt: {extra}")
+    os._exit(0)
+
+
+def moveit_queries(states_path, out, n=100):
+    """Queries from states MoveIt finds free (consecutive pairs per scene)."""
+    doc = json.load(open(states_path))
+    qs = []
+    for s in doc["scenes"]:
+        free = [r for r in doc["states"] if r["scene"] == s["name"] and r["moveit_free"]]
+        qs += [{"scene": s["name"], "start": a["q"], "goal": b["q"], "moveit_valid": True,
+                "ours_free": a["ours_free"] and b["ours_free"]}
+               for a, b in list(zip(free[::2], free[1::2]))[:int(n)]]
+    out_doc = {k: v for k, v in doc.items() if k != "states"}
+    out_doc["queries"] = qs
+    json.dump(out_doc, open(out, "w"), indent=1)
+    print(f"{len(qs)} queries; both ends free in this crate's model too: "
+          f"{sum(q['ours_free'] for q in qs)}")
+
+
 def plan(path, out, planner_id="RRTConnectkConfigDefault", timeout_s=5.0):
     from moveit.planning import PlanRequestParameters
 
@@ -237,5 +276,9 @@ if __name__ == "__main__":
         filter_queries(*a)
     elif cmd == "plan":
         plan(a[0], a[1], *(a[2:3]), *(float(x) for x in a[3:4]))
+    elif cmd == "states":
+        states(*a)
+    elif cmd == "moveit-queries":
+        moveit_queries(*a)
     elif cmd == "validate":
         validate(a[0], a[1], *(float(x) for x in a[2:3]))

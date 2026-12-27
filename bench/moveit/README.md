@@ -90,6 +90,15 @@ python3.12 bench/moveit/urdf_bench.py validate target/ubench/q.json target/ubenc
 python3 bench/moveit/summary.py target/ubench/q.json target/ubench/ours.json target/ubench/moveit.json
 ```
 
+Free-space agreement, and queries sampled free in MoveIt's model instead
+(plan, validate and summarize `mq.json` as above):
+
+```bash
+cargo run --release --example urdf_bench -- states target/ubench/q.json target/ubench/states.json 1000
+python3.12 bench/moveit/urdf_bench.py states target/ubench/states.json
+python3.12 bench/moveit/urdf_bench.py moveit-queries target/ubench/states.json target/ubench/mq.json
+```
+
 ## What is compared
 
 - Scenes (`examples/panda_bench.rs`): no obstacles; a table with a post in
