@@ -61,7 +61,7 @@ fn main() {
             format!("{} capsules from the URDF's primitives", arm.capsules.len())
         } else {
             format!(
-                "{} collision meshes as convex hulls ({} vertices), each in a capsule",
+                "{} convex pieces of the collision meshes ({} vertices), each in a capsule",
                 arm.hulls.len(),
                 arm.hulls.iter().map(|h| h.vertices_m.len()).sum::<usize>()
             )
