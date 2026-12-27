@@ -330,20 +330,41 @@ pub(crate) fn bounding_hull(points: &[DVec3]) -> (Vec<DVec3>, Vec<[usize; 3]>) {
             return (v, f);
         }
     }
+    support_polytope(&distinct, DIRECTIONS)
+}
+
+/// The polytope bounded by the supporting planes of `points` in
+/// `directions` directions spread over the sphere (shaped to the points'
+/// box) and the six axis directions: it contains every point.
+fn support_polytope(distinct: &[DVec3], directions: usize) -> (Vec<DVec3>, Vec<[usize; 3]>) {
     let c = distinct.iter().copied().sum::<DVec3>() / distinct.len() as f64;
-    let (lo, hi) = distinct.iter().fold(
+    let (lo, hi) = bounds(distinct.iter().copied());
+    let dirs = plane_directions(lo, hi, directions);
+    let support: Vec<f64> = dirs
+        .iter()
+        .map(|n| distinct.iter().map(|p| n.dot(*p)).fold(f64::MIN, f64::max))
+        .collect();
+    planes_polytope(c, &dirs, &support).unwrap_or_else(|| convex_hull(distinct))
+}
+
+fn bounds(points: impl Iterator<Item = DVec3>) -> (DVec3, DVec3) {
+    points.fold(
         (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
-        |(a, b), p| (a.min(*p), b.max(*p)),
-    );
-    let half = (0.5 * (hi - lo)).max(DVec3::splat(1e-3 * (hi - lo).max_element()));
+        |(a, b), p| (a.min(p), b.max(p)),
+    )
+}
+
+/// `count` directions spread over the sphere, as the normals of evenly
+/// spread points of the ellipsoid of the box `lo`..`hi` (more where it
+/// curves sharply), and the six axis directions.
+fn plane_directions(lo: DVec3, hi: DVec3, count: usize) -> Vec<DVec3> {
+    let half = (0.5 * (hi - lo)).max(DVec3::splat(1e-3 * (hi - lo).max_element().max(1e-9)));
     let golden = std::f64::consts::PI * (3.0 - 5f64.sqrt());
-    let dirs = (0..DIRECTIONS)
+    (0..count)
         .map(|k| {
-            let z = 1.0 - 2.0 * (k as f64 + 0.5) / DIRECTIONS as f64;
+            let z = 1.0 - 2.0 * (k as f64 + 0.5) / count as f64;
             let r = (1.0 - z * z).sqrt();
             let a = golden * k as f64;
-            // the normals of evenly spread points of the part's box-shaped
-            // ellipsoid: more directions where it curves sharply
             (DVec3::new(r * a.cos(), r * a.sin(), z) / half).normalize()
         })
         .chain([
@@ -353,19 +374,26 @@ pub(crate) fn bounding_hull(points: &[DVec3]) -> (Vec<DVec3>, Vec<[usize; 3]>) {
             DVec3::NEG_Y,
             DVec3::Z,
             DVec3::NEG_Z,
-        ]);
+        ])
+        .collect()
+}
+
+/// The polytope `{x : n_k . x <= support_k}` around `c`, a point inside it,
+/// or `None` when `c` is not strictly inside every plane (flat points).
+fn planes_polytope(
+    c: DVec3,
+    dirs: &[DVec3],
+    support: &[f64],
+) -> Option<(Vec<DVec3>, Vec<[usize; 3]>)> {
     // each plane n.(x - c) = h as the dual point n / h; the dual hull's
     // faces m.y = 1 are the polytope's vertices c + m
-    let mut dual = Vec::new();
-    for n in dirs {
-        let h = distinct
-            .iter()
-            .map(|p| n.dot(*p - c))
-            .fold(f64::MIN, f64::max);
+    let mut dual = Vec::with_capacity(dirs.len());
+    for (n, s) in dirs.iter().zip(support) {
+        let h = s - n.dot(c);
         if h <= 1e-12 {
-            return convex_hull(&distinct); // flat: no polytope to bound with
+            return None;
         }
-        dual.push(n / h);
+        dual.push(*n / h);
     }
     let (dv, df) = convex_hull(&dual);
     let corners: Vec<DVec3> = df
@@ -376,44 +404,77 @@ pub(crate) fn bounding_hull(points: &[DVec3]) -> (Vec<DVec3>, Vec<[usize; 3]>) {
             (k > 1e-12).then(|| c + nrm / k)
         })
         .collect();
-    convex_hull(&corners)
+    Some(convex_hull(&corners))
 }
 
 /// How far (m) a piece's hull may stand off its surface before the piece
-/// is split, and the most times a mesh is halved (at most `2^depth`
-/// pieces).
+/// is cut, and the most pieces a mesh is cut into.
 const GAP_M: f64 = 0.005;
-const MAX_DEPTH: u32 = 4;
-/// Triangles sampled to judge a piece, and points to take its hull.
+const MAX_PIECES: usize = 16;
+/// Triangles sampled to judge a piece's gap, and points to take its hull.
 const SAMPLE_TRIANGLES: usize = 800;
 const SAMPLE_POINTS: usize = 1500;
-/// A halving is kept only if the halves' hulls together hold at most this
-/// share of the whole's volume.
-const SAVES: f64 = 0.85;
+/// A cut is made only if it saves at least this share of the whole mesh's
+/// hull volume, and at least this volume (m³: 4 cm³).
+const MIN_SAVING: f64 = 0.01;
+const MIN_SAVING_M3: f64 = 4e-6;
 
 /// Convex pieces covering a mesh's surface, each a hull containing its
-/// triangles ([`bounding_hull`]): an approximate convex decomposition. A
-/// piece whose hull stands off its surface by more than [`GAP_M`] (a
-/// concave part: a bracket, a C-shaped jaw) is halved by a plane across
-/// one of its three axes, the one whose halves have the least hull volume
-/// together, if that saves enough volume ([`SAVES`]), at most
-/// [`MAX_DEPTH`] times. Convex meshes stay one hull. The union covers the
-/// surface; a link's solid is reached through its surface, so a motion
-/// from a clear start meets a piece before anything deeper.
-pub(crate) fn convex_pieces(tris: &[[DVec3; 3]]) -> Vec<(Vec<DVec3>, Vec<[usize; 3]>)> {
-    let mut out = Vec::new();
-    split(fine(tris), 0, &mut out);
-    if out.len() == 1 {
-        // not split: the hull of the mesh's own vertices (the midpoints
-        // of the subdivision lie on its edges and would only add vertices)
-        let points: Vec<DVec3> = tris.iter().flatten().copied().collect();
-        out[0] = bounding_hull(&points);
+/// triangles ([`bounding_hull`]): an approximate convex decomposition.
+/// Best first: of the pieces whose hull stands off their surface by more
+/// than [`GAP_M`] (a concave part: a bracket, a C-shaped jaw), the one whose
+/// best cut saves the most hull volume is cut, while a cut saves enough
+/// ([`MIN_SAVING`], [`MIN_SAVING_M3`]), up to [`MAX_PIECES`]. A piece's
+/// best cut is the plane, across its axes or its principal axes at seven
+/// places along each, whose sides have the least hull volume together
+/// (judged from supporting planes, on a sample of its triangles). Convex
+/// meshes stay one hull. The union covers the surface; a link's solid is
+/// reached through its surface, so a motion from a clear start meets a
+/// piece before anything deeper.
+pub(crate) fn convex_pieces(tris_in: &[[DVec3; 3]]) -> Vec<(Vec<DVec3>, Vec<[usize; 3]>)> {
+    let tris = fine(tris_in);
+    let all: Vec<DVec3> = tris.iter().flatten().copied().collect();
+    let enough = MIN_SAVING_M3.max(MIN_SAVING * estimate(&all));
+    // each piece with its best cut, if any is worth making
+    let mut pieces: Vec<(Vec<[DVec3; 3]>, Option<Cut>)> = vec![(tris.clone(), None)];
+    pieces[0].1 = best_cut(&pieces[0].0);
+    while pieces.len() < MAX_PIECES {
+        let Some(k) = (0..pieces.len())
+            .filter(|&k| pieces[k].1.as_ref().is_some_and(|c| c.saving >= enough))
+            .max_by(|&a, &b| {
+                let s = |k: usize| pieces[k].1.as_ref().map_or(0.0, |c| c.saving);
+                s(a).total_cmp(&s(b))
+            })
+        else {
+            break;
+        };
+        let cut = pieces.swap_remove(k).1.expect("a cut");
+        for side in [cut.below, cut.above] {
+            let best = best_cut(&side);
+            pieces.push((side, best));
+        }
     }
-    out
+    if pieces.len() == 1 {
+        // not cut: the hull of the mesh's own vertices (the midpoints of
+        // the subdivision lie on its edges and would only add vertices)
+        let own: Vec<DVec3> = tris_in.iter().flatten().copied().collect();
+        return vec![bounding_hull(&own)];
+    }
+    pieces
+        .iter()
+        .map(|(t, _)| bounding_hull(&t.iter().flatten().copied().collect::<Vec<_>>()))
+        .collect()
+}
+
+/// A cut of a piece in two, and the hull volume (m³) it saves.
+struct Cut {
+    saving: f64,
+    below: Vec<[DVec3; 3]>,
+    above: Vec<[DVec3; 3]>,
 }
 
 /// `tris` with every edge longer than 1/16 of the mesh's size halved
-/// (up to 30 000 triangles), so a halving plane parts triangles cleanly.
+/// (up to 30 000 triangles), so a cutting plane parts triangles cleanly.
 fn fine(tris: &[[DVec3; 3]]) -> Vec<[DVec3; 3]> {
     let (lo, hi) = tris.iter().flatten().fold(
         (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
@@ -437,45 +498,180 @@ fn fine(tris: &[[DVec3; 3]]) -> Vec<[DVec3; 3]> {
     out
 }
 
-fn split(tris: Vec<[DVec3; 3]>, depth: u32, out: &mut Vec<(Vec<DVec3>, Vec<[usize; 3]>)>) {
+/// The best cut of a piece (see [`convex_pieces`]), or `None` when its
+/// hull stands within [`GAP_M`] of its surface or no cut saves volume.
+fn best_cut(tris: &[[DVec3; 3]]) -> Option<Cut> {
+    if tris.len() < 8 {
+        return None;
+    }
     let points: Vec<DVec3> = tris.iter().flatten().copied().collect();
-    let keep = |out: &mut Vec<_>| out.push(bounding_hull(&points));
-    if depth >= MAX_DEPTH || tris.len() < 8 {
-        return keep(out);
-    }
     let (hv, hf) = convex_hull(&sampled(&points, SAMPLE_POINTS));
-    if hf.is_empty() || hull_gap(&hv, &hf, &tris) <= GAP_M {
-        return keep(out);
+    if hf.is_empty() || !stands_off(&hv, &hf, tris, GAP_M) {
+        return None;
     }
-    let whole = hull_volume(&hv, &hf);
-    // halve across the axis that leaves the least hull volume
+    // the cut is chosen on a sample of the triangles, then made on all
+    let all = tris;
+    let tris = &sampled(all, CUT_SAMPLE_TRIANGLES);
+    let points: Vec<DVec3> = tris.iter().flatten().copied().collect();
+    let whole = estimate(&points);
     let centre = |t: &[DVec3; 3]| (t[0] + t[1] + t[2]) / 3.0;
-    let (lo, hi) = tris.iter().map(centre).fold(
-        (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
-        |(a, b), c| (a.min(c), b.max(c)),
-    );
-    let mid = 0.5 * (lo + hi);
-    let best = (0..3)
-        .filter_map(|axis| {
-            let (a, b): (Vec<_>, Vec<_>) = tris.iter().partition(|t| centre(t)[axis] < mid[axis]);
-            if a.is_empty() || b.is_empty() {
-                return None;
-            }
-            let vol = |side: &[[DVec3; 3]]| {
-                let pts: Vec<DVec3> = side.iter().flatten().copied().collect();
-                let (v, f) = convex_hull(&sampled(&pts, SAMPLE_POINTS));
-                hull_volume(&v, &f)
-            };
-            Some((vol(&a) + vol(&b), a, b))
+    let centres: Vec<DVec3> = tris.iter().map(centre).collect();
+    // the estimate's planes, the same for every cut of this piece; each
+    // triangle's reach along each
+    let (lo, hi) = bounds(points.iter().copied());
+    let dirs = plane_directions(lo, hi, ESTIMATE_DIRECTIONS);
+    let reach: Vec<Vec<f64>> = tris
+        .iter()
+        .map(|t| {
+            dirs.iter()
+                .map(|d| t.iter().map(|p| d.dot(*p)).fold(f64::MIN, f64::max))
+                .collect()
         })
-        .min_by(|x, y| x.0.total_cmp(&y.0));
-    match best {
-        Some((v, a, b)) if v < SAVES * whole => {
-            split(a, depth + 1, out);
-            split(b, depth + 1, out);
+        .collect();
+    let mut candidates: Vec<(f64, DVec3, f64)> = Vec::new();
+    for n in cut_directions(&centres) {
+        // triangles along n; the planes and centre of each side of a cut
+        // between consecutive ones, from running maxima and sums
+        let mut order: Vec<usize> = (0..tris.len()).collect();
+        order.sort_by(|&a, &b| centres[a].dot(n).total_cmp(&centres[b].dot(n)));
+        let m = order.len();
+        let (t0, t1) = (centres[order[0]].dot(n), centres[order[m - 1]].dot(n));
+        // how many triangles fall below each cut place
+        let counts: Vec<(usize, f64)> = (1..CUT_POSITIONS)
+            .map(|k| {
+                let at = t0 + (t1 - t0) * k as f64 / CUT_POSITIONS as f64;
+                (order.partition_point(|&i| centres[i].dot(n) < at), at)
+            })
+            .filter(|&(below, _)| below > 0 && below < m)
+            .collect();
+        // the planes and centre sum of the first `count` triangles taken in
+        // `idx` order, for each count asked
+        let running = |idx: &mut dyn Iterator<Item = usize>, wanted: &[usize]| {
+            let mut sup = vec![f64::MIN; dirs.len()];
+            let mut sum = DVec3::ZERO;
+            let mut out = Vec::with_capacity(wanted.len());
+            let mut w = 0;
+            for (taken, i) in idx.enumerate() {
+                if w == wanted.len() {
+                    break;
+                }
+                for (s, r) in sup.iter_mut().zip(&reach[i]) {
+                    *s = s.max(*r);
+                }
+                sum += centres[i];
+                while w < wanted.len() && wanted[w] == taken + 1 {
+                    out.push((sup.clone(), sum));
+                    w += 1;
+                }
+            }
+            out
+        };
+        let front = running(
+            &mut order.iter().copied(),
+            &counts.iter().map(|c| c.0).collect::<Vec<_>>(),
+        );
+        let back_counts: Vec<usize> = counts.iter().rev().map(|c| m - c.0).collect();
+        let mut back = running(&mut order.iter().rev().copied(), &back_counts);
+        back.reverse();
+        let side = |sup: &[f64], sum: DVec3, count: usize| {
+            planes_polytope(sum / count as f64, &dirs, sup)
+                .map_or(0.0, |(v, f)| hull_volume(&v, &f))
+        };
+        for (k, &(below, at)) in counts.iter().enumerate() {
+            let volume =
+                side(&front[k].0, front[k].1, below) + side(&back[k].0, back[k].1, m - below);
+            if volume < whole {
+                candidates.push((volume, n, at));
+            }
         }
-        _ => keep(out),
     }
+    // the most promising cuts by the estimate, judged by the hulls
+    // themselves (the estimates, coarser on a whole than on its parts, can
+    // see savings a near-convex piece lacks)
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let hull_of = |side: &mut dyn Iterator<Item = &[DVec3; 3]>| {
+        let pts: Vec<DVec3> = side.flatten().copied().collect();
+        let (v, f) = convex_hull(&sampled(&pts, CHECK_POINTS));
+        hull_volume(&v, &f)
+    };
+    let whole = hull_of(&mut tris.iter());
+    let (saving, n, at) = candidates
+        .iter()
+        .take(CUTS_CHECKED)
+        .map(|&(_, n, at)| {
+            let below = |t: &&[DVec3; 3]| centre(t).dot(n) < at;
+            let held = hull_of(&mut tris.iter().filter(below))
+                + hull_of(&mut tris.iter().filter(|t| !below(t)));
+            (whole - held, n, at)
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    if saving <= 0.0 {
+        return None;
+    }
+    let (below, above): (Vec<_>, Vec<_>) = all.iter().partition(|t| centre(t).dot(n) < at);
+    Some(Cut {
+        saving,
+        below,
+        above,
+    })
+}
+
+/// A piece's hull volume as cuts are ranked: that of its supporting planes
+/// in a few directions, quick and never less than the hull's.
+fn estimate(points: &[DVec3]) -> f64 {
+    // a supporting plane is the same with points repeated: no need to
+    // take out the corners triangles share
+    if points.len() < 4 {
+        return 0.0;
+    }
+    let (v, f) = support_polytope(points, ESTIMATE_DIRECTIONS);
+    hull_volume(&v, &f)
+}
+
+/// Planes tried for a cut: across each of the three axes and the three
+/// principal axes of the piece, at this many evenly spaced places less one.
+const CUT_POSITIONS: usize = 8;
+/// The cuts the estimates favour most that are judged by their hulls (of
+/// this many points a side).
+const CUTS_CHECKED: usize = 4;
+const CHECK_POINTS: usize = 700;
+/// Triangles a cut is chosen on.
+const CUT_SAMPLE_TRIANGLES: usize = 4000;
+/// Directions of the supporting planes of a volume [`estimate`].
+const ESTIMATE_DIRECTIONS: usize = 24;
+
+/// The three axes, then the principal axes of `points` (by power iteration
+/// on their covariance, each deflated from the next).
+fn cut_directions(points: &[DVec3]) -> Vec<DVec3> {
+    let mut dirs = vec![DVec3::X, DVec3::Y, DVec3::Z];
+    let n = points.len().max(1) as f64;
+    let c = points.iter().copied().sum::<DVec3>() / n;
+    let mut cov = glam::DMat3::ZERO;
+    for p in points {
+        let d = *p - c;
+        cov += glam::DMat3::from_cols(d * d.x, d * d.y, d * d.z);
+    }
+    for k in 0..3 {
+        let mut v = [
+            DVec3::new(1.0, 0.3, 0.1),
+            DVec3::new(0.2, 1.0, 0.4),
+            DVec3::new(0.3, 0.1, 1.0),
+        ][k];
+        for _ in 0..60 {
+            v = cov * v;
+            for d in &dirs[3..] {
+                v -= *d * v.dot(*d);
+            }
+            v = v.normalize_or_zero();
+            if v == DVec3::ZERO {
+                break;
+            }
+        }
+        if v != DVec3::ZERO && dirs.iter().all(|d| d.dot(v).abs() < 0.999) {
+            dirs.push(v);
+        }
+    }
+    dirs
 }
 
 /// At most about `n` of `items`, evenly strided.
@@ -496,22 +692,17 @@ fn hull_volume(v: &[DVec3], f: &[[usize; 3]]) -> f64 {
         .abs()
 }
 
-/// How far (m) the hull stands off the surface at most: the largest
-/// distance from its vertices and face centres to the nearest triangle
-/// (of a sample, which can only make it larger).
-fn hull_gap(v: &[DVec3], f: &[[usize; 3]], tris: &[[DVec3; 3]]) -> f64 {
+/// Whether the hull stands more than `gap` (m) off the surface somewhere:
+/// one of its vertices or face centres farther than that from every
+/// triangle (of a sample, which can only make it farther).
+fn stands_off(v: &[DVec3], f: &[[usize; 3]], tris: &[[DVec3; 3]], gap: f64) -> bool {
     let tris = sampled(tris, SAMPLE_TRIANGLES);
-    let probes = v
+    let mut probes = v
         .iter()
         .copied()
         .chain(f.iter().map(|t| (v[t[0]] + v[t[1]] + v[t[2]]) / 3.0));
-    probes
-        .map(|p| {
-            tris.iter()
-                .map(|t| point_triangle_distance(p, t))
-                .fold(f64::INFINITY, f64::min)
-        })
-        .fold(0.0, f64::max)
+    // a probe with no triangle within `gap`; most find one at once
+    probes.any(|p| tris.iter().all(|t| point_triangle_distance(p, t) > gap))
 }
 
 /// Distance from `p` to triangle `t`.
@@ -806,6 +997,42 @@ mod tests {
         // corner inside one
         assert!(!inside(DVec3::new(0.2, 0.02, 0.2)));
         assert!(l.iter().flatten().all(|p| inside(*p)));
+    }
+
+    #[test]
+    fn a_tilted_c_is_cut_along_its_shape() {
+        // a C of three bars, turned 30 degrees about z and 20 about x so
+        // that no cut across the axes parts it cleanly
+        let mut c = box_tris(DVec3::ZERO, DVec3::new(0.3, 0.04, 0.04));
+        c.extend(box_tris(
+            DVec3::new(0.0, 0.0, 0.26),
+            DVec3::new(0.3, 0.04, 0.3),
+        ));
+        c.extend(box_tris(DVec3::ZERO, DVec3::new(0.04, 0.04, 0.3)));
+        let turn = glam::DQuat::from_rotation_z(0.52) * glam::DQuat::from_rotation_x(0.35);
+        let c: Vec<[DVec3; 3]> = c.iter().map(|t| t.map(|p| turn * p)).collect();
+        let pieces = convex_pieces(&c);
+        let solid = 2.0 * 0.3 * 0.04 * 0.04 + 0.04 * 0.04 * 0.22;
+        let held: f64 = pieces.iter().map(|(v, f)| hull_volume(v, f)).sum();
+        // one hull holds the C and the whole 0.26 m gap between its arms;
+        // the pieces about the bars
+        // (halving across the axes alone left 1.32 times the solid)
+        assert!(
+            held < 1.2 * solid,
+            "{} pieces hold {:.2}x the solid",
+            pieces.len(),
+            held / solid
+        );
+        let inside = |q: DVec3| {
+            pieces.iter().any(|(v, f)| {
+                f.iter().all(|t| {
+                    let n = (v[t[1]] - v[t[0]]).cross(v[t[2]] - v[t[0]]);
+                    n.dot(q - v[t[0]]) <= 1e-12
+                })
+            })
+        };
+        assert!(c.iter().flatten().all(|p| inside(*p)));
+        assert!(!inside(turn * DVec3::new(0.2, 0.02, 0.15)));
     }
 
     #[test]
