@@ -46,6 +46,7 @@ mod grasp;
 mod hull;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+mod mesh;
 mod motion;
 mod pipeline;
 mod problem;
