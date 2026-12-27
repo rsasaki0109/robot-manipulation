@@ -33,6 +33,90 @@ pub struct ConvexHull {
     pub capsule: Option<usize>,
     #[serde(skip)]
     bounds: std::sync::OnceLock<(DVec3, f64)>,
+    #[serde(skip)]
+    clusters: std::sync::OnceLock<Clusters>,
+    #[serde(skip)]
+    farthest: std::sync::OnceLock<f64>,
+}
+
+/// The vertices of a hull in small groups, each with a sphere around it,
+/// so a support scan can pass over the groups that cannot hold a better
+/// vertex than the best found so far.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Clusters {
+    /// Vertex indices, group by group.
+    order: Vec<u32>,
+    /// Each group: the centre and radius (m) of its sphere and its range
+    /// in `order`.
+    groups: Vec<(DVec3, f64, u32, u32)>,
+}
+
+/// Vertices per group of [`Clusters`], at most.
+const CLUSTER: usize = 16;
+
+impl Clusters {
+    fn of(v: &[DVec3]) -> Self {
+        let mut order: Vec<u32> = (0..v.len() as u32).collect();
+        let mut groups = Vec::new();
+        // halve along the longest side of the box, at the median, down to
+        // groups of CLUSTER
+        let mut stack = vec![(0, order.len())];
+        while let Some((a, b)) = stack.pop() {
+            let part = &mut order[a..b];
+            if part.len() <= CLUSTER {
+                let n = part.len().max(1) as f64;
+                let c = part.iter().map(|&i| v[i as usize]).sum::<DVec3>() / n;
+                let r = part
+                    .iter()
+                    .map(|&i| v[i as usize].distance(c))
+                    .fold(0.0, f64::max);
+                groups.push((c, r, a as u32, b as u32));
+                continue;
+            }
+            let (lo, hi) = part.iter().fold(
+                (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+                |(lo, hi), &i| (lo.min(v[i as usize]), hi.max(v[i as usize])),
+            );
+            let side = hi - lo;
+            let axis = if side.x >= side.y && side.x >= side.z {
+                0
+            } else if side.y >= side.z {
+                1
+            } else {
+                2
+            };
+            let mid = part.len() / 2;
+            part.select_nth_unstable_by(mid, |&i, &j| {
+                v[i as usize][axis].total_cmp(&v[j as usize][axis])
+            });
+            stack.push((a, a + mid));
+            stack.push((a + mid, b));
+        }
+        Self { order, groups }
+    }
+
+    /// The index of a vertex of `v` furthest along `d`, starting from
+    /// vertex `start`: exact, as a full scan.
+    fn support(&self, v: &[DVec3], d: DVec3, start: usize) -> usize {
+        let mut best = start;
+        let mut best_dot = v[start].dot(d);
+        let len = d.length();
+        for &(c, r, a, b) in &self.groups {
+            // no vertex of the group reaches past its sphere (with a hair
+            // for the rounding of the centre, radius and dot products)
+            if c.dot(d) + r * len + 1e-12 * (1.0 + len) <= best_dot {
+                continue;
+            }
+            for &i in &self.order[a as usize..b as usize] {
+                let x = v[i as usize].dot(d);
+                if x > best_dot {
+                    best_dot = x;
+                    best = i as usize;
+                }
+            }
+        }
+        best
+    }
 }
 
 impl ConvexHull {
@@ -66,6 +150,8 @@ impl ConvexHull {
             faces: faces.iter().map(|f| f.map(|i| i as u32)).collect(),
             capsule: None,
             bounds: std::sync::OnceLock::new(),
+            clusters: std::sync::OnceLock::new(),
+            farthest: std::sync::OnceLock::new(),
         }
     }
 
@@ -73,6 +159,28 @@ impl ConvexHull {
     /// link's frame.
     pub(crate) fn bounding_sphere(&self) -> (DVec3, f64) {
         *self.bounds.get_or_init(|| self.compute_bounding_sphere())
+    }
+
+    /// The distance (m) of the farthest vertex from the link's origin.
+    pub(crate) fn farthest_vertex_m(&self) -> f64 {
+        *self.farthest.get_or_init(|| {
+            self.vertices_m
+                .iter()
+                .map(|v| v.length())
+                .fold(f64::NEG_INFINITY, f64::max)
+        })
+    }
+
+    /// The index of a vertex furthest along `d` (in the link's frame),
+    /// exact, starting the search from vertex `start`.
+    pub(crate) fn exact_support_index(&self, d: DVec3, start: usize) -> usize {
+        let v = &self.vertices_m;
+        if v.len() <= 2 * CLUSTER {
+            return scan(v, d).0;
+        }
+        self.clusters
+            .get_or_init(|| Clusters::of(v))
+            .support(v, d, start.min(v.len() - 1))
     }
 
     fn compute_bounding_sphere(&self) -> (DVec3, f64) {
@@ -280,8 +388,9 @@ impl WarmStarts {
 impl Support for PlacedHull<'_> {
     fn exact_support(&self, d: DVec3) -> DVec3 {
         let local = self.pose.matrix3.transpose() * d;
-        self.pose
-            .transform_point3(scan(&self.hull.vertices_m, local).1)
+        // from where the last walk ended, which is mostly the answer
+        let i = self.hull.exact_support_index(local, self.start.get());
+        self.pose.transform_point3(self.hull.vertices_m[i])
     }
 
     fn support(&self, d: DVec3) -> DVec3 {
@@ -506,6 +615,33 @@ fn closest_on_tetrahedron(a: DVec3, b: DVec3, c: DVec3, d: DVec3) -> Option<(DVe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clustered_support_is_the_scanned_one() {
+        // points on and in a squashed sphere, from every start
+        let mut rng = SplitMix64::new(9);
+        let v: Vec<DVec3> = (0..700)
+            .map(|k| {
+                let p = DVec3::new(
+                    rng.uniform(-1.0, 1.0),
+                    rng.uniform(-1.0, 1.0),
+                    rng.uniform(-1.0, 1.0),
+                );
+                let p = if k % 3 == 0 { p } else { p.normalize() };
+                p * DVec3::new(0.3, 0.1, 0.05) + DVec3::new(0.2, -0.1, 0.4)
+            })
+            .collect();
+        let hull = ConvexHull::new(1, "l", v.clone(), &[]);
+        for k in 0..3000 {
+            let d = DVec3::new(
+                rng.uniform(-1.0, 1.0),
+                rng.uniform(-1.0, 1.0),
+                rng.uniform(-1.0, 1.0),
+            );
+            let i = hull.exact_support_index(d, k % v.len());
+            assert_eq!(v[i].dot(d), scan(&v, d).1.dot(d), "{d}");
+        }
+    }
     use robot_foresight::SplitMix64;
 
     fn cube(c: DVec3, h: f64) -> Vec<DVec3> {

@@ -230,6 +230,62 @@ pub struct SerialChain {
     pub hulls: Vec<crate::ConvexHull>,
 }
 
+/// Hull distances for self-collision pairs at one pose, with the
+/// distances between links' hulls kept for the pairs that share them.
+#[derive(Default)]
+struct HullGaps<'a> {
+    /// URDF link pairs already measured.
+    measured: Vec<(&'a str, &'a str, f64)>,
+    /// The hull each capsule stands for alone, found when first needed.
+    alone: Option<Vec<Option<usize>>>,
+}
+
+impl<'a> HullGaps<'a> {
+    /// A lower bound (m) from the hulls on the distance between what
+    /// capsules `i` and `j` of `chain` stand for: between their own two
+    /// hulls when each has one ([`crate::ConvexHull::capsule`]), else
+    /// between the hulls of their links.
+    fn of(
+        &mut self,
+        chain: &'a SerialChain,
+        i: usize,
+        j: usize,
+        frames: &[DAffine3],
+        warm: &mut crate::hull::WarmStarts,
+    ) -> f64 {
+        let alone = self.alone.get_or_insert_with(|| {
+            let mut a = vec![None; chain.capsules.len()];
+            for (h, hull) in chain.hulls.iter().enumerate() {
+                if let Some(c) = hull.capsule.filter(|&c| c < a.len()) {
+                    a[c] = Some(h);
+                }
+            }
+            a
+        });
+        if let (Some(x), Some(y)) = (alone[i], alone[j]) {
+            // two pieces: the distance between them
+            let hulls = &chain.hulls;
+            let pa = warm.place(hulls, x, frames[hulls[x].link]);
+            let pb = warm.place(hulls, y, frames[hulls[y].link]);
+            return warm.distance((x, y), &pa, x, &pb, Some((y, &pb))) - 1e-6;
+        }
+        let (ni, nj) = (
+            chain.capsules[i].link_name.as_str(),
+            chain.capsules[j].link_name.as_str(),
+        );
+        if let Some(m) = self
+            .measured
+            .iter()
+            .find(|m| (m.0 == ni && m.1 == nj) || (m.0 == nj && m.1 == ni))
+        {
+            return m.2;
+        }
+        let d = chain.link_hull_distance(ni, nj, frames, warm);
+        self.measured.push((ni, nj, d));
+        d
+    }
+}
+
 /// Capsule gap (m) below which a self-collision pair is refined with
 /// [`SerialChain::hulls`].
 pub const HULL_REFINE_M: f64 = 0.05;
@@ -615,7 +671,8 @@ impl SerialChain {
                             self.hulls
                                 .iter()
                                 .filter(|h| h.link == c)
-                                .flat_map(|h| h.vertices_m.iter().map(|v| v.length())),
+                                .filter(|h| !h.vertices_m.is_empty())
+                                .map(crate::ConvexHull::farthest_vertex_m),
                         )
                         .reduce(f64::max)
                 }
@@ -697,10 +754,7 @@ impl SerialChain {
         } else {
             self.capsule_bodies(frames)
         };
-        // URDF link pairs already measured
-        let mut measured: Vec<(&str, &str, f64)> = Vec::new();
-        // the hull each capsule stands for alone, found when first needed
-        let mut alone: Option<Vec<Option<usize>>> = None;
+        let mut hull_gaps = HullGaps::default();
         out.extend(
             self.self_collision_pairs
                 .iter()
@@ -711,41 +765,50 @@ impl SerialChain {
                     }
                     let mut gap = bodies[i].gap(&bodies[j]);
                     if refine && gap < refine_below_m {
-                        let alone = alone.get_or_insert_with(|| {
-                            let mut a = vec![None; self.capsules.len()];
-                            for (h, hull) in self.hulls.iter().enumerate() {
-                                if let Some(c) = hull.capsule.filter(|&c| c < a.len()) {
-                                    a[c] = Some(h);
-                                }
-                            }
-                            a
-                        });
-                        if let (Some(x), Some(y)) = (alone[i], alone[j]) {
-                            // two pieces: the distance between them
-                            let pa = warm.place(&self.hulls, x, frames[self.hulls[x].link]);
-                            let pb = warm.place(&self.hulls, y, frames[self.hulls[y].link]);
-                            let d = warm.distance((x, y), &pa, x, &pb, Some((y, &pb)));
-                            gap = gap.max(d - 1e-6);
-                            return Some((gap, bodies[i].carrier, bodies[j].carrier));
-                        }
-                        let (ni, nj) = (
-                            self.capsules[i].link_name.as_str(),
-                            self.capsules[j].link_name.as_str(),
-                        );
-                        let known = measured
-                            .iter()
-                            .find(|m| (m.0 == ni && m.1 == nj) || (m.0 == nj && m.1 == ni))
-                            .map(|m| m.2);
-                        let d = known.unwrap_or_else(|| {
-                            let d = self.link_hull_distance(ni, nj, frames, warm);
-                            measured.push((ni, nj, d));
-                            d
-                        });
-                        gap = gap.max(d);
+                        gap = gap.max(hull_gaps.of(self, i, j, frames, warm));
                     }
                     Some((gap, bodies[i].carrier, bodies[j].carrier))
                 }),
         );
+    }
+
+    /// [`Self::self_clearance`] with warm-started hull distances. The same
+    /// value as half the least of [`Self::self_gaps_warm`], found by
+    /// refining pairs in the order of their capsule gaps until the next
+    /// capsule gap (a lower bound on its refined gap) is no smaller than
+    /// the least refined gap so far.
+    pub(crate) fn self_clearance_warm(&self, q: &[f64], warm: &mut crate::hull::WarmStarts) -> f64 {
+        if self.self_collision_pairs.is_empty() {
+            return f64::INFINITY;
+        }
+        if self.hulls.is_empty() || self.capsules.is_empty() {
+            return self.self_clearance(q);
+        }
+        let frames = self.link_frames(q);
+        let bodies = self.capsule_bodies(&frames);
+        let mut gaps: Vec<(f64, usize, usize)> = self
+            .self_collision_pairs
+            .iter()
+            .map(|&(i, j)| (bodies[i].gap(&bodies[j]), i, j))
+            .collect();
+        gaps.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut hull_gaps = HullGaps::default();
+        let mut least = f64::INFINITY;
+        for (gap, i, j) in gaps {
+            if gap >= least || gap.is_nan() {
+                if gap.is_nan() {
+                    least = f64::NAN;
+                }
+                break;
+            }
+            let refined = if gap < HULL_REFINE_M {
+                gap.max(hull_gaps.of(self, i, j, &frames, warm))
+            } else {
+                gap
+            };
+            least = least.min(refined);
+        }
+        0.5 * least
     }
 
     fn hulls_of<'s>(&'s self, name: &'s str) -> impl Iterator<Item = usize> + 's {

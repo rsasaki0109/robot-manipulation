@@ -268,6 +268,17 @@ impl MotionProblem {
     /// [`Self::static_clearance`] at `q` with its collision spheres
     /// precomputed.
     pub(crate) fn static_clearance_of(&self, q: &[f64], spheres: &[Sphere]) -> f64 {
+        self.static_clearance_warm(q, spheres, &mut WarmStarts::default())
+    }
+
+    /// [`Self::static_clearance_of`] with warm-started hull distances, for
+    /// a run of nearby poses (the samples along a trajectory).
+    pub(crate) fn static_clearance_warm(
+        &self,
+        q: &[f64],
+        spheres: &[Sphere],
+        warm: &mut WarmStarts,
+    ) -> f64 {
         let scene = spheres
             .iter()
             .map(|s| self.scene.clearance(s.center_m, s.radius_m))
@@ -277,14 +288,14 @@ impl MotionProblem {
             let (mut spheres, mut on) = (Vec::new(), Vec::new());
             self.chain
                 .collision_spheres_with_carriers_into(q, &mut spheres, &mut on);
-            let (mut hulls, mut warm) = (HullClearance::default(), WarmStarts::default());
+            let mut hulls = HullClearance::default();
             spheres
                 .iter()
                 .zip(&on)
                 .map(|(s, &c)| {
                     let clear = self.scene.clearance(s.center_m, s.radius_m);
                     if clear < HULL_REFINE_M {
-                        clear.max(hulls.of(self, q, c, &mut warm))
+                        clear.max(hulls.of(self, q, c, warm))
                     } else {
                         clear
                     }
@@ -293,7 +304,7 @@ impl MotionProblem {
         } else {
             scene
         };
-        scene.min(self.chain.self_clearance(q))
+        scene.min(self.chain.self_clearance_warm(q, warm))
     }
 
     /// Whether [`SerialChain::hulls`] refine the capsules' checks.
