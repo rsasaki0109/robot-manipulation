@@ -182,12 +182,16 @@ fn parse_joint(node: Node<'_, '_>) -> Result<UrdfJoint, UrdfError> {
         Some(s) => {
             let v = numbers(s, 3, "axis xyz")?;
             let a = DVec3::new(v[0], v[1], v[2]);
-            if a.length() < 1e-9 {
+            if a.length() < 1e-9 && kind == "fixed" {
+                // some exporters write `0 0 0` for fixed joints
+                DVec3::X
+            } else if a.length() < 1e-9 {
                 return Err(UrdfError::Malformed(format!(
                     "joint `{name}` has a zero axis"
                 )));
+            } else {
+                a.normalize()
             }
-            a.normalize()
         }
     };
     let limit = match child(node, "limit") {
@@ -233,6 +237,105 @@ impl SerialChain {
     /// links, or a joint on the path is floating, planar or mimics another.
     pub fn from_urdf(xml: &str, base_link: &str, tip_link: &str) -> Result<Self, UrdfError> {
         Self::parse_urdf(xml, base_link, tip_link).map(|(chain, _)| chain)
+    }
+
+    /// The arm a URDF most likely describes, without naming its links:
+    /// [`Self::from_urdf`] between [`Self::urdf_arm_ends`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_urdf`].
+    pub fn from_urdf_arm(xml: &str) -> Result<Self, UrdfError> {
+        let (base, tip) = Self::urdf_arm_ends(xml)?;
+        Self::from_urdf(xml, &base, &tip)
+    }
+
+    /// The base and tip links of the arm a URDF most likely describes. The
+    /// base is the root link (the one no joint has as its child). From it
+    /// the path follows the only child joint of each link; past the first
+    /// moving joint it stops at the first link with several (a hand with
+    /// two fingers, a gripper with a jaw and a tool frame) or none, and
+    /// before that it takes the branch leading to the most moving joints.
+    /// The tip is where it stops, so fingers and jaws are left out.
+    ///
+    /// # Errors
+    ///
+    /// [`UrdfError::Xml`] or [`UrdfError::Malformed`] for a malformed URDF,
+    /// [`UrdfError::Malformed`] when no single root link exists.
+    pub fn urdf_arm_ends(xml: &str) -> Result<(String, String), UrdfError> {
+        let doc = Document::parse(xml).map_err(|e| UrdfError::Xml(e.to_string()))?;
+        let robot = doc.root_element();
+        if !robot.has_tag_name("robot") {
+            return Err(UrdfError::Xml("root element is not <robot>".into()));
+        }
+        let joints: Vec<UrdfJoint> = robot
+            .children()
+            .filter(|n| n.has_tag_name("joint"))
+            .map(parse_joint)
+            .collect::<Result<_, _>>()?;
+        let links: Vec<&str> = robot
+            .children()
+            .filter(|n| n.has_tag_name("link"))
+            .filter_map(|n| n.attribute("name"))
+            .collect();
+        let roots: Vec<&str> = links
+            .iter()
+            .copied()
+            .filter(|l| !joints.iter().any(|j| j.child == *l))
+            .collect();
+        let [root] = roots[..] else {
+            return Err(UrdfError::Malformed(format!(
+                "expected one root link, found {}",
+                roots.len()
+            )));
+        };
+        let moving = |j: &UrdfJoint| {
+            matches!(j.kind.as_str(), "revolute" | "continuous" | "prismatic") && !j.mimic
+        };
+        let children =
+            |l: &str| -> Vec<&UrdfJoint> { joints.iter().filter(|j| j.parent == l).collect() };
+        // moving joints below a link, along its deepest branch
+        fn depth(
+            l: &str,
+            kids: &dyn Fn(&str) -> Vec<usize>,
+            joints: &[UrdfJoint],
+            moving: &dyn Fn(&UrdfJoint) -> bool,
+            guard: usize,
+        ) -> usize {
+            if guard == 0 {
+                return 0;
+            }
+            kids(l)
+                .into_iter()
+                .map(|k| {
+                    usize::from(moving(&joints[k]))
+                        + depth(&joints[k].child, kids, joints, moving, guard - 1)
+                })
+                .max()
+                .unwrap_or(0)
+        }
+        let kids = |l: &str| -> Vec<usize> {
+            (0..joints.len())
+                .filter(|&k| joints[k].parent == l)
+                .collect()
+        };
+        let mut link = root;
+        let mut seen_moving = false;
+        for _ in 0..joints.len() {
+            let next = children(link);
+            if next.is_empty() || (seen_moving && next.len() > 1) {
+                break;
+            }
+            let j = next
+                .iter()
+                .max_by_key(|j| {
+                    usize::from(moving(j)) + depth(&j.child, &kids, &joints, &moving, joints.len())
+                })
+                .expect("not empty");
+            seen_moving |= moving(j);
+            link = &j.child;
+        }
+        Ok((root.to_owned(), link.to_owned()))
     }
 
     /// [`Self::from_urdf`] with [`SerialChain::hulls`] from `hulls`: lines
