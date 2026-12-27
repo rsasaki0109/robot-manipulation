@@ -221,8 +221,10 @@ pub struct SerialChain {
     /// collision meshes), refining self-collision checks: when two capsules
     /// of a pair in [`Self::self_collision_pairs`] come within
     /// [`HULL_REFINE_M`], the distance between the hulls of their URDF
-    /// links decides. Each link's hulls must contain the geometry its
-    /// capsules stand for. Used with capsules only; the scene is checked
+    /// links decides, or between their own two hulls when each stands for
+    /// one ([`crate::ConvexHull::capsule`]). Each link's hulls must contain
+    /// the geometry its capsules stand for, and a capsule's own hull the
+    /// geometry that capsule stands for. Used with capsules only; the scene is checked
     /// against the capsules.
     #[serde(default)]
     pub hulls: Vec<crate::ConvexHull>,
@@ -697,6 +699,8 @@ impl SerialChain {
         };
         // URDF link pairs already measured
         let mut measured: Vec<(&str, &str, f64)> = Vec::new();
+        // the hull each capsule stands for alone, found when first needed
+        let mut alone: Option<Vec<Option<usize>>> = None;
         out.extend(
             self.self_collision_pairs
                 .iter()
@@ -707,6 +711,23 @@ impl SerialChain {
                     }
                     let mut gap = bodies[i].gap(&bodies[j]);
                     if refine && gap < refine_below_m {
+                        let alone = alone.get_or_insert_with(|| {
+                            let mut a = vec![None; self.capsules.len()];
+                            for (h, hull) in self.hulls.iter().enumerate() {
+                                if let Some(c) = hull.capsule.filter(|&c| c < a.len()) {
+                                    a[c] = Some(h);
+                                }
+                            }
+                            a
+                        });
+                        if let (Some(x), Some(y)) = (alone[i], alone[j]) {
+                            // two pieces: the distance between them
+                            let pa = warm.place(&self.hulls, x, frames[self.hulls[x].link]);
+                            let pb = warm.place(&self.hulls, y, frames[self.hulls[y].link]);
+                            let d = warm.distance((x, y), &pa, x, &pb, Some((y, &pb)));
+                            gap = gap.max(d - 1e-6);
+                            return Some((gap, bodies[i].carrier, bodies[j].carrier));
+                        }
                         let (ni, nj) = (
                             self.capsules[i].link_name.as_str(),
                             self.capsules[j].link_name.as_str(),

@@ -24,6 +24,13 @@ pub struct ConvexHull {
     /// The triangles of the surface (vertex indices), for drawing it.
     #[serde(default)]
     pub faces: Vec<[u32; 3]>,
+    /// The entry of [`crate::SerialChain::capsules`] that stands for this
+    /// hull alone (a convex piece of a mesh in the capsule around it), if
+    /// any: a self-collision pair of two such capsules is then refined
+    /// with the distance between their two hulls, not between all the
+    /// hulls of their links.
+    #[serde(default)]
+    pub capsule: Option<usize>,
     #[serde(skip)]
     bounds: std::sync::OnceLock<(DVec3, f64)>,
 }
@@ -57,6 +64,7 @@ impl ConvexHull {
             vertices_m,
             neighbors,
             faces: faces.iter().map(|f| f.map(|i| i as u32)).collect(),
+            capsule: None,
             bounds: std::sync::OnceLock::new(),
         }
     }
@@ -202,13 +210,39 @@ impl<'a> PlacedHull<'a> {
     }
 }
 
+/// A quick hasher for maps keyed by small integers (indices), where the
+/// standard library's DoS-resistant one costs more than the lookups.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct IndexHasher(u64);
+
+impl std::hash::Hasher for IndexHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+/// A map keyed by indices, hashed with [`IndexHasher`].
+pub(crate) type IndexMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<IndexHasher>>;
+
 /// Warm starts for repeated distance queries between the same shapes in
 /// nearby poses (along one motion): the last direction between each pair
 /// and the last support vertex of each hull.
 #[derive(Default)]
 pub(crate) struct WarmStarts {
-    directions: std::collections::HashMap<(usize, usize), DVec3>,
-    vertices: std::collections::HashMap<usize, usize>,
+    directions: IndexMap<(usize, usize), DVec3>,
+    vertices: IndexMap<usize, usize>,
 }
 
 impl WarmStarts {

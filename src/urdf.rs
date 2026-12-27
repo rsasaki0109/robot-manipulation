@@ -723,7 +723,9 @@ fn collision_geometry(
                         capsules.push(capsule(crate::mesh::enclosing_capsule(&verts)));
                         let in_link: Vec<DVec3> =
                             verts.iter().map(|v| pose.transform_point3(*v)).collect();
-                        hulls.push(crate::ConvexHull::new(link, name, in_link, &faces));
+                        let mut hull = crate::ConvexHull::new(link, name, in_link, &faces);
+                        hull.capsule = Some(capsules.len() - 1);
+                        hulls.push(hull);
                     }
                 }
                 LinkCollision::Other => return Ok(None),
@@ -890,5 +892,123 @@ mod tests {
             SerialChain::from_urdf(&floating, "base", "tip"),
             Err(UrdfError::Unsupported { .. })
         ));
+    }
+
+    /// An L of two 4 cm bars, 20 cm long, as an OBJ with faces.
+    fn l_obj() -> String {
+        let mut obj = String::new();
+        for (n, (lo, hi)) in [
+            ([0.0, 0.0, 0.0], [0.2, 0.04, 0.04]),
+            ([0.0, 0.0, 0.0], [0.04, 0.04, 0.2]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for i in 0..8 {
+                let c = |k: usize, b: usize| if i & b == 0 { lo[k] } else { hi[k] };
+                obj += &format!("v {} {} {}\n", c(0, 1), c(1, 2), c(2, 4));
+            }
+            for q in [
+                [0, 2, 3, 1],
+                [4, 5, 7, 6],
+                [0, 1, 5, 4],
+                [2, 6, 7, 3],
+                [0, 4, 6, 2],
+                [1, 3, 7, 5],
+            ] {
+                let b = 8 * n + 1;
+                obj += &format!("f {} {} {} {}\n", b + q[0], b + q[1], b + q[2], b + q[3]);
+            }
+        }
+        obj
+    }
+
+    #[test]
+    fn piece_pairs_are_refined_by_their_own_hulls_and_stay_lower_bounds() {
+        // three links, each an L in pieces, folding onto each other
+        let link = |name: &str| {
+            format!(
+                r#"<link name="{name}"><collision><geometry><mesh filename="l.obj"/></geometry></collision></link>"#
+            )
+        };
+        let joint = |name: &str, parent: &str, child: &str, axis: &str| {
+            format!(
+                r#"<joint name="{name}" type="revolute"><parent link="{parent}"/><child link="{child}"/>
+                <origin xyz="0 0 0.22"/><axis xyz="{axis}"/><limit lower="-2.6" upper="2.6" velocity="1"/></joint>"#
+            )
+        };
+        let urdf = format!(
+            r#"<robot name="l">{}{}{}{}{}{}</robot>"#,
+            link("a"),
+            link("b"),
+            link("c"),
+            joint("j1", "a", "b", "0 1 0"),
+            joint("j2", "b", "c", "1 0 0"),
+            r#"<link name="d"/><joint name="j3" type="revolute"><parent link="c"/><child link="d"/><axis xyz="0 0 1"/><limit lower="-1" upper="1" velocity="1"/></joint>"#
+        );
+        let obj = l_obj();
+        let load = |_: &str| Some(obj.clone().into_bytes());
+        let arm = SerialChain::from_urdf_with_meshes(&urdf, "a", "d", &load)
+            .unwrap()
+            .with_self_collision(200, 3);
+        assert!(arm.hulls.iter().all(|h| h.capsule.is_some()));
+        assert!(arm.hulls.len() >= 6, "{} pieces", arm.hulls.len());
+        assert!(!arm.self_collision_pairs.is_empty());
+        let mut capsules_only = arm.clone();
+        capsules_only.hulls.clear();
+        let mut rng = robot_foresight::SplitMix64::new(5);
+        let (mut refined, mut tighter) = (0, 0);
+        for _ in 0..400 {
+            let q: Vec<f64> = arm
+                .joints
+                .iter()
+                .map(|j| rng.uniform(j.lower, j.upper))
+                .collect();
+            let frames = arm.link_frames(&q);
+            let world = |h: &crate::ConvexHull| -> Vec<DVec3> {
+                h.vertices_m
+                    .iter()
+                    .map(|v| frames[h.link].transform_point3(*v))
+                    .collect()
+            };
+            let hull_of = |c: usize| arm.hulls.iter().find(|h| h.capsule == Some(c)).unwrap();
+            let gaps = arm.self_gaps(&q);
+            let capsule_gaps = capsules_only.self_gaps(&q);
+            for ((&(i, j), &(gap, ..)), &(capsule_gap, ..)) in arm
+                .self_collision_pairs
+                .iter()
+                .zip(&gaps)
+                .zip(&capsule_gaps)
+            {
+                // the exact distance between the two pieces bounds the gap
+                let exact = crate::hull::hull_distance(&world(hull_of(i)), &world(hull_of(j)));
+                assert!(gap <= exact + 1e-9, "{gap} > {exact}");
+                // and the two links' hulls together bound it no more tightly
+                let link_min = arm
+                    .hulls
+                    .iter()
+                    .filter(|h| h.link == arm.capsules[i].link)
+                    .flat_map(|a| {
+                        arm.hulls
+                            .iter()
+                            .filter(|h| h.link == arm.capsules[j].link)
+                            .map(move |b| (a, b))
+                    })
+                    .map(|(a, b)| crate::hull::hull_distance(&world(a), &world(b)))
+                    .fold(f64::INFINITY, f64::min);
+                if exact < crate::HULL_REFINE_M {
+                    refined += 1;
+                    // beyond what the capsule and the links' hulls give
+                    if gap > capsule_gap.max(link_min) + 1e-4 {
+                        tighter += 1;
+                    }
+                }
+            }
+        }
+        assert!(refined > 100, "{refined}");
+        assert!(
+            tighter > 10,
+            "{tighter} of {refined} tighter than capsules and links"
+        );
     }
 }
