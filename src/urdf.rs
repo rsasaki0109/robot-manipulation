@@ -12,8 +12,8 @@
 //! axis (it contains the cylinder), a sphere as a zero-length capsule and a
 //! box as the capsule along its longest edge that contains it. Meshes (STL
 //! or OBJ) are read by [`SerialChain::from_urdf_with_meshes`] and
-//! [`SerialChain::from_urdf_file`]: each becomes its convex hull and the
-//! capsule around it. Where a mesh is not read (by [`SerialChain::from_urdf`],
+//! [`SerialChain::from_urdf_file`]: each becomes convex pieces (one for a
+//! convex mesh), each a hull with the capsule around it. Where a mesh is not read (by [`SerialChain::from_urdf`],
 //! or a file that cannot be loaded) or the geometry is of another kind, all
 //! collision geometry is ignored and the chain keeps the sphere chain of
 //! [`SerialChain::link_radius_m`] along the links.
@@ -275,10 +275,13 @@ impl SerialChain {
 
     /// [`Self::from_urdf`], also reading `<mesh>` collision geometry (STL or
     /// OBJ) through `load`, which turns a file name as the URDF writes it
-    /// into the file's bytes: each mesh becomes its convex hull
-    /// ([`SerialChain::hulls`], which decide near contact) and the capsule
-    /// around that hull (the quick first test). A hull contains its mesh,
-    /// so a concave link is treated as its hull. If any mesh cannot be
+    /// into the file's bytes: each mesh becomes convex pieces, split along
+    /// its axes where it is concave (one for a convex mesh), each a hull
+    /// ([`SerialChain::hulls`], which decide near contact) with the capsule
+    /// around it (the quick first test). The pieces cover the mesh's
+    /// surface, so a link is fuller than its mesh only where a piece is
+    /// fuller than its part. An OBJ of vertices alone becomes their hull.
+    /// If any mesh cannot be
     /// loaded or read, the chain keeps the sphere chain, as without
     /// meshes.
     ///
@@ -699,21 +702,29 @@ fn collision_geometry(
                     origin,
                 } => {
                     // a mesh that cannot be read: the sphere chain for all
-                    let Some(points) = load
-                        .and_then(|l| l(&file))
-                        .and_then(|b| crate::mesh::mesh_vertices(&b).ok())
-                    else {
+                    let Some((points, tris)) = load.and_then(|l| l(&file)).and_then(|b| {
+                        let points = crate::mesh::mesh_vertices(&b).ok()?;
+                        Some((points, crate::mesh::mesh_triangles(&b).ok()?))
+                    }) else {
                         return Ok(None);
                     };
-                    let placed: Vec<DVec3> = points
-                        .iter()
-                        .map(|p| origin.transform_point3(*p * scale))
-                        .collect();
-                    let (verts, faces, _) = crate::mesh::bounding_hull(&placed);
-                    capsules.push(capsule(crate::mesh::enclosing_capsule(&verts)));
-                    let in_link: Vec<DVec3> =
-                        verts.iter().map(|v| pose.transform_point3(*v)).collect();
-                    hulls.push(crate::ConvexHull::new(link, name, in_link, &faces));
+                    let place = |p: DVec3| origin.transform_point3(p * scale);
+                    // convex pieces of the surface, or the hull of the
+                    // points of a mesh without triangles
+                    let pieces = if tris.is_empty() {
+                        let placed: Vec<DVec3> = points.iter().map(|p| place(*p)).collect();
+                        let (v, f) = crate::mesh::bounding_hull(&placed);
+                        vec![(v, f)]
+                    } else {
+                        let placed: Vec<[DVec3; 3]> = tris.iter().map(|t| t.map(place)).collect();
+                        crate::mesh::convex_pieces(&placed)
+                    };
+                    for (verts, faces) in pieces {
+                        capsules.push(capsule(crate::mesh::enclosing_capsule(&verts)));
+                        let in_link: Vec<DVec3> =
+                            verts.iter().map(|v| pose.transform_point3(*v)).collect();
+                        hulls.push(crate::ConvexHull::new(link, name, in_link, &faces));
+                    }
                 }
                 LinkCollision::Other => return Ok(None),
             }

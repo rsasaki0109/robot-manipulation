@@ -838,8 +838,9 @@ Here a URDF is enough. The arm's base and tip are found in it
 jaw branch off; the fingers ride on the hand, closed). The collision
 meshes it names are read (`SerialChain::from_urdf_file`: STL or OBJ,
 `package://` paths found above or beside the URDF or through
-`AMENT_PREFIX_PATH` / `ROS_PACKAGE_PATH`): each becomes its convex hull,
-which decides near contact, inside a capsule for the quick first test.
+`AMENT_PREFIX_PATH` / `ROS_PACKAGE_PATH`) and split into convex pieces
+where a mesh is concave: each piece's hull decides near contact, inside a
+capsule for the quick first test.
 Self-collision pairs are sampled the way the Setup Assistant builds its
 allowed-collision matrix (`with_self_collision`), so no SRDF is needed:
 
@@ -849,9 +850,9 @@ cargo run --release --example plan_urdf -- robot.urdf
 
 ```text
 arm: panda_link0 -> panda_hand, 7 joints (panda_joint1, ..., panda_joint7)
-collision: 11 collision meshes as convex hulls (1204 vertices), each in a capsule; 38 self-collision pairs; loaded in 8 ms
+collision: 11 convex pieces of the collision meshes (1204 vertices), each in a capsule; 38 self-collision pairs; loaded in 247 ms
 scene: a post at 0.59 m (half the arm's 1.17 m reach)
-planned 20/20 random queries: median 1.9 ms, slowest 7.5 ms; 7 needed a way around
+planned 20/20 random queries: median 1.1 ms, slowest 5.9 ms; 7 needed a way around
 ```
 
 In code:
@@ -871,7 +872,7 @@ Read this way, MoveIt's own Panda URDF (`moveit_resources_panda_description`,
 with its SRDF for the pairs) gives the same verdict as the bundled Panda
 model, which agrees with MoveIt, on all 3000 random configurations of the
 benchmark scenes, and plans the same 300 queries (all solved) a little
-quicker: median 0.7–1.6 ms against 0.9–2.0 ms, as one capsule per mesh
+quicker: median 0.6–1.4 ms against 0.8–1.7 ms, as one capsule per mesh
 makes fewer spheres than the hand-fitted ones
 (`examples/mesh_agreement.rs`).
 
@@ -880,17 +881,34 @@ planned 20/20):
 
 | URDF | arm found | collision model | median |
 |---|---|---|---|
-| MoveIt's Panda (`panda.urdf`) | `panda_link0` → `panda_hand`, 7 joints | 11 meshes as hulls, loaded in 8 ms | 1.9 ms |
+| MoveIt's Panda (`panda.urdf`) | `panda_link0` → `panda_hand`, 7 joints | 11 meshes, convex: 11 hulls, loaded in 0.25 s | 1.1 ms |
 | `assets/panda_arm.urdf` | `panda_link0` → `panda_hand_tcp`, 7 joints | 17 capsules (primitives) | 0.9 ms |
-| SO-101 (LeRobot) | `base_link` → `gripper_link`, 5 joints (jaw on the hand) | 17 meshes as hulls, loaded in 1.5 s | 2.3 ms |
-| Unitree G1, left arm | `--base torso_link --tip left_wrist_roll_rubber_hand`, 5 joints | 4 meshes as hulls, loaded in 1.0 s | 0.2 ms |
+| SO-101 (LeRobot) | `base_link` → `gripper_link`, 5 joints (jaw on the hand) | 17 meshes in 28 pieces, loaded in 1.7 s | 2.4 ms |
+| Unitree G1, left arm | `--base torso_link --tip left_wrist_roll_rubber_hand`, 5 joints | 4 meshes in 11 pieces, loaded in 0.6 s | 0.4 ms |
 
-Limits, honestly: a link is treated as the convex hull of its mesh, so
-a concave link (a C-shaped bracket) is fuller than it is, where MoveIt
-checks the mesh itself; a convex decomposition would close that. CAD
-meshes of tens of thousands of vertices are bounded by the hull of their
-extreme points in 400 directions, grown just enough to contain every
-vertex again (the second it takes to load the SO-101). COLLADA (`.dae`)
+How much room the pieces give back, as the volume a collision model
+claims beyond the meshes' own solid (`convex_pieces` in `src/mesh.rs`):
+
+| meshes | one hull per mesh | convex pieces |
+|---|---|---|
+| Unitree G1, left arm (8 meshes, 42 pieces) | +98% | +34% |
+| SO-101 (13 meshes, 24 pieces) | +145% | +103% |
+| MoveIt's Panda (10 meshes, convex) | +0% | +0% (not split) |
+
+A mesh is split where its hull stands more than 5 mm off its surface: it
+is halved across one of its axes, the one whose halves' hulls hold the
+least, while that saves at least 15% of the volume, up to 16 pieces. The
+pieces cover the surface, and a link is reached through its surface, so
+a motion from a clear start meets a piece first.
+
+Limits, honestly: the pieces are still fuller than the mesh, where
+MoveIt checks the mesh itself; halving along the axes leaves most of the
+SO-101's printed shells' hollows filled (+103%), where a decomposition
+that follows the shape (V-HACD, CoACD) would do better. The split check
+costs load time (0.25 s for the Panda, up to 2 s for the arms above).
+Pieces of more than 5000 points, or whose hull has over 1000 vertices,
+are bounded by their supporting planes in 156 directions, about 1% of
+their size fuller at the corners. COLLADA (`.dae`)
 meshes are not read; a URDF with one falls back to a 5 cm sphere chain
 along the links. Sampled self-collision pairs leave out pairs whose
 capsules overlap in most poses (38 for the Panda, where its SRDF allows
@@ -1009,10 +1027,10 @@ time, the per-link bounds brought it back to about where it was.
 - IK is local (damped least squares from a seed, with seeded restarts in
   `ReachabilityCertifier`).
 - Collision geometry is capsules (or a sphere chain along the links) and
-  convex hulls. URDF `<collision>` meshes (STL, OBJ) are read as their
-  convex hulls (`SerialChain::from_urdf_file`), so a concave link counts
-  as its hull; a convex decomposition would be closer. COLLADA meshes are
-  not read. For the bundled Panda, capsules were fitted to its meshes and
+  convex hulls. URDF `<collision>` meshes (STL, OBJ) are read and split
+  into convex pieces along their axes (`SerialChain::from_urdf_file`),
+  still fuller than a concave mesh (a shape-following decomposition would
+  be closer). COLLADA meshes are not read. For the bundled Panda, capsules were fitted to its meshes and
   hulls taken of them offline (`bench/moveit/fit_capsules.py`, `fit_hulls.py`).
   Agents (forecast hands and people) are checked against the capsules only.
 - URDF: one serial base-to-tip path; mimic, floating and planar joints are

@@ -329,3 +329,55 @@ fn package_paths_are_found_beside_the_urdf() {
     assert_eq!(arm.dof(), 1);
     assert_eq!(arm.hulls.len(), 1);
 }
+
+#[test]
+fn a_concave_mesh_is_split_into_convex_pieces() {
+    // an L of two 4 cm bars, 30 cm long, as an OBJ with faces
+    let mut obj = String::new();
+    let mut base = 0;
+    for (lo, hi) in [
+        ([0.0, 0.0, 0.0], [0.3, 0.04, 0.04]),
+        ([0.0, 0.0, 0.0], [0.04, 0.04, 0.3]),
+    ] {
+        for i in 0..8 {
+            let c = |k: usize, b: usize| if i & b == 0 { lo[k] } else { hi[k] };
+            obj += &format!("v {} {} {}\n", c(0, 1), c(1, 2), c(2, 4));
+        }
+        for q in [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ] {
+            obj += &format!(
+                "f {} {} {} {}\n",
+                base + q[0] + 1,
+                base + q[1] + 1,
+                base + q[2] + 1,
+                base + q[3] + 1
+            );
+        }
+        base += 8;
+    }
+    let urdf = MESH_ARM
+        .replace("scale=\"0.05 0.05 0.2\"", "scale=\"1 1 1\"")
+        .replace("xyz=\"0 0 0.2\"", "xyz=\"0 0 0\"");
+    let load = |_: &str| Some(obj.clone().into_bytes());
+    let arm = SerialChain::from_urdf_with_meshes(&urdf, "base", "l1", &load).unwrap();
+    assert!(arm.hulls.len() >= 2, "{} pieces", arm.hulls.len());
+    assert_eq!(arm.capsules.len(), arm.hulls.len());
+    // the far corner of the L's hull is in no piece; the L's corners are
+    let inside = |p: DVec3| {
+        arm.hulls.iter().any(|h| {
+            h.faces.iter().all(|f| {
+                let v = |i: u32| h.vertices_m[i as usize];
+                let n = (v(f[1]) - v(f[0])).cross(v(f[2]) - v(f[0]));
+                n.length() < 1e-12 || n.dot(p - v(f[0])) <= 1e-9
+            })
+        })
+    };
+    assert!(!inside(DVec3::new(0.2, 0.02, 0.2)));
+    assert!(inside(DVec3::new(0.29, 0.02, 0.02)) && inside(DVec3::new(0.02, 0.02, 0.29)));
+}
