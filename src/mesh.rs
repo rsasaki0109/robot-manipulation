@@ -41,7 +41,7 @@ pub(crate) fn mesh_triangles(bytes: &[u8]) -> Result<Vec<[DVec3; 3]>, String> {
     let obj = text.filter(|t| !t.trim_start().starts_with("solid"));
     let Some(obj) = obj else {
         let v = mesh_vertices(bytes)?;
-        return Ok(v.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect());
+        return Ok(v.as_chunks::<3>().0.to_vec());
     };
     let v = mesh_vertices(bytes)?;
     let mut out = Vec::new();
