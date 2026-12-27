@@ -7,7 +7,9 @@
 //! post at half the arm's reach as in `plan_urdf`) and `N` random
 //! start/goal pairs per scene free in this crate's collision model.
 //! `... -- plan QUERIES.json OUT.json` plans every query marked valid and
-//! writes timing, success and waypoints.
+//! writes timing, success and waypoints. `... -- states QUERIES.json
+//! OUT.json [N]` writes `N` random configurations per scene with this
+//! crate's verdict (for `urdf_bench.py states` and `moveit-queries`).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -178,6 +180,39 @@ fn plan(input: &str, out: &str) {
     .expect("write");
 }
 
+/// Random configurations per scene with this crate's verdict, beside the
+/// queries file's arm and scenes, to measure how much free space the
+/// fuller collision model gives up (and to sample queries free in MoveIt's
+/// model instead).
+fn states(input: &str, out: &str, n: usize) {
+    let mut doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(input).expect("read")).expect("json");
+    let arm = Arc::new(arm(
+        doc["urdf"].as_str().expect("urdf"),
+        doc["base"].as_str().expect("base"),
+        doc["tip"].as_str().expect("tip"),
+    ));
+    let mut rng = SplitMix64::new(7);
+    let mut rows = Vec::new();
+    for scene in doc["scenes"].as_array().expect("scenes") {
+        let boxes = boxes_of(scene);
+        for _ in 0..n {
+            let q: Vec<f64> = arm
+                .joints
+                .iter()
+                .map(|j| rng.uniform(j.lower, j.upper))
+                .collect();
+            let free =
+                static_problem(&arm, &boxes, q.clone(), q.clone()).static_clearance(&q) > 0.0;
+            rows.push(json!({ "scene": scene["name"], "q": q, "ours_free": free }));
+        }
+    }
+    let obj = doc.as_object_mut().expect("an object");
+    obj.remove("queries");
+    obj.insert("states".into(), Value::Array(rows));
+    std::fs::write(out, serde_json::to_string(&doc).unwrap()).expect("write");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let named = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
@@ -192,8 +227,13 @@ fn main() {
             named("--tip"),
         ),
         Some("plan") => plan(&args[2], &args[3]),
+        Some("states") => states(
+            &args[2],
+            &args[3],
+            args.get(4).map_or(1000, |n| n.parse().unwrap()),
+        ),
         _ => eprintln!(
-            "usage: urdf_bench queries ROBOT.urdf OUT.json [N] [--base LINK --tip LINK] | plan QUERIES.json OUT.json"
+            "usage: urdf_bench queries ROBOT.urdf OUT.json [N] [--base LINK --tip LINK] | plan QUERIES.json OUT.json | states QUERIES.json OUT.json [N]"
         ),
     }
 }

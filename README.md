@@ -651,7 +651,8 @@ returned path with MoveIt's own collision checker on the Panda's meshes
 The same comparison on URDFs read as they are, the SO-101 and AgiBot's
 X2 Ultra arm, is in "Against MoveIt on these URDFs" below: medians of
 1.2–1.6 ms against MoveIt's 6–29 ms, every path collision-free against
-96–99% of MoveIt's.
+93–99% of MoveIt's; on queries sampled free in MoveIt's model the fuller
+collision model gives up 1% (SO-101) and 3.5% (X2) of them.
 
 The collision models agree: on 3000 random configurations (1000 per scene)
 this crate and MoveIt give the same verdict on every one. Capsules are the
@@ -986,10 +987,28 @@ resolution), so a thin piece of a link can step over the post between two
 of them (see "Thin obstacles" above). Times are of the whole `plan()` call;
 MoveIt's own `planning_time` medians were 4.8–5.1 ms (SO-101) and
 24–27 ms (X2). The queries are sampled free in this crate's model, which
-is fuller than the meshes (+33% on the SO-101), so it is not asked about
-the poses it gives up. MoveIt loads the X2's whole humanoid; its links
+is fuller than the meshes (+33% on the SO-101); the poses it gives up
+are measured next. MoveIt loads the X2's whole humanoid; its links
 off the chain were allowed to touch the post, as this crate does not
 model them.
+
+What the fuller model gives up, from MoveIt's side: of 1000 random poses
+per scene, those MoveIt finds free that this crate finds free too were
+99.8% and 99.7% on the SO-101 (free space, post) and 98.1% and 98.0% on
+the X2. No pose free here collides in MoveIt. Queries made from poses
+free in MoveIt's model (`urdf_bench states`, `urdf_bench.py states` and
+`moveit-queries`), one run:
+
+| robot | planner | solved | median ms | collision-free paths (mesh) |
+|---|---|---|---|---|
+| SO-101 | robot_manipulation | 198/200 | 1.22 | 198/198 |
+| SO-101 | MoveIt 2 (OMPL RRTConnect) | 197/200 | 6.34 | 184/197 |
+| AgiBot X2 Ultra, left arm | robot_manipulation | 193/200 | 1.58 | 193/193 |
+| AgiBot X2 Ultra, left arm | MoveIt 2 (OMPL RRTConnect) | 200/200 | 28.58 | 199/200 |
+
+Every query this crate failed has its start or goal in collision in its
+own model: 2 of 200 on the SO-101, and 7 of 200 on the X2. There MoveIt
+returned more collision-free paths (199 against 193).
 
 ## Against plainmp
 
