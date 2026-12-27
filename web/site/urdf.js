@@ -289,6 +289,11 @@ function install(r) {
     goal = call({ cmd: 'urdf_random', boxes: boxes(), seed: 2 }).q;
   } catch (e) { /* keep the start */ }
   pose(body, current, linkMat);
+  // frame what is drawn, not only where the tool can reach (a torso alone
+  // reaches nowhere but is still half a metre tall)
+  body.root.updateMatrixWorld(true);
+  const drawn = new THREE.Box3().setFromObject(body.root);
+  if (!drawn.isEmpty()) frameCamera(Math.max(r.reach, drawn.max.length(), drawn.min.length()));
   buildSliders();
   showGoal();
   document.getElementById('base').value = r.base;
@@ -530,6 +535,9 @@ renderer.setAnimationLoop(() => {
   orbit.update();
   renderer.render(scene, camera);
 });
+
+// for the capture tools (tools/urdf): whether nothing is planning or playing
+window.__idle = () => !busy && !playing;
 
 document.getElementById('loading').remove();
 frameCamera(1);

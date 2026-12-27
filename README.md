@@ -864,6 +864,16 @@ in a browser the SO-101 loads in 2.4 s and plans 20 random queries around
 a post with a median of 3 ms; the G1's left arm (its links typed in),
 0.9 ms.
 
+<p align="center">
+  <a href="docs/urdf.mp4"><picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/urdf.png">
+    <img src="docs/urdf.gif" alt="The Your robot page: the SO-101's folder is chosen, its meshes are split into 28 convex pieces and it is loaded in 2.4 s, then planned to four random goals around a post in milliseconds; then the Unitree G1's folder: the arm finder takes the torso, the left arm's base and tip links are typed in, and the arm is planned to three goals in about a millisecond each" width="800">
+  </picture></a>
+</p>
+
+<p align="center"><sub>Captured from the page (<a href="docs/urdf.mp4">MP4</a>,
+<a href="tools/urdf">how</a>); the moves play at half speed.</sub></p>
+
 In code:
 
 ```rust
