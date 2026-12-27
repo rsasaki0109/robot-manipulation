@@ -181,10 +181,9 @@ pub(crate) fn convex_hull(points: &[DVec3]) -> (Vec<DVec3>, Vec<[usize; 3]>) {
     // across neighbours: a connected patch, as on an exact hull
     type Face = ([usize; 3], DVec3, f64);
     let mut faces: Vec<Option<Face>> = Vec::new();
-    let mut edge_face: std::collections::HashMap<(usize, usize), usize> =
-        std::collections::HashMap::new();
+    let mut edge_face: crate::hull::IndexMap<(usize, usize), usize> = Default::default();
     let add = |faces: &mut Vec<Option<Face>>,
-               edge_face: &mut std::collections::HashMap<(usize, usize), usize>,
+               edge_face: &mut crate::hull::IndexMap<(usize, usize), usize>,
                f: [usize; 3]| {
         let (nrm, d) = plane(&f);
         let k = faces.len();
@@ -198,7 +197,10 @@ pub(crate) fn convex_hull(points: &[DVec3]) -> (Vec<DVec3>, Vec<[usize; 3]>) {
     }
 
     let mut region: Vec<usize> = Vec::new();
-    let mut in_region = std::collections::HashSet::new();
+    let mut in_region: std::collections::HashSet<
+        usize,
+        std::hash::BuildHasherDefault<crate::hull::IndexHasher>,
+    > = Default::default();
     let mut horizon: Vec<(usize, usize)> = Vec::new();
     for (p, &x) in pts.iter().enumerate() {
         if [i0, i1, i2, i3].contains(&p) {

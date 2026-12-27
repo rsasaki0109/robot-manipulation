@@ -860,9 +860,9 @@ planned 20/20 random queries: median 1.1 ms, slowest 5.9 ms; 7 needed a way arou
 
 Or drop the robot's folder on
 [the page](https://rsasaki0109.github.io/robot-manipulation/urdf.html):
-in a browser the SO-101 loads in 2.4 s and plans 20 random queries around
-a post with a median of 3 ms; the G1's left arm (its links typed in),
-0.9 ms; AgiBot's X2 Ultra's 7-joint left arm, loaded in 3.9 s, 9.4 ms.
+in a browser the SO-101 loads in 3.0 s and plans 20 random queries around
+a post with a median of 5 ms; the G1's left arm (its links typed in),
+1.1 ms; AgiBot's X2 Ultra's 7-joint left arm, loaded in 3.5 s, 5.8 ms.
 
 <p align="center">
   <a href="docs/urdf.mp4"><picture>
@@ -902,9 +902,9 @@ planned 20/20):
 |---|---|---|---|
 | MoveIt's Panda (`panda.urdf`) | `panda_link0` → `panda_hand`, 7 joints | 11 meshes, convex: 11 hulls, loaded in 0.25 s | 1.1 ms |
 | `assets/panda_arm.urdf` | `panda_link0` → `panda_hand_tcp`, 7 joints | 17 capsules (primitives) | 0.9 ms |
-| SO-101 (LeRobot) | `base_link` → `gripper_link`, 5 joints (jaw on the hand) | 17 meshes in 40 pieces, loaded in 2.4 s | 2.8 ms |
-| Unitree G1, left arm | `--base torso_link --tip left_wrist_roll_rubber_hand`, 5 joints | 4 meshes in 11 pieces, loaded in 0.8 s | 0.4 ms |
-| AgiBot X2 Ultra, left arm | `--base torso_link --tip left_wrist_roll_link`, 7 joints (the hand on the wrist) | meshes in 40 pieces, loaded in 1.8 s | 9.0 ms |
+| SO-101 (LeRobot) | `base_link` → `gripper_link`, 5 joints (jaw on the hand) | 17 meshes in 40 pieces, loaded in 1.6 s | 2.1 ms |
+| Unitree G1, left arm | `--base torso_link --tip left_wrist_roll_rubber_hand`, 5 joints | 4 meshes in 11 pieces, loaded in 0.5 s | 0.3 ms |
+| AgiBot X2 Ultra, left arm | `--base torso_link --tip left_wrist_roll_link`, 7 joints (the hand on the wrist) | meshes in 40 pieces, loaded in 1.2 s | 4.5 ms |
 
 How much room the pieces give back, as the volume a collision model
 claims beyond the link's own solid (`convex_pieces` in `src/mesh.rs`),
@@ -932,10 +932,15 @@ piece first.
 Limits, honestly: the pieces are still fuller than the mesh, where
 MoveIt checks the mesh itself (+33% on the SO-101); cuts are planes
 through whole triangles, not a search over the shape as V-HACD or CoACD
-do. The tighter fit has a price: the SO-101's 40 pieces make 452
-self-collision pairs (199 before), and its median plan rose from 2.1 to
-2.8 ms (five runs of the 20 queries); the cuts cost load time (0.26 s for
-the Panda, 2.4 s for the SO-101).
+do. The tighter fit makes more pairs: the SO-101's 40 pieces make 452
+self-collision pairs (199 with 28 halved pieces). A pair of two pieces
+near contact is refined by the distance between those two hulls (not
+between all the hulls of their links), which brought the median plan
+back to 2.1 ms on the command line (2.8 ms with the links' hulls, five
+runs of the 20 queries each) and the X2's from 9.0 to 4.5 ms; in the
+browser the SO-101 still plans slower than with the halved pieces (about
+5 ms against 3 ms). The cuts cost load time (0.13 s for the Panda, 1.6 s
+for the SO-101).
 Pieces of more than 5000 points, or whose hull has over 1000 vertices,
 are bounded by their supporting planes in 156 directions, about 1% of
 their size fuller at the corners. COLLADA (`.dae`)
