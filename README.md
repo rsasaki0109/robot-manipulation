@@ -71,7 +71,10 @@ plans against the person's forecast instead:
 
 **[rsasaki0109.github.io/robot-manipulation](https://rsasaki0109.github.io/robot-manipulation/)**:
 a Franka Panda planned live by this crate compiled to WebAssembly, with no
-server behind it.
+server behind it. **[Your own robot](https://rsasaki0109.github.io/robot-manipulation/urdf.html)**:
+drop a robot's folder (its URDF and the STL / OBJ meshes it names) on the
+page and it is planned the same way, in the browser, with no SRDF or
+configuration package; the files are not uploaded.
 
 <p align="center">
   <a href="docs/features.mp4"><picture>
@@ -854,6 +857,12 @@ collision: 11 convex pieces of the collision meshes (1204 vertices), each in a c
 scene: a post at 0.59 m (half the arm's 1.17 m reach)
 planned 20/20 random queries: median 1.1 ms, slowest 5.9 ms; 7 needed a way around
 ```
+
+Or drop the robot's folder on
+[the page](https://rsasaki0109.github.io/robot-manipulation/urdf.html):
+in a browser the SO-101 loads in 2.4 s and plans 20 random queries around
+a post with a median of 3 ms; the G1's left arm (its links typed in),
+0.9 ms.
 
 In code:
 

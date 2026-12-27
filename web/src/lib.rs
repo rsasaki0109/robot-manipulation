@@ -33,6 +33,8 @@ use robot_manipulation::{
 };
 use serde_json::{json, Value};
 
+mod urdf_page;
+
 /// Sample period (s) of the motions sent to the page.
 const DT: f64 = 1.0 / 30.0;
 /// The Panda's ready configuration.
@@ -121,6 +123,9 @@ pub fn handle(request: &str) -> String {
         .map_err(|e| e.to_string())
         .and_then(|req| {
             let cmd = req["cmd"].as_str().unwrap_or("").to_owned();
+            if let Some(reply) = urdf_page::handle(&cmd, &req) {
+                return reply;
+            }
             match cmd.as_str() {
                 "init" => Ok(init()),
                 "fk" => fk(&req),
