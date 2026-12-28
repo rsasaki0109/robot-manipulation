@@ -1,0 +1,13 @@
+# A planning pipeline for robot_manipulation's plugin. The trajectory is
+# time-parameterized by the plugin on the path it checked, so no time
+# parameterization adapter is added; MoveIt still validates the result.
+planning_plugins:
+  - robot_manipulation/Planner
+request_adapters:
+  - default_planning_request_adapters/ResolveConstraintFrames
+  - default_planning_request_adapters/ValidateWorkspaceBounds
+  - default_planning_request_adapters/CheckStartStateBounds
+  - default_planning_request_adapters/CheckStartStateCollision
+response_adapters:
+  - default_planning_response_adapters/ValidateSolution
+  - default_planning_response_adapters/DisplayMotionPath

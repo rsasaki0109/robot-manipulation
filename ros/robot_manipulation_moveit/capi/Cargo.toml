@@ -1,0 +1,17 @@
+[package]
+name = "robot_manipulation_capi"
+description = "C interface to robot_manipulation's planner, for the MoveIt 2 plugin"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+robot_manipulation = { path = "../../.." }
+glam = "0.29"
+
+[profile.release]
+opt-level = 3

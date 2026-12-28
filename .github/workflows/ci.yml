@@ -25,3 +25,27 @@ jobs:
           cargo clippy --manifest-path web/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path web/Cargo.toml --release
           cargo build --manifest-path web/Cargo.toml --release --target wasm32-unknown-unknown
+      - name: MoveIt plugin's C interface
+        run: |
+          cargo fmt --manifest-path ros/robot_manipulation_moveit/capi/Cargo.toml -- --check
+          cargo clippy --manifest-path ros/robot_manipulation_moveit/capi/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path ros/robot_manipulation_moveit/capi/Cargo.toml --release
+
+  moveit-plugin:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ros-tooling/setup-ros@v0.7
+        with:
+          required-ros-distributions: jazzy
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the MoveIt 2 planner plugin
+        run: |
+          sudo apt-get install -y ros-jazzy-moveit-core
+          source /opt/ros/jazzy/setup.bash
+          cmake -S ros/robot_manipulation_moveit -B build -DCMAKE_INSTALL_PREFIX=$PWD/install
+          cmake --build build -j4
+          cmake --install build
+          test -f install/lib/librobot_manipulation_moveit.so
+          test -f install/share/ament_index/resource_index/moveit_core__pluginlib__plugin/robot_manipulation_moveit
+        shell: bash

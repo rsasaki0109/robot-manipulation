@@ -36,6 +36,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # `SPARSE=1` keeps MoveIt's own pipeline and output instead.
 DENSE = not os.environ.get("SPARSE")
 DENSE_DT = 0.005
+# `PIPELINE=robot_manipulation` plans through MoveIt with this crate's
+# planner plugin (ros/robot_manipulation_moveit, installed and on
+# AMENT_PREFIX_PATH) in place of OMPL: MoveIt's pipeline, its request
+# adapters and its ValidateSolution, with the plugin's own trajectory
+# (timed on the path it checked, sampled every 5 ms), so neither TOTG nor
+# the check below is added.
+PIPELINE = os.environ.get("PIPELINE", "ompl")
+RM = PIPELINE == "robot_manipulation"
 
 
 def totg(trajectory):
@@ -60,6 +68,14 @@ def start():
     # the state space's extent (MoveIt's default 0.005 when unset)
     if os.environ.get("LVSF"):
         cfg["ompl"]["panda_arm"]["longest_valid_segment_fraction"] = float(os.environ["LVSF"])
+    if RM:
+        import yaml
+        from ament_index_python.packages import get_package_share_directory
+        share = get_package_share_directory("robot_manipulation_moveit")
+        cfg["robot_manipulation"] = yaml.safe_load(
+            open(os.path.join(share, "config", "robot_manipulation_planning.yaml")))
+        cfg["planning_pipelines"]["pipeline_names"] = ["robot_manipulation"]
+        cfg["default_planning_pipeline"] = "robot_manipulation"
     if DENSE:
         # the time parameterization is run by `plan` (see DENSE_DT)
         cfg["ompl"]["response_adapters"] = [
@@ -167,8 +183,8 @@ def plan(path, out, planner_id="RRTConnectkConfigDefault", timeout_s=5.0):
     m, model, psm = start()
     arm = m.get_planning_component(GROUP)
     params = PlanRequestParameters(m, "")
-    params.planning_pipeline = "ompl"
-    params.planner_id = planner_id
+    params.planning_pipeline = PIPELINE
+    params.planner_id = "robot_manipulation" if RM else planner_id
     params.planning_time = timeout_s
     params.planning_attempts = 1
     params.max_velocity_scaling_factor = 1.0
@@ -186,7 +202,7 @@ def plan(path, out, planner_id="RRTConnectkConfigDefault", timeout_s=5.0):
         arm.set_goal_state(robot_state=state(model, q["goal"]))
         t = time.perf_counter()
         r = arm.plan(single_plan_parameters=params)
-        if r and DENSE:
+        if r and DENSE and not RM:
             totg(r.trajectory)
         # timed: planning and the time parameterization, as MoveIt's own
         # pipeline does them; the Python check of the 0.1 s samples below
@@ -198,13 +214,13 @@ def plan(path, out, planner_id="RRTConnectkConfigDefault", timeout_s=5.0):
             idx = [msg.joint_names.index(f"panda_joint{k}") for k in range(1, 8)]
             wps = [[p.positions[k] for k in idx] for p in msg.points]
             dur = r.trajectory.duration
-            if DENSE and samples_collide(psm, model, wps, lambda q: colliding(psm, model, q)):
+            if DENSE and not RM and samples_collide(psm, model, wps, lambda q: colliding(psm, model, q)):
                 ok, wps, dur = False, None, None
         results.append(
             {"index": i, "scene": current, "success": ok, "time_s": dt,
              "moveit_planning_time_s": r.planning_time, "duration_s": dur, "waypoints": wps}
         )
-    json.dump({"planner": planner_id, "timeout_s": timeout_s, "results": results}, open(out, "w"))
+    json.dump({"planner": "robot_manipulation" if RM else planner_id, "timeout_s": timeout_s, "results": results}, open(out, "w"))
     os._exit(0)  # skip rclcpp teardown, which can crash after the work is done
 
 
