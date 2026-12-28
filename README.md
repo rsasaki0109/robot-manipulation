@@ -1016,16 +1016,19 @@ planner:
 
 | robot | planner | solved | median ms | p95 ms | collision-free paths (mesh) |
 |---|---|---|---|---|---|
-| SO-101 | robot_manipulation | 100/100, 100/100 | 4.64, 3.85 | 38.2, 46.7 | 100/100, 100/100 |
+| SO-101 | robot_manipulation | 100/100, 100/100 | 4.26, 3.71 | 19.6, 25.0 | 100/100, 100/100 |
 | SO-101 | MoveIt 2 (OMPL RRTConnect) | 100/100, 96/100 | 13.39, 12.67 | 27.0, 23.9 | 76/100, 77/96 |
-| AgiBot X2 Ultra, left arm | robot_manipulation | 100/100, 100/100 | 1.72, 1.71 | 10.0, 10.1 | 100/100, 100/100 |
+| AgiBot X2 Ultra, left arm | robot_manipulation | 100/100, 100/100 | 1.72, 1.72 | 10.0, 10.7 | 100/100, 100/100 |
 | AgiBot X2 Ultra, left arm | MoveIt 2 (OMPL RRTConnect) | 100/100, 100/100 | 28.69, 28.14 | 50.5, 45.7 | 99/100, 97/100 |
 
 A quarter of MoveIt's SO-101 paths pass through a board between two of
 the states OMPL checks; on the 50 queries whose straight path is
-blocked, about half of them do. This crate's p95 on the SO-101 is the
-higher one (38–47 ms against 24–27 ms): its hardest queries go around
-the boards, where MoveIt's paths go through.
+blocked, about half of them do. This crate's hardest SO-101 queries go
+around the boards, where MoveIt's paths go through; its p95 there was
+38–47 ms until the scene check measured a link's pieces nearest first,
+each bounded by its sphere and by its box turned into the world, and
+skipped every piece that could not come nearer than one already measured
+(the same clearances, so the same paths, with 40% fewer instructions).
 
 The SO-101 query this crate fails has its start or goal within 0.2 mm of
 contact in its model; it says so at once (the search does not run when

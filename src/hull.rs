@@ -37,6 +37,8 @@ pub struct ConvexHull {
     clusters: std::sync::OnceLock<Clusters>,
     #[serde(skip)]
     farthest: std::sync::OnceLock<f64>,
+    #[serde(skip)]
+    local_box: std::sync::OnceLock<(DVec3, DVec3)>,
     /// The mesh triangles inside the hull, when it is a piece of a mesh:
     /// two pieces whose hulls come within [`SURFACE_REFINE_M`] are judged
     /// by the distance between their triangles.
@@ -165,6 +167,7 @@ impl ConvexHull {
             bounds: std::sync::OnceLock::new(),
             clusters: std::sync::OnceLock::new(),
             farthest: std::sync::OnceLock::new(),
+            local_box: std::sync::OnceLock::new(),
             surface: None,
         }
     }
@@ -197,6 +200,22 @@ impl ConvexHull {
     /// link's frame.
     pub(crate) fn bounding_sphere(&self) -> (DVec3, f64) {
         *self.bounds.get_or_init(|| self.compute_bounding_sphere())
+    }
+
+    /// The box around the vertices in the world, with the link placed by
+    /// `pose`: the box in the link's frame, turned and boxed again (centre
+    /// and half sizes).
+    pub(crate) fn world_box(&self, pose: &DAffine3) -> (DVec3, DVec3) {
+        let (c, h) = *self.local_box.get_or_init(|| {
+            let (lo, hi) = self.vertices_m.iter().fold(
+                (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+                |(lo, hi), v| (lo.min(*v), hi.max(*v)),
+            );
+            ((lo + hi) / 2.0, (hi - lo) / 2.0)
+        });
+        let m = pose.matrix3;
+        let turn = glam::DMat3::from_cols(m.x_axis.abs(), m.y_axis.abs(), m.z_axis.abs());
+        (pose.transform_point3(c), turn * h)
     }
 
     /// The distance (m) of the farthest vertex from the link's origin.
