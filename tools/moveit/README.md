@@ -6,9 +6,10 @@ Captured from the page's Plan tab, then captioned with ffmpeg.
   benchmark (README, "Thin obstacles"), replayed in the page and checked
   there every frame. `thin_query.json` holds the query and the path:
   query 61 of `SCENES=thin panda_bench queries`, planned by MoveIt 2
-  (Jazzy, OMPL RRTConnect at its default resolution) in the first run.
-  MoveIt's own mesh check, run on that path at 0.002 rad, finds 26 of 1517
-  states colliding. In the page, the hand cuts the 6 mm panel by 1.4 cm.
+  (Jazzy, OMPL RRTConnect at its default resolution) in the first run, its
+  time parameterization sampled every 5 ms (`bench/moveit/README.md`).
+  MoveIt's own mesh check, run on it at 0.002 rad, finds 25 of 2365
+  states colliding. In the page, the hand cuts the 6 mm panel by 0.9 cm.
 - **ours**: this crate's path for the same query, planned live in the page
   (`bench_plan`). Both are replayed at the same pace: the joint that moves
   most turns at 1 rad/s.

@@ -36,7 +36,7 @@ pieces = [
     still(f'{D}/moveit/f_0020.jpg', 2.5, 'Two MoveIt 2 pains, solved',
           'Thin obstacles stepped over  ·  PLANNING_FAILED with no reason', f'{D}/title.mp4')[0],
     take('moveit', "MoveIt 2's own path, replayed and checked",
-         f'6 mm panel, checked at samples: the hand cuts it {depth:.1f} cm (3–5 of 200 queries)',
+         f'6 mm panel, checked at samples: the hand cuts it {depth:.1f} cm (3–8 of 200 queries)',
          'through it', 1.8),
     take('ours', 'robot_manipulation, the same query',
          f'Checked continuously: over the panel, {o["colliding"]} collisions (0 of 200; 1.1–1.6 ms median)'),
@@ -53,9 +53,9 @@ subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-f', 'concat', '-safe', '
                 '-c', 'copy', f'{D}/moveit.mp4'], check=True)
 pal = f'{D}/palette.png'
 subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', f'{D}/moveit.mp4', '-vf',
-                'fps=12,scale=800:-1:flags=lanczos,palettegen=stats_mode=diff', pal], check=True)
+                'fps=10,scale=720:-1:flags=lanczos,palettegen=stats_mode=diff', pal], check=True)
 subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', f'{D}/moveit.mp4', '-i', pal, '-lavfi',
-                'fps=12,scale=800:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=4',
+                'fps=10,scale=720:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=4',
                 f'{D}/moveit.gif'], check=True)
 dur = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0',
                       f'{D}/moveit.mp4'], capture_output=True, text=True).stdout.strip()

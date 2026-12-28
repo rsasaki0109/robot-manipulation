@@ -6,10 +6,11 @@ captioned with ffmpeg.
 - **moveit**: MoveIt 2's own path for one SO-101 query of the shelves
   scene (README, "Against MoveIt on these URDFs"), replayed in the page
   and checked there every frame. `query.json` holds the query and the
-  path: query 4 of the SO-101 shelves set, planned by MoveIt 2 (Jazzy,
-  OMPL RRTConnect) in the first run. MoveIt's own mesh check, run on that
-  path at 0.01 rad, finds 63 of 629 states colliding. In the page, the
-  gripper goes up through the top board.
+  trajectory: query 4 of the SO-101 shelves set, planned by MoveIt 2
+  (Jazzy, OMPL RRTConnect) in the first run, its time parameterization
+  sampled every 5 ms (`bench/moveit/README.md`). MoveIt's own mesh check,
+  run on it at 0.01 rad, finds 11 of 1185 states colliding. In the page,
+  the gripper goes through the top board.
 - **ours**: this crate's path for the same query, planned live in the page
   (`urdf_plan`). Both are replayed at one pace: the joint that moves most
   turns at 1 rad/s.

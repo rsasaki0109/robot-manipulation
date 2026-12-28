@@ -27,7 +27,7 @@ def take(name, title, sub, slow_near=None):
     with open(lst, 'w') as fh:
         for i in range(1, len(frames)):
             dur = 1 / 30
-            if hits and hits[0] - 8 <= i <= hits[-1] + 8:
+            if any(abs(i - h) <= 8 for h in hits):
                 dur *= 3  # a third of the speed through the board
             fh.write(f"file '{D}/{name}/f_{i:04d}.jpg'\nduration {dur:.4f}\n")
         fh.write(f"file '{D}/{name}/f_{len(frames) - 1:04d}.jpg'\n")
@@ -55,7 +55,7 @@ pieces = [
          f'Checked continuously: out from under the board first, {o["colliding"]} collisions  ·  '
          f'planned in {o["ms"]:.0f} ms in the browser'),
     still(f'{D}/ours/f_{last_ours:04d}.jpg', 3.5, '100 shelf queries, two runs each',
-          'Collision-free paths: MoveIt 2 76 and 77  ·  robot_manipulation 100 and 100', f'{D}/end.mp4')[0],
+          'Collision-free paths: MoveIt 2 84 and 79  ·  robot_manipulation 100 and 100', f'{D}/end.mp4')[0],
 ]
 with open(f'{D}/all.txt', 'w') as fh:
     for p in pieces:

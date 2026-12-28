@@ -5,6 +5,16 @@ MoveIt 2 (ROS 2 Jazzy, OMPL RRTConnect, the `moveit_resources_panda`
 configuration), then checks every returned path with MoveIt's own collision
 checker on the Panda's collision meshes.
 
+MoveIt's trajectories are checked as they are, not as straight lines
+between the samples its pipeline returns. Its last step, the time
+parameterization (TOTG), rounds the path's corners and samples the result
+every 0.1 s, too sparsely to follow those corners. So `plan` runs the same
+parameterization (MoveIt's defaults) itself after planning, timed with
+it, and keeps its samples every 5 ms. The 0.1 s samples among them are
+checked as MoveIt's `ValidateSolution` checks them (a collision fails
+the plan), and `validate` checks the 5 ms samples. `SPARSE=1` keeps
+MoveIt's own output instead.
+
 ## Setup
 
 Ubuntu 24.04 with ROS 2 Jazzy:
