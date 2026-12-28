@@ -812,6 +812,20 @@ leaves a few (not traced here; the time-parameterized trajectory is not
 checked again, as above). This crate is about 100× quicker than MoveIt
 at that resolution, with none.
 
+The same queries make a third scene, three 1 cm shelves in front of the
+arm (0.4 m deep, 0.6 m wide, at 0.15, 0.4 and 0.65 m; listed last, so
+the queries above are unchanged). 100 queries, all free in MoveIt's model
+too, checked the same way, at MoveIt's default resolution:
+
+| thin shelves (100) | solved | median | p95 | colliding paths |
+|---|---|---|---|---|
+| robot_manipulation | 100/100 ×3 | 0.8–0.9 ms | 5.7–6.7 ms | 0 ×3 |
+| MoveIt 2, default 0.005 | 95, 96, 96 | 6.9–11.1 ms | 24–26 ms | 1, 3, 5 |
+
+On the Panda, 1–5% of MoveIt's paths go through a board; on the SO-101's
+shelves (below, "Against MoveIt on these URDFs") about a quarter of them
+do.
+
 ### Why a plan failed, not just that it did
 
 Where MoveIt answers `PLANNING_FAILED` (or "Unable to solve the planning

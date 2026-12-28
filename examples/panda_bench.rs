@@ -27,8 +27,10 @@ fn problem(
 }
 
 /// The benchmark's scenes, or with `SCENES=thin` thin ones: a 6 mm
-/// panel dividing the table, and a 1 cm bar across it, which a check at
-/// samples along each motion can step over.
+/// panel dividing the table, a 1 cm bar across it, and three 1 cm shelves
+/// in front of the arm, which a check at samples along each motion can
+/// step over. (The shelves are listed last, so the panel and bar queries
+/// stay as they were.)
 fn scenes() -> Vec<(&'static str, Vec<Aabb>)> {
     if std::env::var("SCENES").as_deref() != Ok("thin") {
         return panda_scenes();
@@ -50,6 +52,16 @@ fn scenes() -> Vec<(&'static str, Vec<Aabb>)> {
                 b([0.2, -0.6, 0.3], [0.8, 0.6, 0.31]),
                 b([0.6, -0.005, 0.0], [0.61, 0.005, 0.3]),
             ],
+        ),
+        (
+            "thin_shelves",
+            std::iter::once(table)
+                .chain(
+                    [0.15, 0.4, 0.65]
+                        .iter()
+                        .map(|&z| b([0.35, -0.3, z - 0.005], [0.75, 0.3, z + 0.005])),
+                )
+                .collect(),
         ),
     ]
 }
