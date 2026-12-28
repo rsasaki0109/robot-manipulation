@@ -1090,6 +1090,26 @@ lines between MoveIt's 0.1 s samples, which on the SO-101 (joints at
 10 rad/s, samples up to a radian apart) cut through boards the
 trajectory goes round.
 
+MoveIt can be made to check finer, as in "Thin obstacles" (`LVSF` in
+`urdf_bench.py`; same shelf queries, two runs each):
+
+| shelves (100) | planner | solved | median | p95 | colliding paths |
+|---|---|---|---|---|---|
+| SO-101 | robot_manipulation | 100, 100 | 3.7–4.3 ms | 20–25 ms | 0, 0 |
+| SO-101 | MoveIt 2, default 0.005 | 99, 97 | 12–15 ms | 30–38 ms | 15, 18 |
+| SO-101 | MoveIt 2, 0.001 | 100, 100 | 66–67 ms | 176–185 ms | 0, 1 |
+| SO-101 | MoveIt 2, 0.0005 | 100, 100 | 136–146 ms | 344–403 ms | 0, 1 |
+| X2 | robot_manipulation | 100, 100 | 1.7 ms | 10–11 ms | 0, 0 |
+| X2 | MoveIt 2, default 0.005 | 100, 100 | 33–37 ms | 61–71 ms | 1, 2 |
+| X2 | MoveIt 2, 0.001 | 100, 100 | 205–211 ms | 356–374 ms | 1, 0 |
+| X2 | MoveIt 2, 0.0005 | 100, 100 | 427 ms | 701–774 ms | 0, 0 |
+
+Where its paths stop going through the boards (a fifth of the default
+spacing or finer), MoveIt is 15–35× slower than this crate on the
+SO-101 and 120–250× on the X2, and one path in a hundred can still go
+through (the corners the time parameterization rounds off, as on the
+Panda).
+
 ![One SO-101 shelf query in the "Your robot" page: MoveIt 2's own path, replayed and checked at every frame, takes the gripper up through the top board; this crate's path, planned in the page, draws it out from under the board first](docs/shelves.gif)
 
 One of them, replayed in the "Your robot" page and checked at every frame
