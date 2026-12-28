@@ -265,9 +265,18 @@ impl<'a> HullGaps<'a> {
         if let (Some(x), Some(y)) = (alone[i], alone[j]) {
             // two pieces: the distance between them
             let hulls = &chain.hulls;
-            let pa = warm.place(hulls, x, frames[hulls[x].link]);
-            let pb = warm.place(hulls, y, frames[hulls[y].link]);
-            return warm.distance((x, y), &pa, x, &pb, Some((y, &pb))) - 1e-6;
+            let (fa, fb) = (frames[hulls[x].link], frames[hulls[y].link]);
+            let pa = warm.place(hulls, x, fa);
+            let pb = warm.place(hulls, y, fb);
+            let d = warm.distance((x, y), &pa, x, &pb, Some((y, &pb))) - 1e-6;
+            if d < crate::hull::SURFACE_REFINE_M {
+                // near contact the mesh itself decides (the hull is fuller)
+                let cap = crate::hull::SURFACE_CAP_M;
+                if let Some(s) = warm.surface_distance(hulls, (x, y), (&fa, &fb), d + 1e-6, cap) {
+                    return s - 1e-6;
+                }
+            }
+            return d;
         }
         let (ni, nj) = (
             chain.capsules[i].link_name.as_str(),

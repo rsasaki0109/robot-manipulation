@@ -54,6 +54,7 @@ mod reactive;
 mod scene;
 mod timing;
 mod trajectory;
+mod tri;
 pub mod tuning;
 mod urdf;
 
