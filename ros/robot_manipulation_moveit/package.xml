@@ -9,6 +9,7 @@
   <depend>moveit_core</depend>
   <depend>pluginlib</depend>
   <depend>rclcpp</depend>
+  <depend>tf2_eigen</depend>
   <export>
     <build_type>ament_cmake</build_type>
   </export>

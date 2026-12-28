@@ -11,6 +11,7 @@ find_package(ament_cmake REQUIRED)
 find_package(moveit_core REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(tf2_eigen REQUIRED)
 
 # the planner, as a static library from its Rust crate (capi/)
 set(CARGO_TARGET ${CMAKE_BINARY_DIR}/cargo)
@@ -28,7 +29,7 @@ add_dependencies(${PROJECT_NAME} capi)
 target_include_directories(${PROJECT_NAME} PRIVATE include)
 target_link_libraries(${PROJECT_NAME} ${CAPI_LIB} dl pthread m
   moveit_core::moveit_planning_interface moveit_core::moveit_robot_state moveit_core::moveit_robot_trajectory
-  moveit_core::moveit_planning_scene pluginlib::pluginlib rclcpp::rclcpp)
+  moveit_core::moveit_planning_scene pluginlib::pluginlib rclcpp::rclcpp tf2_eigen::tf2_eigen)
 target_link_options(${PROJECT_NAME} PRIVATE -Wl,--exclude-libs,ALL)
 
 install(TARGETS ${PROJECT_NAME} LIBRARY DESTINATION lib)

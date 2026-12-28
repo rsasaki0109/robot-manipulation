@@ -11,9 +11,13 @@ run before it and its `ValidateSolution` after it.
   base_link tip_link>`). The arm is read from `robot_description`, with
   its collision meshes (found through `AMENT_PREFIX_PATH`). The SRDF's
   disabled collision pairs are left out, as MoveIt does.
-- **Requests:** joint-space goals (the first goal constraint's joint
-  constraints). Other goals are refused with `INVALID_GOAL_CONSTRAINTS`,
-  so a pipeline can fall back to another planner for them.
+- **Goals:** joint-space goals (the first goal constraint's joint
+  constraints), or a pose: a position constraint, with or without an
+  orientation constraint, on a link fixed to the chain's tip (what
+  `setPoseTarget` sends). A pose goal is turned into joints by this
+  crate's IK. It starts from the current joints, then from random ones,
+  and keeps a solution within the tolerances that is free of collision;
+  of the first four found, it takes the one nearest the start.
 - **Obstacles:** the planning scene's boxes. Other shapes are checked as
   their bounding boxes, a warning says so, and turned boxes become the
   axis-aligned box around them.
@@ -24,8 +28,8 @@ run before it and its `ValidateSolution` after it.
   straight joint motion between two samples is the checked path. MoveIt's
   own time parameterization would round the corners off that path, so the
   pipeline does not add it (`config/robot_manipulation_planning.yaml`).
-- **Not supported:** pose and path constraints, `terminate`, and attached
-  objects.
+- **Not supported:** path constraints, goal regions other than a sphere or
+  a box, `terminate`, and attached objects.
 
 ## Build
 
