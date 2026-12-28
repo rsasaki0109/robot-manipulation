@@ -323,40 +323,71 @@ impl MotionProblem {
         // (also on 32-bit targets such as wasm32)
         const OBSTACLE: usize = 1 << 24;
         let hulls = &self.chain.hulls;
-        let mut out = f64::NEG_INFINITY;
-        for k in (0..hulls.len()).filter(|&k| hulls[k].link == link) {
-            let (c, r) = hulls[k].bounding_sphere();
-            let c = frames[link].transform_point3(c);
+        let corners = |b: &crate::Aabb| -> [DVec3; 8] {
+            std::array::from_fn(|k| {
+                DVec3::new(
+                    if k & 1 == 0 { b.min_m.x } else { b.max_m.x },
+                    if k & 2 == 0 { b.min_m.y } else { b.max_m.y },
+                    if k & 4 == 0 { b.min_m.z } else { b.max_m.z },
+                )
+            })
+        };
+        // each hull of the link with its bounding sphere's distance to every
+        // obstacle (a lower bound on the hull's): the nearest hulls first,
+        // and none measured exactly that cannot come below the least found
+        let first_sphere = self.scene.boxes.len();
+        let mut near: Vec<(f64, usize, DVec3, f64)> = (0..hulls.len())
+            .filter(|&k| hulls[k].link == link)
+            .map(|k| {
+                let (c, r) = hulls[k].bounding_sphere();
+                let c = frames[link].transform_point3(c);
+                let world_box = hulls[k].world_box(&frames[link]);
+                let far = self
+                    .scene
+                    .boxes
+                    .iter()
+                    .map(|b| box_gap(b, c, r, world_box))
+                    .chain(
+                        self.scene
+                            .spheres
+                            .iter()
+                            .map(|s| s.center_m.distance(c) - r - s.radius_m),
+                    )
+                    .fold(f64::INFINITY, f64::min);
+                (far, k, c, r)
+            })
+            .collect();
+        if near.is_empty() {
+            return f64::NEG_INFINITY;
+        }
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out = f64::INFINITY;
+        for &(_, k, c, r) in &near {
             let placed = warm.place(hulls, k, frames[link]);
-            let mut exact = |far: f64, obstacle: usize, target: &[DVec3]| {
-                if far >= HULL_REFINE_M {
+            let mut exact = |far: f64, obstacle: usize, target: &[DVec3], out: f64| {
+                if far >= HULL_REFINE_M || far >= out {
+                    // too far to matter, or no nearer than a hull already
+                    // measured
                     return far;
                 }
                 warm.distance((k, OBSTACLE + obstacle), &placed, k, &Points(target), None)
                     .max(far)
             };
-            let mut d = f64::INFINITY;
+            let world_box = hulls[k].world_box(&frames[link]);
             for (i, b) in self.scene.boxes.iter().enumerate() {
-                let corners: [DVec3; 8] = std::array::from_fn(|k| {
-                    DVec3::new(
-                        if k & 1 == 0 { b.min_m.x } else { b.max_m.x },
-                        if k & 2 == 0 { b.min_m.y } else { b.max_m.y },
-                        if k & 4 == 0 { b.min_m.z } else { b.max_m.z },
-                    )
-                });
-                d = d.min(exact(b.distance(c) - r, i, &corners));
+                let d = exact(box_gap(b, c, r, world_box), i, &corners(b), out + 1e-6);
+                out = out.min(d - 1e-6);
             }
-            let first_sphere = self.scene.boxes.len();
             for (i, s) in self.scene.spheres.iter().enumerate() {
                 let far = s.center_m.distance(c) - r - s.radius_m;
-                d = d.min(exact(far + s.radius_m, first_sphere + i, &[s.center_m]) - s.radius_m);
+                let d = exact(
+                    far + s.radius_m,
+                    first_sphere + i,
+                    &[s.center_m],
+                    out + 1e-6 + s.radius_m,
+                ) - s.radius_m;
+                out = out.min(d - 1e-6);
             }
-            // the link's clearance is its closest hull's
-            out = if out == f64::NEG_INFINITY {
-                d - 1e-6
-            } else {
-                out.min(d - 1e-6)
-            };
         }
         out
     }
@@ -444,4 +475,13 @@ impl HullClearance {
         }
         *self.links[link].get_or_insert_with(|| p.link_scene_clearance(frames, link, warm))
     }
+}
+
+/// A lower bound (m) on the distance from box `b` to a hull inside the
+/// sphere `c`, `r` and the box `world_box` (centre, half sizes).
+fn box_gap(b: &crate::Aabb, c: DVec3, r: f64, (bc, bh): (DVec3, DVec3)) -> f64 {
+    let centre = (b.min_m + b.max_m) / 2.0;
+    let half = (b.max_m - b.min_m) / 2.0;
+    let boxed = ((centre - bc).abs() - half - bh).max(DVec3::ZERO).length();
+    (b.distance(c) - r).max(boxed)
 }
