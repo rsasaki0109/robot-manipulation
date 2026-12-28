@@ -1063,6 +1063,28 @@ OMPL's own path (before the time parameterization) goes through a board
 on 20 of 100 at MoveIt's default resolution and on none at a fifth of it
 (LVSF 0.001, 3–4× the planning time), so it is the spacing of OMPL's
 checks. On the Panda's shelves (above) the same planner collides on 2–5%.
+
+Why so much more on the SO-101: not the spacing of the checks, which is
+finer there (0.098 rad of summed joint motion against the Panda's
+0.167 rad), nor its boards (8.8 mm, against 10 mm). It is where the arm
+is. `examples/shelf_exposure.rs` measures it in this crate's model:
+
+| shelves | query ends within 2 cm of a board | MoveIt's paths within 1 cm of one | their length within 1 cm | MoveIt's paths colliding |
+|---|---|---|---|---|
+| SO-101 (above) | 33/200 | 97/196 | 17.6% | 15–19% |
+| Panda, "Thin obstacles" | 6/200 | 50/284 | 1.5% | 2–5% |
+| Panda, these shelves scaled to its reach | 10/200 | 31/154 | 2.1% | 3/77, 3/77 |
+
+A random free pose of the SO-101 is five times as likely as the Panda's
+to sit by a board, and MoveIt's paths spend eight to twelve times as much
+of their length there, where a step between two checks can cross one.
+The same shelves at the Panda's scale (`urdf_bench` on
+`moveit_resources_panda_description/urdf/panda.urdf`, base `panda_link0`,
+tip `panda_hand`) do not make the Panda dwell there, so it is the arm, not
+the proportions of the scene. (There MoveIt failed 23 of the 100 queries at
+once, 19 of them with an end outside the URDF's soft joint limits,
+which `urdf_bench` does not sample within; this crate solved all 100, every
+path collision-free, median 0.7 ms.)
 An earlier version of this README said a quarter: it checked straight
 lines between MoveIt's 0.1 s samples, which on the SO-101 (joints at
 10 rad/s, samples up to a radian apart) cut through boards the
