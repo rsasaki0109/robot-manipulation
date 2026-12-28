@@ -1009,6 +1009,24 @@ MoveIt's model (`urdf_bench states`, `urdf_bench.py states` and
 | AgiBot X2 Ultra, left arm | robot_manipulation | 200/200, 200/200 | 1.58, 1.57 | 200/200, 200/200 |
 | AgiBot X2 Ultra, left arm | MoveIt 2 (OMPL RRTConnect) | 200/200 | 28.58 | 199/200 |
 
+Three thin shelves in front of the arm (boards 2% of the reach thick,
+0.4 of it deep and 0.7 wide, at heights of 0.1, 0.35 and 0.6 of it; the
+third scene of `urdf_bench queries`), 100 queries each, two runs of each
+planner:
+
+| robot | planner | solved | median ms | p95 ms | collision-free paths (mesh) |
+|---|---|---|---|---|---|
+| SO-101 | robot_manipulation | 100/100, 100/100 | 4.64, 3.85 | 38.2, 46.7 | 100/100, 100/100 |
+| SO-101 | MoveIt 2 (OMPL RRTConnect) | 100/100, 96/100 | 13.39, 12.67 | 27.0, 23.9 | 76/100, 77/96 |
+| AgiBot X2 Ultra, left arm | robot_manipulation | 100/100, 100/100 | 1.72, 1.71 | 10.0, 10.1 | 100/100, 100/100 |
+| AgiBot X2 Ultra, left arm | MoveIt 2 (OMPL RRTConnect) | 100/100, 100/100 | 28.69, 28.14 | 50.5, 45.7 | 99/100, 97/100 |
+
+A quarter of MoveIt's SO-101 paths pass through a board between two of
+the states OMPL checks; on the 50 queries whose straight path is
+blocked, about half of them do. This crate's p95 on the SO-101 is the
+higher one (38–47 ms against 24–27 ms): its hardest queries go around
+the boards, where MoveIt's paths go through.
+
 The SO-101 query this crate fails has its start or goal within 0.2 mm of
 contact in its model; it says so at once (the search does not run when
 an end is within the margin).
@@ -1032,7 +1050,11 @@ close to itself and each step of the check measures triangles: flat
 faces a few millimetres apart sit in spheres far wider than the gap.
 Boxes hug those faces; the slowest plans are 15–20 ms again (one X2
 query that used to fail now takes 33–39 ms). The scene is still checked
-against the pieces.
+against the pieces: judging the obstacles by the meshes too changed no
+verdict on 1000 random poses per scene (post and shelves; the few poses
+MoveIt finds free and this crate does not are within 0.2 mm of contact,
+the tolerance of the mesh check) and made the slowest plans ten times
+slower, so it was left out.
 
 ## Against plainmp
 

@@ -66,7 +66,8 @@ cd bench/moveit && python3.12 fit_hulls.py > ../../assets/panda_hulls.txt
 ## Any URDF
 
 The same comparison for any URDF arm (`examples/urdf_bench.rs`,
-`urdf_bench.py`): free space and a post at half the arm's reach. MoveIt's
+`urdf_bench.py`): free space, a post at half the arm's reach, and three
+thin shelves in front of the arm. MoveIt's
 configuration is built from the URDF on the fly:
 - its mesh paths are made absolute;
 - an SRDF whose group is the chain from base to tip, and that disables

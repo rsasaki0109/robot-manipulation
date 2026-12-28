@@ -7,7 +7,8 @@
 //! post at half the arm's reach as in `plan_urdf`) and `N` random
 //! start/goal pairs per scene free in this crate's collision model.
 //! `... -- plan QUERIES.json OUT.json` plans every query marked valid and
-//! writes timing, success and waypoints. `... -- states QUERIES.json
+//! writes timing, success and waypoints. Scenes: free space, a post at
+//! half the reach, and three thin shelves in front of the arm. `... -- states QUERIES.json
 //! OUT.json [N]` writes `N` random configurations per scene with this
 //! crate's verdict (for `urdf_bench.py states` and `moveit-queries`).
 
@@ -74,9 +75,18 @@ fn queries(urdf: &str, out: &str, n: usize, base: Option<String>, tip: Option<St
         min_m: c - DVec3::new(h, h, 0.3 * reach),
         max_m: c + DVec3::new(h, h, 0.3 * reach),
     };
+    // three thin shelves in front of it (listed last: the free and post
+    // queries stay as they were)
+    let shelves: Vec<Aabb> = [0.1, 0.35, 0.6]
+        .iter()
+        .map(|&z| Aabb {
+            min_m: DVec3::new(0.3 * reach, -0.35 * reach, (z - 0.01) * reach),
+            max_m: DVec3::new(0.7 * reach, 0.35 * reach, (z + 0.01) * reach),
+        })
+        .collect();
     let mut scenes = Vec::new();
     let mut qs = Vec::new();
-    for (name, boxes) in [("free", vec![]), ("post", vec![post])] {
+    for (name, boxes) in [("free", vec![]), ("post", vec![post]), ("shelves", shelves)] {
         scenes.push(json!({
             "name": name,
             "boxes": boxes.iter().map(|b: &Aabb| json!({
