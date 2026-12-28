@@ -977,9 +977,9 @@ the meshes themselves with FCL. Every returned path was then checked at
 
 | robot | planner | solved | median ms | p95 ms | collision-free paths (mesh) |
 |---|---|---|---|---|---|
-| SO-101 | robot_manipulation | 200/200, 200/200 | 1.23, 1.26 | 9.8, 8.6 | 200/200, 200/200 |
+| SO-101 | robot_manipulation | 200/200, 200/200 | 1.25, 1.25 | 9.8, 8.4 | 200/200, 200/200 |
 | SO-101 | MoveIt 2 (OMPL RRTConnect) | 198/200, 199/200 | 6.34, 6.08 | 21.1, 21.1 | 187/198, 187/199 |
-| AgiBot X2 Ultra, left arm | robot_manipulation | 200/200, 200/200 | 1.49, 1.55 | 2.8, 2.8 | 200/200, 200/200 |
+| AgiBot X2 Ultra, left arm | robot_manipulation | 200/200, 200/200 | 1.55, 1.56 | 2.8, 2.9 | 200/200, 200/200 |
 | AgiBot X2 Ultra, left arm | MoveIt 2 (OMPL RRTConnect) | 200/200, 200/200 | 26.45, 28.64 | 49.2, 52.0 | 197/200, 196/200 |
 
 Where the straight joint path is blocked (34 SO-101 queries, 5 of the
@@ -988,46 +988,50 @@ of 5 on the X2: OMPL checks each edge at samples (MoveIt's default
 resolution), so a thin piece of a link can step over the post between two
 of them (see "Thin obstacles" above). Times are of the whole `plan()` call;
 MoveIt's own `planning_time` medians were 4.8–5.1 ms (SO-101) and
-24–27 ms (X2). The slowest of this crate's plans took 45–47 ms
-(SO-101) and 40–43 ms (X2), where the arm passes within millimetres of
-itself (below). The queries are sampled free in this crate's model; the
+24–27 ms (X2). The slowest of this crate's plans took 16–19 ms
+(SO-101) and 15 ms (X2). The queries are sampled free in this crate's model; the
 poses it gives up are measured next. MoveIt loads the X2's whole humanoid; its links
 off the chain were allowed to touch the post, as this crate does not
 model them.
 
 What the model gives up, from MoveIt's side: of 1000 random poses per
-scene, those MoveIt finds free that this crate finds free too were 99.8%
-and 99.7% on the SO-101 (free space, post) and all of them on the X2. No
+scene, those MoveIt finds free that this crate finds free too were all
+of them and 99.7% on the SO-101 (free space, post) and all of them on
+the X2. No
 pose free here collides in MoveIt. Queries made from poses free in
 MoveIt's model (`urdf_bench states`, `urdf_bench.py states` and
 `moveit-queries`), two runs of this crate, one of MoveIt:
 
 | robot | planner | solved | median ms | collision-free paths (mesh) |
 |---|---|---|---|---|
-| SO-101 | robot_manipulation | 198/200, 198/200 | 1.22, 1.24 | 198/198, 198/198 |
+| SO-101 | robot_manipulation | 199/200, 199/200 | 1.21, 1.21 | 199/199, 199/199 |
 | SO-101 | MoveIt 2 (OMPL RRTConnect) | 197/200 | 6.34 | 184/197 |
-| AgiBot X2 Ultra, left arm | robot_manipulation | 200/200, 200/200 | 1.61, 1.56 | 200/200, 200/200 |
+| AgiBot X2 Ultra, left arm | robot_manipulation | 200/200, 200/200 | 1.58, 1.57 | 200/200, 200/200 |
 | AgiBot X2 Ultra, left arm | MoveIt 2 (OMPL RRTConnect) | 200/200 | 28.58 | 199/200 |
 
-The two SO-101 queries this crate fails have their start or goal within
-0.2 mm of contact in its model; it says so at once (the search does not
-run when an end is within the margin).
+The SO-101 query this crate fails has its start or goal within 0.2 mm of
+contact in its model; it says so at once (the search does not run when
+an end is within the margin).
 
 The X2's wrist was where the pieces cost most: its yaw and roll links
 interlock like a universal joint, a few millimetres apart, and the
 pieces of a mesh stand up to 5 mm off it, so they overlapped where the
 meshes do not (7 of 200 queries refused, 2% of the poses MoveIt finds
 free). Two pieces whose hulls come within 1 mm are now judged by the
-mesh triangles inside them (`src/tri.rs`: a tree of bounding spheres over
-each piece's triangles, nearest pairs first, the exact distance between
-triangles at the leaves), worked out to 2 mm and to within 0.2 mm + 10%,
+mesh triangles inside them (`src/tri.rs`: a tree of boxes over each
+piece's triangles, the other piece's boxes turned into its frame and
+boxed again, nearest pairs first, triangles culled by their own boxes
+and the exact distance between triangles at the leaves), worked out to 2 mm and to within 0.2 mm + 10%,
 or as far as 8192 pairs of triangles allow; what comes back is always a
 lower bound on the meshes' distance, and never less than the hulls'. Before this
 the X2 solved 193 of those 200 queries (and took 6 s to give up on each
-of the 7); now all 200, every path collision-free on the meshes. Load
-time grows by about 0.2 s (the trees), and the slowest plans grow from
-about 10–20 ms to 40–47 ms, where the arm passes close to itself and
-each step of the check measures triangles. The scene is still checked
+of the 7); now all 200, every path collision-free on the meshes, and
+the SO-101 one more. Load time grows by about 0.2 s (the trees). Bounding
+spheres first made the slowest plans 40–47 ms, where the arm passes
+close to itself and each step of the check measures triangles: flat
+faces a few millimetres apart sit in spheres far wider than the gap.
+Boxes hug those faces; the slowest plans are 15–20 ms again (one X2
+query that used to fail now takes 33–39 ms). The scene is still checked
 against the pieces.
 
 ## Against plainmp
