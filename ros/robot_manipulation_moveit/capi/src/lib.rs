@@ -15,7 +15,7 @@ use std::ffi::{c_char, c_int, CStr, CString};
 use std::path::Path;
 use std::sync::Arc;
 
-use glam::DVec3;
+use glam::{DAffine3, DMat3, DVec3};
 use robot_manipulation::tuning::static_problem;
 use robot_manipulation::{default_motion_pipeline, Aabb, SerialChain};
 
@@ -200,18 +200,7 @@ pub unsafe extern "C" fn rm_plan(
             std::slice::from_raw_parts(acceleration, dof).to_vec(),
         )
     };
-    let boxes: Vec<Aabb> = if n_boxes == 0 {
-        vec![]
-    } else {
-        // SAFETY: as above
-        unsafe { std::slice::from_raw_parts(boxes, 6 * n_boxes) }
-            .chunks(6)
-            .map(|b| Aabb {
-                min_m: DVec3::new(b[0], b[1], b[2]),
-                max_m: DVec3::new(b[3], b[4], b[5]),
-            })
-            .collect()
-    };
+    let boxes = boxes_from(boxes, n_boxes);
     let problem = static_problem(&p.arm, &boxes, start, goal);
     let decision = default_motion_pipeline(seed).decide(&problem);
     let Some(sel) = decision.selected() else {
@@ -234,6 +223,137 @@ pub unsafe extern "C" fn rm_plan(
     // SAFETY: `out` is non-null and writable
     unsafe { *out = RmTrajectory { n, dof, t, q } };
     0
+}
+
+/// A goal configuration for a pose of the tip link: `target` is its pose
+/// in the base link's frame (rotation row by row, then the translation: 12
+/// numbers), or only its position (`target[9..12]`) when `position_only`.
+/// Full-pose IK (damped least squares) from `seed` (`dof` numbers, the
+/// start) and from random configurations, `attempts` in all; a solution
+/// counts within `position_tol_m` and `orientation_tol_rad` and free of the
+/// `n_boxes` boxes (as in [`rm_plan`]) and of self-collision. Of the first
+/// few found, the one nearest `seed` in joint space is written to `out_q`.
+/// Returns 0, or -1 bad input, -2 none found (with a message in `err`).
+///
+/// # Safety
+///
+/// Pointers are null or valid as described above, from this library where
+/// they are its own.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rm_pose_goal(
+    p: *const RmPlanner,
+    target: *const f64,
+    position_only: c_int,
+    seed: *const f64,
+    boxes: *const f64,
+    n_boxes: usize,
+    position_tol_m: f64,
+    orientation_tol_rad: f64,
+    attempts: usize,
+    rng_seed: u64,
+    out_q: *mut f64,
+    err: *mut c_char,
+    err_len: usize,
+) -> c_int {
+    // SAFETY: `p` came from `rm_planner_new`
+    let Some(p) = (unsafe { p.as_ref() }) else {
+        write_err(err, err_len, "no planner");
+        return -1;
+    };
+    if target.is_null() || seed.is_null() || out_q.is_null() || (boxes.is_null() && n_boxes > 0) {
+        write_err(err, err_len, "null input");
+        return -1;
+    }
+    let dof = p.arm.joints.len();
+    // SAFETY: the caller gives arrays of the documented lengths
+    let (t, seed) = unsafe {
+        (
+            std::slice::from_raw_parts(target, 12),
+            std::slice::from_raw_parts(seed, dof).to_vec(),
+        )
+    };
+    let boxes = boxes_from(boxes, n_boxes);
+    let pose = DAffine3::from_mat3_translation(
+        DMat3::from_cols(
+            DVec3::new(t[0], t[3], t[6]),
+            DVec3::new(t[1], t[4], t[7]),
+            DVec3::new(t[2], t[5], t[8]),
+        ),
+        DVec3::new(t[9], t[10], t[11]),
+    );
+    let arm = &p.arm;
+    let free =
+        |q: &[f64]| static_problem(arm, &boxes, q.to_vec(), q.to_vec()).static_clearance(q) > 0.0;
+    let mut state = rng_seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        // SplitMix64
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) as f64 / u64::MAX as f64
+    };
+    let mut found: Vec<Vec<f64>> = Vec::new();
+    let (mut best_pos, mut best_rot) = (f64::INFINITY, f64::INFINITY);
+    for k in 0..attempts.max(1) {
+        let start: Vec<f64> = if k == 0 {
+            seed.clone()
+        } else {
+            arm.joints
+                .iter()
+                .map(|j| j.lower + (j.upper - j.lower) * next())
+                .collect()
+        };
+        let (q, pos, rot) = if position_only != 0 {
+            match arm.solve_position_ik(pose.translation, &start, 200) {
+                Ok((q, e)) => (q, e, 0.0),
+                Err(_) => continue,
+            }
+        } else {
+            match arm.solve_pose_ik(pose, &start, 200) {
+                Ok(s) => (s.q, s.position_error_m, s.orientation_error_rad),
+                Err(_) => continue,
+            }
+        };
+        best_pos = best_pos.min(pos);
+        best_rot = best_rot.min(rot);
+        if pos <= position_tol_m && rot <= orientation_tol_rad && free(&q) {
+            found.push(q);
+            if found.len() >= 4 {
+                break;
+            }
+        }
+    }
+    let dist = |q: &[f64]| -> f64 { q.iter().zip(&seed).map(|(a, b)| (a - b).abs()).sum() };
+    let Some(q) = found.into_iter().min_by(|a, b| dist(a).total_cmp(&dist(b))) else {
+        write_err(
+            err,
+            err_len,
+            &format!(
+                "no collision-free IK solution in {attempts} attempts (closest: {:.2e} m, {:.2e} rad)",
+                best_pos, best_rot
+            ),
+        );
+        return -2;
+    };
+    // SAFETY: `out_q` holds `dof` numbers
+    unsafe { std::ptr::copy_nonoverlapping(q.as_ptr(), out_q, dof) };
+    0
+}
+
+fn boxes_from(boxes: *const f64, n_boxes: usize) -> Vec<Aabb> {
+    if n_boxes == 0 {
+        return vec![];
+    }
+    // SAFETY: the callers check `boxes` holds 6 * n_boxes numbers
+    unsafe { std::slice::from_raw_parts(boxes, 6 * n_boxes) }
+        .chunks(6)
+        .map(|b| Aabb {
+            min_m: DVec3::new(b[0], b[1], b[2]),
+            max_m: DVec3::new(b[3], b[4], b[5]),
+        })
+        .collect()
 }
 
 /// Frees the arrays of a trajectory [`rm_plan`] filled.
@@ -374,7 +494,67 @@ fn timed(
 
 #[cfg(test)]
 mod tests {
-    use super::timed;
+    use super::{rm_planner_dof, rm_planner_free, rm_planner_new, rm_pose_goal, timed};
+    use std::ffi::CString;
+
+    const ARM: &str = r#"<robot name="two">
+  <link name="base"/><link name="a"><collision><geometry><cylinder radius="0.02" length="0.3"/></geometry><origin xyz="0 0 0.15"/></collision></link>
+  <link name="b"><collision><geometry><cylinder radius="0.02" length="0.3"/></geometry><origin xyz="0 0 0.15"/></collision></link><link name="tip"/>
+  <joint name="j1" type="revolute"><parent link="base"/><child link="a"/><axis xyz="0 0 1"/><limit lower="-3" upper="3" velocity="1"/></joint>
+  <joint name="j2" type="revolute"><parent link="a"/><child link="b"/><origin xyz="0 0 0.3"/><axis xyz="0 1 0"/><limit lower="-2" upper="2" velocity="1"/></joint>
+  <joint name="t" type="fixed"><parent link="b"/><child link="tip"/><origin xyz="0 0 0.3"/></joint>
+</robot>"#;
+
+    #[test]
+    fn a_reachable_position_gives_a_goal_that_reaches_it() {
+        let (urdf, base, tip) = (
+            CString::new(ARM).unwrap(),
+            CString::new("base").unwrap(),
+            CString::new("tip").unwrap(),
+        );
+        let mut err = [0 as std::ffi::c_char; 256];
+        unsafe {
+            let p = rm_planner_new(
+                urdf.as_ptr(),
+                std::ptr::null(),
+                base.as_ptr(),
+                tip.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert!(!p.is_null());
+            assert_eq!(rm_planner_dof(p), 2);
+            // the tip at q = (0.5, 1.0)
+            let q = [0.5_f64, 1.0];
+            let tip_at = |q: &[f64]| {
+                let r = 0.3 * q[1].sin();
+                [r * q[0].cos(), r * q[0].sin(), 0.3 + 0.3 * q[1].cos()]
+            };
+            let x = tip_at(&q);
+            let mut target = [0.0; 12];
+            target[9..].copy_from_slice(&x);
+            let mut out = [0.0; 2];
+            let rc = rm_pose_goal(
+                p,
+                target.as_ptr(),
+                1,
+                [0.0, 0.0].as_ptr(),
+                std::ptr::null(),
+                0,
+                1e-4,
+                1e-3,
+                50,
+                7,
+                out.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert_eq!(rc, 0);
+            let y = tip_at(&out);
+            assert!((0..3).all(|k| (x[k] - y[k]).abs() < 1e-4), "{x:?} {y:?}");
+            rm_planner_free(p);
+        }
+    }
 
     #[test]
     fn stretches_go_rest_to_rest_within_the_limits_and_stay_on_the_path() {

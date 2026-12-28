@@ -39,6 +39,16 @@ int rm_plan(const RmPlanner* p, const double* start, const double* goal, const d
             double sample_dt_s, uint64_t seed, RmTrajectory* out, char* err, size_t err_len);
 void rm_trajectory_free(RmTrajectory* t);
 
+/* A goal configuration for a pose of the tip link in the base link's frame
+   (rotation row by row, then translation: 12 numbers; only target[9..12]
+   when position_only): IK from seed and from random configurations,
+   attempts in all, within the tolerances and collision-free; of the first
+   few, the nearest to seed, in out_q. 0 on success; -1 bad input, -2 none
+   found (err says how close it came). */
+int rm_pose_goal(const RmPlanner* p, const double* target, int position_only, const double* seed,
+                 const double* boxes, size_t n_boxes, double position_tol_m, double orientation_tol_rad,
+                 size_t attempts, uint64_t rng_seed, double* out_q, char* err, size_t err_len);
+
 #ifdef __cplusplus
 }
 #endif

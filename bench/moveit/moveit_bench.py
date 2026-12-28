@@ -44,6 +44,11 @@ DENSE_DT = 0.005
 # the check below is added.
 PIPELINE = os.environ.get("PIPELINE", "ompl")
 RM = PIPELINE == "robot_manipulation"
+# `POSE=1`: the goal is the pose of panda_hand at the query's goal
+# (moveit_py's pose goal: a position within 1 mm and an orientation within
+# 0.01 rad about each axis), not the joints; the planner chooses the joints
+# (OMPL samples them with MoveIt's IK, the plugin with this crate's).
+POSE = bool(os.environ.get("POSE"))
 
 
 def totg(trajectory):
@@ -199,7 +204,14 @@ def plan(path, out, planner_id="RRTConnectkConfigDefault", timeout_s=5.0):
             current = q["scene"]
             set_scene(psm, scenes[current])
         arm.set_start_state(robot_state=state(model, q["start"]))
-        arm.set_goal_state(robot_state=state(model, q["goal"]))
+        if POSE:
+            from geometry_msgs.msg import PoseStamped
+            target = PoseStamped()
+            target.header.frame_id = "panda_link0"
+            target.pose = state(model, q["goal"]).get_pose("panda_hand")
+            arm.set_goal_state(pose_stamped_msg=target, pose_link="panda_hand")
+        else:
+            arm.set_goal_state(robot_state=state(model, q["goal"]))
         t = time.perf_counter()
         r = arm.plan(single_plan_parameters=params)
         if r and DENSE and not RM:
@@ -216,9 +228,18 @@ def plan(path, out, planner_id="RRTConnectkConfigDefault", timeout_s=5.0):
             dur = r.trajectory.duration
             if DENSE and not RM and samples_collide(psm, model, wps, lambda q: colliding(psm, model, q)):
                 ok, wps, dur = False, None, None
+        pose_err = None
+        if POSE and wps:
+            import numpy as np
+            a = state(model, wps[-1]).get_global_link_transform("panda_hand")
+            b = state(model, q["goal"]).get_global_link_transform("panda_hand")
+            rot = a[:3, :3].T @ b[:3, :3]
+            angle = math.acos(max(-1.0, min(1.0, (np.trace(rot) - 1) / 2)))
+            pose_err = [float(np.linalg.norm(a[:3, 3] - b[:3, 3])), angle]
         results.append(
             {"index": i, "scene": current, "success": ok, "time_s": dt,
-             "moveit_planning_time_s": r.planning_time, "duration_s": dur, "waypoints": wps}
+             "moveit_planning_time_s": r.planning_time, "duration_s": dur, "waypoints": wps,
+             "pose_error": pose_err}
         )
     json.dump({"planner": "robot_manipulation" if RM else planner_id, "timeout_s": timeout_s, "results": results}, open(out, "w"))
     os._exit(0)  # skip rclcpp teardown, which can crash after the work is done

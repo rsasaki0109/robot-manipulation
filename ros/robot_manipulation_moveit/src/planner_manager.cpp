@@ -1,7 +1,8 @@
 // A MoveIt 2 planner plugin ("robot_manipulation/Planner") over
 // robot_manipulation's planner, through its C interface (capi/).
 //
-// Requests are joint-space goals for a group that is one serial chain.
+// Requests are joint-space goals, or a pose (or position) of a link fixed to
+// the tip, for a group that is one serial chain.
 // The world's boxes (and the bounding box of any other shape) are the
 // obstacles; the trajectory comes back time-parameterized on the path the
 // planner checked continuously (rest to rest along each straight stretch,
@@ -25,6 +26,9 @@
 #include <moveit/planning_interface/planning_interface.hpp>
 #include <moveit/robot_state/conversions.hpp>
 #include <moveit/robot_trajectory/robot_trajectory.hpp>
+#include <tf2_eigen/tf2_eigen.hpp>
+
+#include <algorithm>
 #include <rclcpp/rclcpp.hpp>
 
 namespace robot_manipulation_moveit
@@ -37,6 +41,7 @@ struct Arm
 {
   RmPlanner* planner = nullptr;
   std::string base;
+  std::string tip;
   std::vector<std::string> joints;  // the planner's order
   ~Arm()
   {
@@ -88,6 +93,15 @@ public:
     std::map<std::string, double> goal;
     for (const auto& c : req.goal_constraints[0].joint_constraints)
       goal[c.joint_name] = c.position;
+    // the world's shapes, as boxes in the base link's frame
+    const Eigen::Isometry3d to_base = start.getGlobalLinkTransform(arm_->base).inverse();
+    const std::vector<double> boxes = sceneBoxes(*scene, to_base);
+    if (goal.empty() && !poseGoal(req.goal_constraints[0], start, to_base, boxes, goal))
+    {
+      res.planning_time = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      res.error_code = moveit::core::MoveItErrorCode::GOAL_IN_COLLISION;
+      return;
+    }
     const double vs = req.max_velocity_scaling_factor > 0.0 && req.max_velocity_scaling_factor <= 1.0 ?
                           req.max_velocity_scaling_factor :
                           1.0;
@@ -110,38 +124,6 @@ public:
       // as MoveIt's time parameterization: 1 rad/s, 1 rad/s² where unset
       vel[i] = vs * (b.velocity_bounded_ ? b.max_velocity_ : 1.0);
       acc[i] = as * (b.acceleration_bounded_ ? b.max_acceleration_ : 1.0);
-    }
-
-    // the world's shapes, as boxes in the base link's frame
-    const Eigen::Isometry3d to_base = start.getGlobalLinkTransform(arm_->base).inverse();
-    std::vector<double> boxes;
-    for (const auto& id : scene->getWorld()->getObjectIds())
-    {
-      const auto obj = scene->getWorld()->getObject(id);
-      for (size_t k = 0; k < obj->shapes_.size(); ++k)
-      {
-        const auto& shape = obj->shapes_[k];
-        const Eigen::Isometry3d pose = to_base * obj->global_shape_poses_[k];
-        Eigen::Vector3d half;
-        if (shape->type == shapes::BOX)
-        {
-          const auto* b = static_cast<const shapes::Box*>(shape.get());
-          half = Eigen::Vector3d(b->size[0], b->size[1], b->size[2]) / 2.0;
-        }
-        else
-        {
-          const Eigen::Vector3d ext = shapes::computeShapeExtents(shape.get());
-          half = ext / 2.0;
-          RCLCPP_WARN_ONCE(LOGGER, "Shapes other than boxes are checked as their bounding boxes");
-        }
-        // the axis-aligned box around the (possibly turned) box
-        const Eigen::Vector3d r = pose.linear().cwiseAbs() * half;
-        const Eigen::Vector3d c = pose.translation();
-        for (int a = 0; a < 3; ++a)
-          boxes.push_back(c[a] - r[a]);
-        for (int a = 0; a < 3; ++a)
-          boxes.push_back(c[a] + r[a]);
-      }
     }
 
     RmTrajectory tr{};
@@ -176,6 +158,129 @@ public:
     rm_trajectory_free(&tr);
     res.trajectory = traj;
     res.error_code = moveit::core::MoveItErrorCode::SUCCESS;
+  }
+
+  // The scene's shapes as axis-aligned boxes in the base link's frame.
+  static std::vector<double> sceneBoxes(const planning_scene::PlanningScene& scene, const Eigen::Isometry3d& to_base)
+  {
+    std::vector<double> boxes;
+    for (const auto& id : scene.getWorld()->getObjectIds())
+    {
+      const auto obj = scene.getWorld()->getObject(id);
+      for (size_t k = 0; k < obj->shapes_.size(); ++k)
+      {
+        const auto& shape = obj->shapes_[k];
+        const Eigen::Isometry3d pose = to_base * obj->global_shape_poses_[k];
+        Eigen::Vector3d half;
+        if (shape->type == shapes::BOX)
+        {
+          const auto* b = static_cast<const shapes::Box*>(shape.get());
+          half = Eigen::Vector3d(b->size[0], b->size[1], b->size[2]) / 2.0;
+        }
+        else
+        {
+          half = shapes::computeShapeExtents(shape.get()) / 2.0;
+          RCLCPP_WARN_ONCE(LOGGER, "Shapes other than boxes are checked as their bounding boxes");
+        }
+        // the axis-aligned box around the (possibly turned) box
+        const Eigen::Vector3d r = pose.linear().cwiseAbs() * half;
+        const Eigen::Vector3d c = pose.translation();
+        for (int a = 0; a < 3; ++a)
+          boxes.push_back(c[a] - r[a]);
+        for (int a = 0; a < 3; ++a)
+          boxes.push_back(c[a] + r[a]);
+      }
+    }
+    return boxes;
+  }
+
+  // A joint goal for a pose goal (a position constraint, with or without an
+  // orientation constraint, on a link fixed to the chain's tip): the
+  // planner's IK, collision-free, nearest the start.
+  bool poseGoal(const moveit_msgs::msg::Constraints& c, const moveit::core::RobotState& start,
+                const Eigen::Isometry3d& to_base, const std::vector<double>& boxes, std::map<std::string, double>& goal)
+  {
+    if (c.position_constraints.empty())
+    {
+      RCLCPP_ERROR(LOGGER, "Goals are joint constraints, or a position constraint (and an orientation one)");
+      return false;
+    }
+    const auto& pc = c.position_constraints[0];
+    const auto& model = start.getRobotModel();
+    const auto* link = model->getLinkModel(pc.link_name);
+    const auto* tip = model->getLinkModel(arm_->tip);
+    if (!link || moveit::core::RobotModel::getRigidlyConnectedParentLinkModel(link) !=
+                     moveit::core::RobotModel::getRigidlyConnectedParentLinkModel(tip))
+    {
+      RCLCPP_ERROR(LOGGER, "%s is not fixed to the tip link %s", pc.link_name.c_str(), arm_->tip.c_str());
+      return false;
+    }
+    if (pc.constraint_region.primitive_poses.empty())
+      return false;
+    // the region's centre and size, in the planning frame
+    const Eigen::Isometry3d frame = getPlanningScene()->getFrameTransform(pc.header.frame_id);
+    Eigen::Isometry3d centre;
+    tf2::fromMsg(pc.constraint_region.primitive_poses[0], centre);
+    const Eigen::Vector3d p = (frame * centre).translation();
+    double tol = 1e-4;
+    if (!pc.constraint_region.primitives.empty())
+    {
+      const auto& prim = pc.constraint_region.primitives[0];
+      if (!prim.dimensions.empty())
+      {
+        tol = prim.type == shape_msgs::msg::SolidPrimitive::SPHERE ?
+                  prim.dimensions[0] :
+                  0.5 * *std::min_element(prim.dimensions.begin(), prim.dimensions.end());
+      }
+    }
+    Eigen::Quaterniond rot = Eigen::Quaterniond::Identity();
+    double rot_tol = 1e9;
+    const bool position_only = c.orientation_constraints.empty();
+    if (!position_only)
+    {
+      const auto& oc = c.orientation_constraints[0];
+      Eigen::Quaterniond o;
+      tf2::fromMsg(oc.orientation, o);
+      rot = Eigen::Quaterniond(getPlanningScene()->getFrameTransform(oc.header.frame_id).linear()) * o.normalized();
+      rot_tol = std::min({ oc.absolute_x_axis_tolerance, oc.absolute_y_axis_tolerance, oc.absolute_z_axis_tolerance });
+    }
+    // the link's pose to the tip's (they are fixed to each other)
+    const Eigen::Isometry3d link_to_tip =
+        start.getGlobalLinkTransform(link).inverse() * start.getGlobalLinkTransform(tip);
+    Eigen::Isometry3d link_goal = Eigen::Isometry3d::Identity();
+    link_goal.linear() = rot.toRotationMatrix();
+    // the constrained point is target_point_offset in the link's frame
+    const Eigen::Vector3d offset(pc.target_point_offset.x, pc.target_point_offset.y, pc.target_point_offset.z);
+    link_goal.translation() = p - link_goal.linear() * offset;
+    if (position_only)
+    {
+      // the tip's position only: the link's origin, with the tip's offset
+      // from it as at the start (exact where they share an origin)
+      link_goal.linear() = start.getGlobalLinkTransform(link).linear();
+      link_goal.translation() = p - link_goal.linear() * offset;
+    }
+    const Eigen::Isometry3d tip_goal = to_base * link_goal * link_to_tip;
+    double target[12];
+    for (int r = 0; r < 3; ++r)
+      for (int k = 0; k < 3; ++k)
+        target[r * 3 + k] = tip_goal.linear()(r, k);
+    for (int k = 0; k < 3; ++k)
+      target[9 + k] = tip_goal.translation()[k];
+    const size_t dof = arm_->joints.size();
+    std::vector<double> seed(dof), q(dof);
+    for (size_t i = 0; i < dof; ++i)
+      seed[i] = start.getVariablePosition(arm_->joints[i]);
+    char err[512] = { 0 };
+    const int rc = rm_pose_goal(arm_->planner, target, position_only ? 1 : 0, seed.data(), boxes.data(),
+                                boxes.size() / 6, tol, rot_tol, 200, seed_, q.data(), err, sizeof(err));
+    if (rc != 0)
+    {
+      RCLCPP_WARN(LOGGER, "%s", err);
+      return false;
+    }
+    for (size_t i = 0; i < dof; ++i)
+      goal[arm_->joints[i]] = q[i];
+    return true;
   }
 
   void solve(planning_interface::MotionPlanDetailedResponse& res) override
@@ -242,6 +347,7 @@ public:
         continue;
       }
       arm->base = base;
+      arm->tip = tip;
       for (size_t i = 0; i < rm_planner_dof(arm->planner); ++i)
         arm->joints.push_back(rm_planner_joint_name(arm->planner, i));
       RCLCPP_INFO(LOGGER, "Group %s: %s to %s, %zu joints", g.name_.c_str(), base.c_str(), tip.c_str(),
@@ -282,7 +388,8 @@ public:
   bool canServiceRequest(const planning_interface::MotionPlanRequest& req) const override
   {
     return arms_.count(req.group_name) > 0 && !req.goal_constraints.empty() &&
-           !req.goal_constraints[0].joint_constraints.empty();
+           (!req.goal_constraints[0].joint_constraints.empty() ||
+            !req.goal_constraints[0].position_constraints.empty());
   }
 
 private:

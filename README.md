@@ -88,7 +88,7 @@ and every table are in [Against MoveIt 2](#against-moveit-2).
 | The fix is a finer `longest_valid_segment_fraction`, which costs time in proportion and still leaves about one path in a hundred (the corners its time parameterization rounds off) | No knob to set. Against MoveIt at 1/5 and 1/10 of its default spacing this crate is 55–170× quicker on the Panda's thin obstacles, 15–40× on the SO-101's shelves and 120–250× on the X2's | Panda, SO-101, X2 |
 | Median 7–37 ms per plan; misses 3–5% of the Panda's queries (`ValidateSolution` rejects its own trajectory) | Median 0.8–4.3 ms; solves every Panda query, and all but one of the SO-101's and X2's 1000 | Panda, SO-101, X2 |
 | `PLANNING_FAILED`, with no reason | `MotionProblem::diagnose`: which link hits which box or link, how deep, where along the straight path | Panda |
-| Switching planners means rewriting the code around them | A MoveIt planner plugin: keep MoveIt and its configuration, name the pipeline `robot_manipulation`. Through MoveIt's own pipeline and its own check: every query solved, none colliding, median 1.1–1.5 ms against OMPL's 8.6–11.9 ms | Panda |
+| Switching planners means rewriting the code around them | A MoveIt planner plugin: keep MoveIt and its configuration, name the pipeline `robot_manipulation`. Through MoveIt's own pipeline and its own check: every query solved, none colliding, median 1.1–1.5 ms against OMPL's 8.6–11.9 ms (1.3–1.7 ms against 23–25 ms for pose goals) | Panda |
 | ROS 2, a Setup Assistant package (41 files for the Panda), colcon, launch files | A URDF: the arm, its meshes and its self-collision pairs are read from it, in Rust or in [a browser](https://rsasaki0109.github.io/robot-manipulation/urdf.html) | Panda, SO-101, X2, G1 |
 
 The two collision models agree: on 3000 random Panda configurations
@@ -828,7 +828,8 @@ limits only here, velocity and acceleration in MoveIt). Setup and caveats:
 (`robot_manipulation/Planner`, C++ over this crate through a C
 interface). It replaces OMPL in MoveIt's planning pipeline, and nothing
 else changes: MoveIt's request adapters run before it and its
-`ValidateSolution` checks the result. It takes joint-space goals and the
+`ValidateSolution` checks the result. It takes joint-space goals or a
+pose of the hand (turned into joints by this crate's IK), and the
 planning scene's boxes. The trajectory is timed by the plugin on the path
 it checked: from rest to rest along each straight stretch, within the
 joints' velocity and acceleration limits. It is sampled every 0.1 s and at
@@ -860,6 +861,25 @@ straight path is free they are the same to the hundredth of a second;
 around obstacles they stop at each corner, where TOTG blends, so they can
 take longer. In 15 queries tried, the ones around an obstacle took 1.4–1.8×
 TOTG's time.
+
+The same queries with the goal given as the pose of `panda_hand` instead
+of the joints (`POSE=1`: moveit_py's pose goal, within 1 mm and 0.01 rad
+about each axis). The planner chooses the goal's joints: OMPL samples
+them with MoveIt's IK, and the plugin uses this crate's. Two runs each:
+
+| pose goals | pipeline | solved | median | p95 | collision-free paths | trajectory (median) |
+|---|---|---|---|---|---|---|
+| first (300) | robot_manipulation | 300, 300 | 1.3–1.7 ms | 6.7–7.2 ms | 300, 300 | 2.03 s |
+| first (300) | OMPL | 288, 285 | 23–24 ms | 48–57 ms | 278, 277 | 2.28–2.32 s |
+| thin (200) | robot_manipulation | 200, 200 | 1.4 ms | 5.3–5.5 ms | 200, 200 | 2.00 s |
+| thin (200) | OMPL | 196, 194 | 24–25 ms | 45–48 ms | 192, 190 | 2.28–2.29 s |
+| thin shelves (100) | robot_manipulation | 100, 100 | 1.4–1.6 ms | 6.2–7.4 ms | 100, 100 | 2.00 s |
+| thin shelves (100) | OMPL | 94, 98 | 23 ms | 39–47 ms | 89, 89 | 2.25–2.41 s |
+
+The plugin's goals end within 0.9 mm and 0.01 rad of the pose, and most
+exactly on it. Its IK starts from the current joints, so it finds the
+goal nearest the start, and its trajectories are about 12% shorter in
+time.
 
 ### Thin obstacles: MoveIt's speed–safety knob, not needed here
 
