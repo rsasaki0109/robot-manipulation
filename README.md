@@ -672,26 +672,43 @@ Queries sampled free in this crate's model (300, all free for MoveIt):
 | | solved | median | p95 | median path | collision-free paths |
 |---|---|---|---|---|---|
 | robot_manipulation | 300/300 ×3 | 1.1–1.4 ms | 9–14 ms | 5.26–5.28 rad | 300/300 ×3 |
-| MoveIt 2 | 283–289/300 | 11.6–12.0 ms (own `planning_time` 7.2–7.6 ms) | 26–28 ms | 5.22–5.28 rad | 273–277 |
+| MoveIt 2 | 286–292/300 | 9.6–11.9 ms (own `planning_time` 4.5–5.6 ms) | 28–30 ms | 5.23–5.28 rad | 278–284 |
 
 Queries sampled free in MoveIt's model (300):
 
 | | solved | median | p95 | median path | collision-free paths |
 |---|---|---|---|---|---|
 | robot_manipulation | 300/300 ×3 | 1.1 ms | 8–10 ms | 5.29–5.30 rad | 300/300 ×3 |
-| MoveIt 2 | 284–292/300 | 12.1–13.2 ms (own `planning_time` 7.2–7.8 ms) | 27–31 ms | 5.33–5.37 rad | 279–284 |
+| MoveIt 2 | 288–292/300 | 10.4–10.8 ms (own `planning_time` 4.8–5.4 ms) | 25–29 ms | 5.34–5.39 rad | 278 ×3 |
 
 So this crate solves every query with a collision-free path, MoveIt
-misses 2–6% and returns a colliding path for a further 3%, and the
+misses 3–5% and returns a colliding path for a further 2–5%, and the
 median is about 10× quicker (most queries need only the straight joint
 path, which this crate checks, retimes and certifies in about 1 ms). The
 p95, set by the queries that need a search, is about a third of MoveIt's
-(8–14 ms against 26–31 ms).
+(8–14 ms against 25–30 ms).
 
 MoveIt's failures are trajectories its own `ValidateSolution` rejected, and
 its colliding paths are ones that check passed: both come from collisions
 between the discretely checked states of OMPL and the time-parameterized
-trajectory. Every path this crate returned was free in MoveIt's own check,
+trajectory.
+
+How MoveIt's trajectories are checked here: its pipeline ends with a time
+parameterization (TOTG) that rounds the path's corners (up to 0.1 rad off
+the path OMPL checked) and samples the result every 0.1 s, then checks
+those samples (`ValidateSolution`). Straight lines between 0.1 s samples
+are not the trajectory: on a fast arm they cut its curves, and they can
+both report collisions it does not have and miss ones it has. So
+`moveit_bench.py` and `urdf_bench.py` run the same parameterization (MoveIt's
+defaults) themselves after planning, timed with it, and keep its samples
+every 5 ms; the 0.1 s samples among them are checked as `ValidateSolution`
+checks them (a collision fails the plan), and the 5 ms samples are what
+is validated. (MoveIt's `planning_time` above leaves the parameterization
+out.) Earlier versions of this README validated straight lines between
+MoveIt's 0.1 s samples: on the Panda that changed MoveIt's counts by a
+few queries either way; on the SO-101, whose joints turn 10 rad/s, it
+had counted collisions the trajectory does not have (below, "Against
+MoveIt on these URDFs"). `SPARSE=1` keeps MoveIt's own output. Every path this crate returned was free in MoveIt's own check,
 because edges and retimed paths are checked continuously, not at samples.
 
 The queries the straight joint path cannot solve are where the planners
@@ -700,7 +717,7 @@ differ (74 of the first set):
 | straight path blocked | solved | median | p95 | median path | collision-free paths |
 |---|---|---|---|---|---|
 | robot_manipulation | 74/74 ×3 | 6.3–10 ms | 17–26 ms | 6.53–6.72 rad | 74/74 ×3 |
-| MoveIt 2 | 57–63/74 | 19–22 ms | 36–38 ms | 6.77–7.09 rad | 47–51 |
+| MoveIt 2 | 60–66/74 | 18–21 ms | 34–40 ms | 6.72–7.04 rad | 52–58 |
 
 MoveIt's times and lengths are over the queries it solved, which leaves
 out the hardest. The paths are short because shortcuts run between
