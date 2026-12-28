@@ -337,16 +337,28 @@ impl SerialChain {
     ) -> Result<Self, UrdfError> {
         let xml = std::fs::read_to_string(path)
             .map_err(|e| UrdfError::Malformed(format!("{}: {e}", path.display())))?;
+        let dir = path.parent().unwrap_or(std::path::Path::new("."));
+        Self::from_urdf_beside(&xml, ends, dir)
+    }
+
+    /// [`Self::from_urdf_file`] for a URDF given as text (a
+    /// `robot_description`), its meshes found as if the file were in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_urdf`].
+    pub fn from_urdf_beside(
+        xml: &str,
+        ends: Option<(&str, &str)>,
+        dir: &std::path::Path,
+    ) -> Result<Self, UrdfError> {
         let (base, tip) = match ends {
             Some((b, t)) => (b.to_owned(), t.to_owned()),
-            None => Self::urdf_arm_ends(&xml)?,
+            None => Self::urdf_arm_ends(xml)?,
         };
-        let dir = path
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .to_path_buf();
+        let dir = dir.to_path_buf();
         let load = move |file: &str| resolve_mesh(&dir, file).and_then(|p| std::fs::read(p).ok());
-        Self::from_urdf_with_meshes(&xml, &base, &tip, &load)
+        Self::from_urdf_with_meshes(xml, &base, &tip, &load)
     }
 
     /// The arm a URDF most likely describes, without naming its links:

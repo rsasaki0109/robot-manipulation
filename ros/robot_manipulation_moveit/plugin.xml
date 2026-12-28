@@ -1,0 +1,5 @@
+<library path="robot_manipulation_moveit">
+  <class name="robot_manipulation/Planner" type="robot_manipulation_moveit::PlannerManager" base_class_type="planning_interface::PlannerManager">
+    <description>robot_manipulation's planner: every edge checked continuously, the trajectory timed on the checked path.</description>
+  </class>
+</library>

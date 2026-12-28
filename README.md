@@ -88,6 +88,7 @@ and every table are in [Against MoveIt 2](#against-moveit-2).
 | The fix is a finer `longest_valid_segment_fraction`, which costs time in proportion and still leaves about one path in a hundred (the corners its time parameterization rounds off) | No knob to set. Against MoveIt at 1/5 and 1/10 of its default spacing this crate is 55–170× quicker on the Panda's thin obstacles, 15–40× on the SO-101's shelves and 120–250× on the X2's | Panda, SO-101, X2 |
 | Median 7–37 ms per plan; misses 3–5% of the Panda's queries (`ValidateSolution` rejects its own trajectory) | Median 0.8–4.3 ms; solves every Panda query, and all but one of the SO-101's and X2's 1000 | Panda, SO-101, X2 |
 | `PLANNING_FAILED`, with no reason | `MotionProblem::diagnose`: which link hits which box or link, how deep, where along the straight path | Panda |
+| Switching planners means rewriting the code around them | A MoveIt planner plugin: keep MoveIt and its configuration, name the pipeline `robot_manipulation`. Through MoveIt's own pipeline and its own check: every query solved, none colliding, median 1.1–1.5 ms against OMPL's 8.6–11.9 ms | Panda |
 | ROS 2, a Setup Assistant package (41 files for the Panda), colcon, launch files | A URDF: the arm, its meshes and its self-collision pairs are read from it, in Rust or in [a browser](https://rsasaki0109.github.io/robot-manipulation/urdf.html) | Panda, SO-101, X2, G1 |
 
 The two collision models agree: on 3000 random Panda configurations
@@ -820,6 +821,45 @@ half of MoveIt's and a p95 about half (17–26 ms against 34–40 ms), from
 one machine. Durations are not compared (velocity
 limits only here, velocity and acceleration in MoveIt). Setup and caveats:
 `bench/moveit/README.md`.
+
+### Inside MoveIt 2: the planner as a plugin
+
+`ros/robot_manipulation_moveit` is a MoveIt 2 planner plugin
+(`robot_manipulation/Planner`, C++ over this crate through a C
+interface). It replaces OMPL in MoveIt's planning pipeline, and nothing
+else changes: MoveIt's request adapters run before it and its
+`ValidateSolution` checks the result. It takes joint-space goals and the
+planning scene's boxes. The trajectory is timed by the plugin on the path
+it checked: from rest to rest along each straight stretch, within the
+joints' velocity and acceleration limits. It is sampled every 0.1 s and at
+each corner, so the straight motion between two samples is the checked
+path. MoveIt's time parameterization is left out, because it would round
+those corners off the checked path. Build and setup are in
+[its README](ros/robot_manipulation_moveit/README.md).
+
+The same queries as above, planned through `moveit_py` with
+`PIPELINE=robot_manipulation` (`moveit_bench.py`), against the OMPL
+pipeline (three runs, from the tables above). Times are of the whole
+`plan()` call, MoveIt's adapters and its check included. Every path was
+then checked with MoveIt's mesh checker, at 0.002 rad for the thin
+scenes. Two runs each:
+
+| set | pipeline | solved | median | p95 | collision-free paths | trajectory (median) |
+|---|---|---|---|---|---|---|
+| first (300) | robot_manipulation | 300, 300 | 1.1–1.2 ms | 7.5–7.6 ms | 300, 300 | 2.35 s |
+| first (300) | OMPL | 286–292 | 9.6–11.9 ms | 28–30 ms | 278–284 | 2.32–2.34 s |
+| MoveIt-free (300) | robot_manipulation | 300, 300 | 1.4 ms | 7.7–8.3 ms | 300, 300 | 2.41 s |
+| MoveIt-free (300) | OMPL | 288–292 | 10.5–10.8 ms | 26–29 ms | 278 ×3 | 2.40 s |
+| thin (200) | robot_manipulation | 200, 200 | 1.2–1.4 ms | 4.8–6.2 ms | 200, 200 | 2.31 s |
+| thin (200) | OMPL | 195–197 | 8.6–10.2 ms | 23–28 ms | 189–192 | 2.27 s |
+| thin shelves (100) | robot_manipulation | 100, 100 | 1.5 ms | 6.1–6.6 ms | 100, 100 | 2.41 s |
+| thin shelves (100) | OMPL | 94–95 | 9.7–11.4 ms | 27 ms | 89–93 | 2.37–2.41 s |
+
+The trajectories take about as long as OMPL's after TOTG. Where the
+straight path is free they are the same to the hundredth of a second;
+around obstacles they stop at each corner, where TOTG blends, so they can
+take longer. In 15 queries tried, the ones around an obstacle took 1.4–1.8×
+TOTG's time.
 
 ### Thin obstacles: MoveIt's speed–safety knob, not needed here
 
