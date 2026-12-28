@@ -638,7 +638,9 @@ Dependencies: `robot_foresight`, `glam`, `serde`, `roxmltree`.
 ![Median planning time against the share of queries answered with a collision-free path, for robot_manipulation, MoveIt 2 and plainmp](docs/planner_comparison.svg)
 
 Each dot is one run of one query set (details below and in "Against
-plainmp"); up and left is better. A query counts when the planner
+plainmp"); up and left is better. The same picture on two other arms
+loaded from their URDFs, the SO-101 and the AgiBot X2, is in "Against
+MoveIt on these URDFs". A query counts when the planner
 returned a path that MoveIt's own collision checker finds free; plainmp's
 share includes the queries it does not attempt because their start or
 goal collides in its sphere model. Drawn by `bench/plot_comparison.py`.
@@ -964,6 +966,8 @@ picks a leg). And MoveIt is much more than a planner (perception,
 controllers, execution); this compares only what it takes to plan.
 
 #### Against MoveIt on these URDFs
+
+![Median planning time against the share of queries answered with a collision-free path on the SO-101 and the AgiBot X2, for robot_manipulation and MoveIt 2](docs/urdf_comparison.svg)
 
 The Panda benchmark's method on two of the URDFs above
 (`examples/urdf_bench.rs`, `bench/moveit/urdf_bench.py`): 100 random
