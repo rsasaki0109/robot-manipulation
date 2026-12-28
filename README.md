@@ -67,6 +67,27 @@ plans against the person's forecast instead:
   parameters and deterministic train/test benchmark suites, for an AI agent
   to tune (see [Tuning with an agent](#tuning-with-an-agent)).
 
+## MoveIt 2's pains, measured
+
+Each claim below is measured against MoveIt 2 (ROS 2 Jazzy, OMPL
+RRT-Connect, its default configuration) on the same queries, with every
+path checked by MoveIt's own collision checker on the meshes. The method
+and every table are in [Against MoveIt 2](#against-moveit-2).
+
+| MoveIt 2 | here | measured on |
+|---|---|---|
+| Returns paths through thin obstacles: OMPL checks an edge at samples, so a link can step over a board between two: 2–5% of the Panda's paths, 15–19% on the SO-101's shelves | None, on every query of every set: each edge is checked continuously (clearance against how far the arm can sweep) | Panda, SO-101, X2 |
+| The fix is a finer `longest_valid_segment_fraction`, which costs time in proportion and still leaves about one path in a hundred (the corners its time parameterization rounds off) | No knob to set. Against MoveIt at 1/5 and 1/10 of its default spacing this crate is 55–170× quicker on the Panda's thin obstacles, 15–40× on the SO-101's shelves and 120–250× on the X2's | Panda, SO-101, X2 |
+| Median 7–37 ms per plan; misses 3–5% of the Panda's queries (`ValidateSolution` rejects its own trajectory) | Median 0.8–4.3 ms; solves every Panda query, and all but one of the SO-101's and X2's 1000 | Panda, SO-101, X2 |
+| `PLANNING_FAILED`, with no reason | `MotionProblem::diagnose`: which link hits which box or link, how deep, where along the straight path | Panda |
+| ROS 2, a Setup Assistant package (41 files for the Panda), colcon, launch files | A URDF: the arm, its meshes and its self-collision pairs are read from it, in Rust or in [a browser](https://rsasaki0109.github.io/robot-manipulation/urdf.html) | Panda, SO-101, X2, G1 |
+
+The two collision models agree: on 3000 random Panda configurations
+the two checkers give the same verdict on every one. Where this crate
+loses: [plainmp](#against-plainmp) plans 6–14× quicker by the median
+(with a sphere model that disagrees with MoveIt's on 13% of states), and the
+[limits](#limits) list what is not modelled.
+
 ## Try it in your browser
 
 **[rsasaki0109.github.io/robot-manipulation](https://rsasaki0109.github.io/robot-manipulation/)**:
@@ -1107,7 +1128,7 @@ MoveIt can be made to check finer, as in "Thin obstacles" (`LVSF` in
 | X2 | MoveIt 2, 0.0005 | 100, 100 | 427 ms | 701–774 ms | 0, 0 |
 
 Where its paths stop going through the boards (a fifth of the default
-spacing or finer), MoveIt is 15–35× slower than this crate on the
+spacing or finer), MoveIt is 15–40× slower than this crate on the
 SO-101 and 120–250× on the X2, and one path in a hundred can still go
 through (the corners the time parameterization rounds off, as on the
 Panda).
