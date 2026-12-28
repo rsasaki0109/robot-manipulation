@@ -652,8 +652,8 @@ returned path with MoveIt's own collision checker on the Panda's meshes
 (waypoints interpolated at 0.01 rad). One machine, single-threaded.
 The same comparison on URDFs read as they are, the SO-101 and AgiBot's
 X2 Ultra arm, is in "Against MoveIt on these URDFs" below: medians of
-1.2–1.6 ms against MoveIt's 6–29 ms, every path collision-free against
-93–99% of MoveIt's; on queries sampled free in MoveIt's model it solves
+1.2–1.6 ms against MoveIt's 7–37 ms, every path collision-free against
+95–100% of MoveIt's; on queries sampled free in MoveIt's model it solves
 99% (SO-101) and all (X2) of them.
 
 The collision models agree: on 3000 random configurations (1000 per scene)
@@ -672,26 +672,43 @@ Queries sampled free in this crate's model (300, all free for MoveIt):
 | | solved | median | p95 | median path | collision-free paths |
 |---|---|---|---|---|---|
 | robot_manipulation | 300/300 ×3 | 1.1–1.4 ms | 9–14 ms | 5.26–5.28 rad | 300/300 ×3 |
-| MoveIt 2 | 283–289/300 | 11.6–12.0 ms (own `planning_time` 7.2–7.6 ms) | 26–28 ms | 5.22–5.28 rad | 273–277 |
+| MoveIt 2 | 286–292/300 | 9.6–11.9 ms (own `planning_time` 4.5–5.6 ms) | 28–30 ms | 5.23–5.28 rad | 278–284 |
 
 Queries sampled free in MoveIt's model (300):
 
 | | solved | median | p95 | median path | collision-free paths |
 |---|---|---|---|---|---|
 | robot_manipulation | 300/300 ×3 | 1.1 ms | 8–10 ms | 5.29–5.30 rad | 300/300 ×3 |
-| MoveIt 2 | 284–292/300 | 12.1–13.2 ms (own `planning_time` 7.2–7.8 ms) | 27–31 ms | 5.33–5.37 rad | 279–284 |
+| MoveIt 2 | 288–292/300 | 10.4–10.8 ms (own `planning_time` 4.8–5.4 ms) | 25–29 ms | 5.34–5.39 rad | 278 ×3 |
 
 So this crate solves every query with a collision-free path, MoveIt
-misses 2–6% and returns a colliding path for a further 3%, and the
+misses 3–5% and returns a colliding path for a further 2–5%, and the
 median is about 10× quicker (most queries need only the straight joint
 path, which this crate checks, retimes and certifies in about 1 ms). The
 p95, set by the queries that need a search, is about a third of MoveIt's
-(8–14 ms against 26–31 ms).
+(8–14 ms against 25–30 ms).
 
 MoveIt's failures are trajectories its own `ValidateSolution` rejected, and
 its colliding paths are ones that check passed: both come from collisions
 between the discretely checked states of OMPL and the time-parameterized
-trajectory. Every path this crate returned was free in MoveIt's own check,
+trajectory.
+
+How MoveIt's trajectories are checked here: its pipeline ends with a time
+parameterization (TOTG) that rounds the path's corners (up to 0.1 rad off
+the path OMPL checked) and samples the result every 0.1 s, then checks
+those samples (`ValidateSolution`). Straight lines between 0.1 s samples
+are not the trajectory: on a fast arm they cut its curves, and they can
+both report collisions it does not have and miss ones it has. So
+`moveit_bench.py` and `urdf_bench.py` run the same parameterization (MoveIt's
+defaults) themselves after planning, timed with it, and keep its samples
+every 5 ms; the 0.1 s samples among them are checked as `ValidateSolution`
+checks them (a collision fails the plan), and the 5 ms samples are what
+is validated. (MoveIt's `planning_time` above leaves the parameterization
+out.) Earlier versions of this README validated straight lines between
+MoveIt's 0.1 s samples: on the Panda that changed MoveIt's counts by a
+few queries either way; on the SO-101, whose joints turn 10 rad/s, it
+had counted collisions the trajectory does not have (below, "Against
+MoveIt on these URDFs"). `SPARSE=1` keeps MoveIt's own output. Every path this crate returned was free in MoveIt's own check,
 because edges and retimed paths are checked continuously, not at samples.
 
 The queries the straight joint path cannot solve are where the planners
@@ -700,7 +717,7 @@ differ (74 of the first set):
 | straight path blocked | solved | median | p95 | median path | collision-free paths |
 |---|---|---|---|---|---|
 | robot_manipulation | 74/74 ×3 | 6.3–10 ms | 17–26 ms | 6.53–6.72 rad | 74/74 ×3 |
-| MoveIt 2 | 57–63/74 | 19–22 ms | 36–38 ms | 6.77–7.09 rad | 47–51 |
+| MoveIt 2 | 60–66/74 | 18–21 ms | 34–40 ms | 6.72–7.04 rad | 52–58 |
 
 MoveIt's times and lengths are over the queries it solved, which leaves
 out the hardest. The paths are short because shortcuts run between
@@ -770,7 +787,7 @@ of an edge first, and an edge that is clear has to be checked whole
 either way. Blocked-query medians were 6.8–9.7 ms against 6.3–6.5 ms.
 
 On the blocked queries: about 3 % shorter paths, a median a third to a
-half of MoveIt's and a p95 about half (17–26 ms against 36–38 ms), from
+half of MoveIt's and a p95 about half (17–26 ms against 34–40 ms), from
 one machine. Durations are not compared (velocity
 limits only here, velocity and acceleration in MoveIt). Setup and caveats:
 `bench/moveit/README.md`.
@@ -779,9 +796,9 @@ limits only here, velocity and acceleration in MoveIt). Setup and caveats:
 
 ![MoveIt 2's own path for a thin-panel query, replayed in the page: the gripper cuts a 6 mm panel; this crate's path for the same query goes over it; then a goal inside a post, with the links that touch it named and the post lit red](docs/moveit.gif)
 
-MoveIt 2's own path for one of the queries below, replayed in the browser
-demo and checked there frame by frame: the gripper cuts the 6 mm panel by
-1.4 cm. This crate's path for the same query goes over it. Then a goal
+MoveIt 2's own trajectory for one of the queries below (its time
+parameterization sampled every 5 ms), replayed in the browser demo and
+checked there frame by frame: the hand cuts the 6 mm panel by 0.9 cm. This crate's path for the same query goes over it. Then a goal
 inside the post, explained (next section). Captured by `tools/moveit`
 ([MP4](docs/moveit.mp4)).
 
@@ -802,15 +819,16 @@ runs of each (this crate with three seeds; MoveIt with `LVSF` set in
 | thin scenes (200) | solved | median | p95 | colliding paths |
 |---|---|---|---|---|
 | robot_manipulation | 200/200 ×3 | 1.1–1.6 ms | 6–9 ms | 0 ×3 |
-| MoveIt 2, default 0.005 | 195–199 | 9.7–11.2 ms | 24–25 ms | 3, 4, 5 |
-| MoveIt 2, 0.001 | 199–200 | 73–80 ms | 143–162 ms | 1, 2, 2 |
-| MoveIt 2, 0.0005 | 200/200 ×3 | 156–166 ms | 295–326 ms | 0, 0, 2 |
+| MoveIt 2, default 0.005 | 195–197 | 8.6–10.2 ms | 23–28 ms | 8, 3, 3 |
+| MoveIt 2, 0.001 | 200/200 ×3 | 88–94 ms | 163–173 ms | 0, 2, 2 |
+| MoveIt 2, 0.0005 | 200/200 ×3 | 174–183 ms | 323–366 ms | 0, 1, 1 |
 
-At its default MoveIt returns a path through a thin obstacle for about
-2% of the queries. Ten times the resolution takes 15× the time and still
-leaves a few (not traced here; the time-parameterized trajectory is not
-checked again, as above). This crate is about 100× quicker than MoveIt
-at that resolution, with none.
+(MoveIt's trajectories checked at 5 ms samples, as above.) At its
+default MoveIt returns a path through a thin obstacle for 2–4% of the
+queries. Ten times the resolution takes 10–20× the time and still leaves
+one or two: the finer check covers OMPL's path, not the corners the time
+parameterization rounds off it. This crate is about 100× quicker than
+MoveIt at that resolution, with none.
 
 The same queries make a third scene, three 1 cm shelves in front of the
 arm (0.4 m deep, 0.6 m wide, at 0.15, 0.4 and 0.65 m; listed last, so
@@ -820,11 +838,7 @@ too, checked the same way, at MoveIt's default resolution:
 | thin shelves (100) | solved | median | p95 | colliding paths |
 |---|---|---|---|---|
 | robot_manipulation | 100/100 ×3 | 0.8–0.9 ms | 5.7–6.7 ms | 0 ×3 |
-| MoveIt 2, default 0.005 | 95, 96, 96 | 6.9–11.1 ms | 24–26 ms | 1, 3, 5 |
-
-On the Panda, 1–5% of MoveIt's paths go through a board; on the SO-101's
-shelves (below, "Against MoveIt on these URDFs") about a quarter of them
-do.
+| MoveIt 2, default 0.005 | 94, 95, 95 | 9.7–11.4 ms | 27 ms | 3, 2, 5 |
 
 ### Why a plan failed, not just that it did
 
@@ -993,23 +1007,23 @@ model (every one is free in MoveIt's mesh model too). MoveIt 2 is given a
 configuration built from the same URDF: an SRDF that checks the same link
 pairs as this crate (every other pair disabled), OMPL RRT-Connect with the
 Panda configuration's defaults, and the URDF's velocity limits. It checks
-the meshes themselves with FCL. Every returned path was then checked at
-0.01 rad with MoveIt's own checker on the meshes. Two runs each:
+the meshes themselves with FCL. Every returned trajectory (sampled every
+5 ms, as in the Panda benchmark) was then checked at 0.01 rad with
+MoveIt's own checker on the meshes. Two runs each:
 
 | robot | planner | solved | median ms | p95 ms | collision-free paths (mesh) |
 |---|---|---|---|---|---|
 | SO-101 | robot_manipulation | 200/200, 200/200 | 1.25, 1.25 | 9.8, 8.4 | 200/200, 200/200 |
-| SO-101 | MoveIt 2 (OMPL RRTConnect) | 198/200, 199/200 | 6.34, 6.08 | 21.1, 21.1 | 187/198, 187/199 |
+| SO-101 | MoveIt 2 (OMPL RRTConnect) | 200/200, 199/200 | 8.98, 6.87 | 24.5, 24.9 | 191/200, 193/199 |
 | AgiBot X2 Ultra, left arm | robot_manipulation | 200/200, 200/200 | 1.55, 1.56 | 2.8, 2.9 | 200/200, 200/200 |
-| AgiBot X2 Ultra, left arm | MoveIt 2 (OMPL RRTConnect) | 200/200, 200/200 | 26.45, 28.64 | 49.2, 52.0 | 197/200, 196/200 |
+| AgiBot X2 Ultra, left arm | MoveIt 2 (OMPL RRTConnect) | 200/200, 200/200 | 32.05, 37.11 | 57.3, 60.5 | 199/200, 199/200 |
 
 Where the straight joint path is blocked (34 SO-101 queries, 5 of the
-X2's), MoveIt's paths collided in 11–12 of 32–33 on the SO-101 and in 3–4
-of 5 on the X2: OMPL checks each edge at samples (MoveIt's default
+X2's), MoveIt's paths collided in 6–8 of 33–34 on the SO-101 and in 1 of
+5 on the X2: OMPL checks each edge at samples (MoveIt's default
 resolution), so a thin piece of a link can step over the post between two
-of them (see "Thin obstacles" above). Times are of the whole `plan()` call;
-MoveIt's own `planning_time` medians were 4.8–5.1 ms (SO-101) and
-24–27 ms (X2). The slowest of this crate's plans took 16–19 ms
+of them (see "Thin obstacles" above). Times are of planning and the time
+parameterization, as in the Panda benchmark. The slowest of this crate's plans took 16–19 ms
 (SO-101) and 15 ms (X2). The queries are sampled free in this crate's model; the
 poses it gives up are measured next. MoveIt loads the X2's whole humanoid; its links
 off the chain were allowed to touch the post, as this crate does not
@@ -1021,14 +1035,14 @@ of them and 99.7% on the SO-101 (free space, post) and all of them on
 the X2. No
 pose free here collides in MoveIt. Queries made from poses free in
 MoveIt's model (`urdf_bench states`, `urdf_bench.py states` and
-`moveit-queries`), two runs of this crate, one of MoveIt:
+`moveit-queries`), two runs of each:
 
 | robot | planner | solved | median ms | collision-free paths (mesh) |
 |---|---|---|---|---|
 | SO-101 | robot_manipulation | 199/200, 199/200 | 1.21, 1.21 | 199/199, 199/199 |
-| SO-101 | MoveIt 2 (OMPL RRTConnect) | 197/200 | 6.34 | 184/197 |
+| SO-101 | MoveIt 2 (OMPL RRTConnect) | 199/200, 198/200 | 7.60, 8.23 | 194/199, 193/198 |
 | AgiBot X2 Ultra, left arm | robot_manipulation | 200/200, 200/200 | 1.58, 1.57 | 200/200, 200/200 |
-| AgiBot X2 Ultra, left arm | MoveIt 2 (OMPL RRTConnect) | 200/200 | 28.58 | 199/200 |
+| AgiBot X2 Ultra, left arm | MoveIt 2 (OMPL RRTConnect) | 200/200, 200/200 | 35.19, 35.62 | 199/200, 200/200 |
 
 Three thin shelves in front of the arm (boards 2% of the reach thick,
 0.4 of it deep and 0.7 wide, at heights of 0.1, 0.35 and 0.6 of it; the
@@ -1038,19 +1052,27 @@ planner:
 | robot | planner | solved | median ms | p95 ms | collision-free paths (mesh) |
 |---|---|---|---|---|---|
 | SO-101 | robot_manipulation | 100/100, 100/100 | 4.26, 3.71 | 19.6, 25.0 | 100/100, 100/100 |
-| SO-101 | MoveIt 2 (OMPL RRTConnect) | 100/100, 96/100 | 13.39, 12.67 | 27.0, 23.9 | 76/100, 77/96 |
+| SO-101 | MoveIt 2 (OMPL RRTConnect) | 99/100, 97/100 | 12.03, 15.12 | 29.8, 37.6 | 84/99, 79/97 |
 | AgiBot X2 Ultra, left arm | robot_manipulation | 100/100, 100/100 | 1.72, 1.72 | 10.0, 10.7 | 100/100, 100/100 |
-| AgiBot X2 Ultra, left arm | MoveIt 2 (OMPL RRTConnect) | 100/100, 100/100 | 28.69, 28.14 | 50.5, 45.7 | 99/100, 97/100 |
+| AgiBot X2 Ultra, left arm | MoveIt 2 (OMPL RRTConnect) | 100/100, 100/100 | 32.69, 36.60 | 58.1, 67.8 | 99/100, 98/100 |
 
-A quarter of MoveIt's SO-101 paths pass through a board between two of
+15–19% of MoveIt's SO-101 paths pass through a board between two of
 the states OMPL checks; on the 50 queries whose straight path is
-blocked, about half of them do.
+blocked, 30–38% do. Where that comes from was traced on these queries:
+OMPL's own path (before the time parameterization) goes through a board
+on 20 of 100 at MoveIt's default resolution and on none at a fifth of it
+(LVSF 0.001, 3–4× the planning time), so it is the spacing of OMPL's
+checks. On the Panda's shelves (above) the same planner collides on 2–5%.
+An earlier version of this README said a quarter: it checked straight
+lines between MoveIt's 0.1 s samples, which on the SO-101 (joints at
+10 rad/s, samples up to a radian apart) cut through boards the
+trajectory goes round.
 
 ![One SO-101 shelf query in the "Your robot" page: MoveIt 2's own path, replayed and checked at every frame, takes the gripper up through the top board; this crate's path, planned in the page, draws it out from under the board first](docs/shelves.gif)
 
 One of them, replayed in the "Your robot" page and checked at every frame
-(query 4; MoveIt's own mesh check finds 63 of the path's 629 states in
-collision), then this crate's path for the same query, planned in the
+(query 4; MoveIt's own mesh check finds 11 of the trajectory's 1185
+states in collision), then this crate's path for the same query, planned in the
 page ([MP4](docs/shelves.mp4); `tools/shelves`). This crate's hardest SO-101 queries go
 around the boards, where MoveIt's paths go through; its p95 there was
 38–47 ms until the scene check measured a link's pieces nearest first,
@@ -1105,11 +1127,11 @@ geometric path only.
 | first set (300) | solved | collision-free paths (MoveIt) | median | p95 | median path |
 |---|---|---|---|---|---|
 | robot_manipulation | 300 | 300 | 1.1–1.4 ms | 9–14 ms | 5.26–5.28 rad |
-| MoveIt 2 | 283–289 | 273–277 | 11.6–12.0 ms | 26–28 ms | 5.22–5.28 rad |
+| MoveIt 2 | 286–292 | 278–284 | 9.6–11.9 ms | 28–30 ms | 5.23–5.28 rad |
 | plainmp | 256 | 213–220 | 0.08–0.18 ms | 0.2–0.4 ms | 6.5–6.9 rad |
 | **straight path blocked (74)** | | | | | |
 | robot_manipulation | 74 | 74 | 6.3–10 ms | 17–26 ms | 6.53–6.72 rad |
-| MoveIt 2 | 57–63 | 47–51 | 19–22 ms | 36–38 ms | 6.77–7.09 rad |
+| MoveIt 2 | 60–66 | 52–58 | 18–21 ms | 34–40 ms | 6.72–7.04 rad |
 | plainmp | 62 | 28–32 | 0.10–0.24 ms | 0.2–0.5 ms | 7.9–9.0 rad |
 
 On the second set (sampled free in MoveIt's model), plainmp solves 263

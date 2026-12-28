@@ -17,7 +17,7 @@ B = "target/bench/"
 SETS = ["queries", "mq"]
 RUNS = {
     "robot_manipulation": [f"new_{{s}}_ours_{k}.json" for k in (0, 1000, 2000)],
-    "MoveIt 2 (OMPL RRTConnect)": [f"new_{{s}}_moveit_{k}.json" for k in (1, 2, 3)],
+    "MoveIt 2 (OMPL RRTConnect)": [f"dense_{{s}}_moveit_{k}.json" for k in (1, 2, 3)],
     "plainmp": [f"pm_{{s}}_default_{k}.json" for k in (0, 1, 2)],
 }
 # reference palette, slots 1-3 (validated all-pairs for scatter)

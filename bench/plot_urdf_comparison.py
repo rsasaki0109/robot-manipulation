@@ -20,10 +20,10 @@ ROBOTS = [("so101", "SO-101 (5 joints)"), ("x2", "AgiBot X2 Ultra, left arm (7 j
 # free in MoveIt, three thin shelves
 RUNS = {
     "robot_manipulation": ["q_g0", "q_g1000", "mq_g0", "mq_g1000", "sh_n0", "sh_n1000"],
-    "MoveIt 2 (OMPL RRTConnect)": ["moveit", "moveit2", "mq_moveit", "mq_moveit2",
-                                   "sh_moveit1", "sh_moveit2"],
+    "MoveIt 2 (OMPL RRTConnect)": ["dense_q_1", "dense_q_2", "dense_mq_1", "dense_mq_2",
+                                   "dense_sh_1", "dense_sh_2"],
 }
-SHELVES = {"sh_n0", "sh_n1000", "sh_moveit1", "sh_moveit2"}
+SHELVES = {"sh_n0", "sh_n1000", "dense_sh_1", "dense_sh_2"}
 COLOR = {"robot_manipulation": "#257de0", "MoveIt 2 (OMPL RRTConnect)": "#f47230"}
 TEXT, TEXT2, GRID = "#191919", "#666666", "#e6e6e6"
 

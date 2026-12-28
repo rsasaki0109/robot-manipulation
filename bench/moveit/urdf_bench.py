@@ -69,6 +69,34 @@ def srdf(doc, urdf_text):
     return "\n".join(lines)
 
 
+# MoveIt's pipeline ends with a time parameterization (TOTG) that blends
+# the path's corners (up to 0.1 rad off the path the planner checked) and
+# samples the result every 0.1 s, then checks those samples
+# (ValidateSolution) and fails the plan if one collides. A path checked by
+# straight lines between 0.1 s samples does not follow the blended
+# corners: it can report collisions the trajectory does not have (on a
+# fast arm) and miss ones it has. So by default the same parameterization
+# (MoveIt's defaults) is run after planning and sampled every DENSE_DT;
+# every 0.1 s sample is checked as ValidateSolution checks it (a collision
+# fails the plan); planning and the parameterization are timed, not the
+# Python check of the samples; the dense samples are returned.
+# `SPARSE=1` keeps MoveIt's own pipeline and output instead.
+DENSE = not os.environ.get("SPARSE")
+DENSE_DT = 0.005
+
+
+def totg(trajectory):
+    """MoveIt's time parameterization, sampled every DENSE_DT."""
+    trajectory.apply_totg_time_parameterization(1.0, 1.0, path_tolerance=0.1,
+                                                resample_dt=DENSE_DT, min_angle_change=0.001)
+
+
+def samples_collide(psm, model, points, check):
+    """Whether a 0.1 s sample of the trajectory collides (ValidateSolution)."""
+    every = round(0.1 / DENSE_DT)
+    return any(check(p) for p in points[::every] + points[-1:])
+
+
 def start(doc):
     urdf_text = absolute_meshes(doc["urdf"])
     robot = ET.fromstring(urdf_text)
@@ -81,6 +109,10 @@ def start(doc):
     ompl[GROUP] = dict(cfg["ompl"]["panda_arm"])
     if os.environ.get("LVSF"):
         ompl[GROUP]["longest_valid_segment_fraction"] = float(os.environ["LVSF"])
+    if DENSE:
+        # the time parameterization is run by `plan` (see DENSE_DT)
+        ompl["response_adapters"] = [a for a in ompl["response_adapters"]
+                                     if not a.endswith("AddTimeOptimalParameterization")]
     limits = {}
     for j in robot.findall("joint"):
         lim = j.find("limit")
@@ -227,14 +259,21 @@ def plan(path, out, planner_id="RRTConnectkConfigDefault", timeout_s=5.0):
         arm.set_goal_state(robot_state=state(model, doc, q["goal"]))
         t = time.perf_counter()
         r = arm.plan(single_plan_parameters=params)
+        if r and DENSE:
+            totg(r.trajectory)
+        # timed: planning and the time parameterization, as MoveIt's own
+        # pipeline does them; the Python check of the 0.1 s samples below
+        # (in MoveIt, ValidateSolution in C++) is left out
         dt = time.perf_counter() - t
-        wps, dur = None, None
+        ok, wps, dur = bool(r), None, None
         if r:
             msg = r.trajectory.get_robot_trajectory_msg().joint_trajectory
             idx = [msg.joint_names.index(n) for n in doc["joints"]]
             wps = [[p.positions[k] for k in idx] for p in msg.points]
             dur = r.trajectory.duration
-        results.append({"index": i, "scene": current, "success": bool(r), "time_s": dt,
+            if DENSE and samples_collide(psm, model, wps, lambda q: colliding(psm, model, doc, q)):
+                ok, wps, dur = False, None, None
+        results.append({"index": i, "scene": current, "success": ok, "time_s": dt,
                         "moveit_planning_time_s": r.planning_time, "duration_s": dur,
                         "waypoints": wps})
     json.dump({"planner": planner_id, "timeout_s": timeout_s, "load_s": load_s,
