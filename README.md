@@ -69,6 +69,14 @@ plans against the person's forecast instead:
 
 ## MoveIt 2's pains, measured
 
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/pains.png">
+    <img src="docs/pains.gif" alt="MoveIt 2's own trajectories replayed and checked in the browser: the Panda's hand cuts a 6 mm panel and the SO-101's gripper goes up through a shelf board, while this crate's paths for the same queries go over the panel and out from under the board; then MoveIt's fix and what it costs, a failed plan explained by name, and the SO-101 planned from its URDF folder alone" width="720">
+  </picture>
+  <br><sub>MoveIt 2's own trajectories and this crate's, for the same queries, replayed and checked frame by frame in the browser demo (<a href="docs/pains.mp4">MP4</a>; <code>tools/pains</code>).</sub>
+</p>
+
 Each claim below is measured against MoveIt 2 (ROS 2 Jazzy, OMPL
 RRT-Connect, its default configuration) on the same queries, with every
 path checked by MoveIt's own collision checker on the meshes. The method
