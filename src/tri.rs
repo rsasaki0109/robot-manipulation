@@ -1,21 +1,24 @@
 //! Exact distance between two triangle surfaces, with a tree of bounding
-//! spheres over each: what decides a pair of convex pieces whose hulls
+//! boxes over each: what decides a pair of convex pieces whose hulls
 //! come within a few millimetres, where a hull is fuller than its mesh.
 
 use glam::{DAffine3, DVec3};
 
-/// Triangles in a binary tree of bounding spheres.
+/// Triangles in a binary tree of bounding boxes.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TriTree {
     tris: Vec<[DVec3; 3]>,
-    /// Each triangle's bounding sphere: centre and radius.
-    spheres: Vec<(DVec3, f64)>,
+    /// Each triangle's box: centre and half sizes.
+    boxes: Vec<(DVec3, DVec3)>,
     nodes: Vec<Node>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct Node {
+    /// The box around its triangles, in the tree's frame: centre and half
+    /// sizes; and the radius of the sphere around that box.
     centre: DVec3,
+    half: DVec3,
     radius: f64,
     /// Leaf: `tris[a..b]`; inner: children `a` and `b`.
     leaf: bool,
@@ -35,7 +38,7 @@ const EDGE_M: f64 = 0.008;
 
 impl TriTree {
     /// The tree over `tris`, split until no edge is longer than
-    /// [`EDGE_M`] (small triangles have tight spheres).
+    /// [`EDGE_M`] (small triangles have tight boxes).
     pub(crate) fn new(tris: Vec<[DVec3; 3]>) -> Self {
         let mut todo = tris;
         let mut tris = Vec::with_capacity(todo.len());
@@ -56,18 +59,8 @@ impl TriTree {
             let n = tris.len();
             build(&mut tris, 0, n, &mut nodes);
         }
-        let spheres = tris
-            .iter()
-            .map(|t| {
-                let c = (t[0] + t[1] + t[2]) / 3.0;
-                (c, t.iter().map(|p| p.distance(c)).fold(0.0, f64::max))
-            })
-            .collect();
-        Self {
-            tris,
-            spheres,
-            nodes,
-        }
+        let boxes = tris.iter().map(triangle_box).collect();
+        Self { tris, boxes, nodes }
     }
 
     /// A lower bound (m) on the distance between this surface and `other`
@@ -108,9 +101,16 @@ impl TriTree {
         if self.nodes.is_empty() || other.nodes.is_empty() {
             return f64::INFINITY;
         }
+        // boxes: `other`'s turned into this frame and boxed again there
+        let turn = glam::DMat3::from_cols(
+            pose.matrix3.x_axis.abs(),
+            pose.matrix3.y_axis.abs(),
+            pose.matrix3.z_axis.abs(),
+        );
         let lower = |i: u32, j: u32| {
             let (a, b) = (&self.nodes[i as usize], &other.nodes[j as usize]);
-            a.centre.distance(pose.transform_point3(b.centre)) - a.radius - b.radius
+            let gap = (a.centre - pose.transform_point3(b.centre)).abs() - a.half - turn * b.half;
+            gap.max(DVec3::ZERO).length()
         };
         // nearest pair of nodes first
         let key = |d: f64| Reverse(Near(d));
@@ -118,26 +118,23 @@ impl TriTree {
         heap.push((key(lower(0, 0)), 0u32, 0u32));
         let mut best = cap;
         let mut tests = 0;
-        let mut placed: Vec<([DVec3; 3], DVec3, f64)> = Vec::with_capacity(LEAF);
+        let mut placed: Vec<([DVec3; 3], (DVec3, DVec3))> = Vec::with_capacity(LEAF);
         // the nearest triangles of leaves `i` and `j`, where they could be
         // nearer than `best`
         let mut measure = |i: u32, j: u32, best: &mut f64, tests: &mut usize| -> bool {
             let (a, b) = (&self.nodes[i as usize], &other.nodes[j as usize]);
             placed.clear();
             placed.extend((b.a as usize..b.b as usize).map(|k| {
-                let (c, r) = other.spheres[k];
-                (
-                    other.tris[k].map(|p| pose.transform_point3(p)),
-                    pose.transform_point3(c),
-                    r,
-                )
+                let t = other.tris[k].map(|p| pose.transform_point3(p));
+                (t, triangle_box(&t))
             }));
             let before = *best;
             for k in a.a as usize..a.b as usize {
-                let (cs, rs) = self.spheres[k];
-                for (t, ct, rt) in &placed {
-                    // only triangles whose spheres could be nearer
-                    if cs.distance(*ct) - rs - rt < *best {
+                let (cs, hs) = self.boxes[k];
+                for (t, (ct, ht)) in &placed {
+                    // only triangles whose boxes could be nearer
+                    let gap = (cs - *ct).abs() - hs - *ht;
+                    if gap.max(DVec3::ZERO).length_squared() < best.max(0.0).powi(2) {
                         *tests += 1;
                         *best = best.min(triangle_distance(&self.tris[k], t));
                     }
@@ -180,7 +177,7 @@ impl TriTree {
                     }
                     continue;
                 }
-                // open the larger sphere (or the only inner one)
+                // open the larger box (or the only inner one)
                 (false, true) => [(a.a, j), (a.b, j)],
                 (true, false) => [(i, b.a), (i, b.b)],
                 (false, false) if a.radius >= b.radius => [(a.a, j), (a.b, j)],
@@ -195,6 +192,12 @@ impl TriTree {
         };
         result.max(floor)
     }
+}
+
+/// The box around a triangle: centre and half sizes.
+fn triangle_box(t: &[DVec3; 3]) -> (DVec3, DVec3) {
+    let (lo, hi) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
+    ((lo + hi) / 2.0, (hi - lo) / 2.0)
 }
 
 /// A distance ordered by [`f64::total_cmp`], for the heap.
@@ -223,6 +226,7 @@ fn build(tris: &mut [[DVec3; 3]], lo: usize, hi: usize, nodes: &mut Vec<Node>) -
         max = max.max(*p);
     }
     let centre = (min + max) / 2.0;
+    let half = (max - min) / 2.0;
     let radius = part
         .iter()
         .flatten()
@@ -231,6 +235,7 @@ fn build(tris: &mut [[DVec3; 3]], lo: usize, hi: usize, nodes: &mut Vec<Node>) -
     let k = nodes.len() as u32;
     nodes.push(Node {
         centre,
+        half,
         radius,
         leaf: true,
         a: lo as u32,
@@ -255,6 +260,7 @@ fn build(tris: &mut [[DVec3; 3]], lo: usize, hi: usize, nodes: &mut Vec<Node>) -
         let b = build(tris, lo + mid, hi, nodes);
         nodes[k as usize] = Node {
             centre,
+            half,
             radius,
             leaf: false,
             a,
