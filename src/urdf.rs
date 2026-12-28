@@ -71,6 +71,8 @@ struct UrdfJoint {
     origin: DAffine3,
     axis: DVec3,
     limit: Option<(f64, f64, f64)>,
+    /// `<safety_controller>`'s soft position limits, where given
+    soft: Option<(f64, f64)>,
     mimic: bool,
 }
 
@@ -245,6 +247,25 @@ fn parse_joint(node: Node<'_, '_>) -> Result<UrdfJoint, UrdfError> {
             ))
         }
     };
+    // MoveIt plans within the soft limits where a joint has them
+    let soft = match child(node, "safety_controller") {
+        None => None,
+        Some(s) => {
+            let num = |k: &str| -> Result<Option<f64>, UrdfError> {
+                s.attribute(k).map_or(Ok(None), |v| {
+                    v.trim().parse().map(Some).map_err(|_| {
+                        UrdfError::Malformed(format!(
+                            "joint `{name}` safety_controller {k} = `{v}`"
+                        ))
+                    })
+                })
+            };
+            match (num("soft_lower_limit")?, num("soft_upper_limit")?) {
+                (Some(lo), Some(hi)) => Some((lo, hi)),
+                _ => None,
+            }
+        }
+    };
     Ok(UrdfJoint {
         name,
         kind,
@@ -253,6 +274,7 @@ fn parse_joint(node: Node<'_, '_>) -> Result<UrdfJoint, UrdfError> {
         origin,
         axis,
         limit,
+        soft,
         mimic: child(node, "mimic").is_some(),
     })
 }
@@ -544,7 +566,7 @@ impl SerialChain {
                     what: "<mimic>".into(),
                 });
             }
-            let (lower, upper, velocity) = match (j.kind.as_str(), j.limit) {
+            let (mut lower, mut upper, velocity) = match (j.kind.as_str(), j.limit) {
                 ("continuous", l) => (
                     -std::f64::consts::PI,
                     std::f64::consts::PI,
@@ -558,6 +580,14 @@ impl SerialChain {
                     )))
                 }
             };
+            // within the soft limits, as MoveIt plans (where they are
+            // inside the hard ones)
+            if let (Some((lo, hi)), false) = (j.soft, j.kind == "continuous") {
+                if lo <= hi {
+                    lower = lower.max(lo);
+                    upper = upper.min(hi);
+                }
+            }
             if lower.partial_cmp(&upper).is_none_or(|o| o.is_gt()) {
                 return Err(UrdfError::Malformed(format!(
                     "joint `{}` has lower limit {lower} above upper {upper}",
@@ -803,6 +833,7 @@ mod tests {
     <parent link="a"/><child link="b"/>
     <origin xyz="0.2 0 0" rpy="0 1.5707963267948966 0"/><axis xyz="0 0 1"/>
     <limit lower="0" upper="0.3" velocity="0.5"/>
+    <safety_controller k_position="10" k_velocity="1" soft_lower_limit="-0.1" soft_upper_limit="0.25"/>
   </joint>
   <joint name="flange" type="fixed">
     <parent link="b"/><child link="tip"/><origin xyz="0 0 0.1"/>
@@ -814,7 +845,9 @@ mod tests {
         let c = SerialChain::from_urdf(TWO_LINK, "base", "tip").unwrap();
         assert_eq!(c.dof(), 2);
         assert_eq!(c.joints[1].kind, JointKind::Prismatic);
-        assert_eq!((c.joints[1].lower, c.joints[1].upper), (0.0, 0.3));
+        // within the soft limits where they are inside the hard ones
+        assert_eq!((c.joints[0].lower, c.joints[0].upper), (-2.0, 2.0));
+        assert_eq!((c.joints[1].lower, c.joints[1].upper), (0.0, 0.25));
         // q = 0: up 0.5, out 0.2, then the slide axis (z turned to +x) and
         // the 0.1 flange along it
         let p = c.end_effector(&[0.0, 0.0]).translation;
