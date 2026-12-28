@@ -884,6 +884,9 @@ Or drop the robot's folder on
 in a browser the SO-101 loads in 3.0 s and plans 20 random queries around
 a post with a median of 3–4 ms; the G1's left arm (its links typed in),
 1.1 ms; AgiBot's X2 Ultra's 7-joint left arm, loaded in 3.5 s, 3.5 ms.
+The page can put the benchmark's three thin shelves in front of the arm
+instead: 20 random queries among them, all solved, median 4.7 ms for the
+SO-101 and 1.7 ms for the Panda sample.
 
 <p align="center">
   <a href="docs/urdf.mp4"><picture>

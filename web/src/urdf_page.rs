@@ -225,6 +225,8 @@ fn load(req: &Value) -> Res<Value> {
         "missing": missing,
         // a post in front of the arm at half its reach, as `plan_urdf` sets
         "post": post(reach),
+        // three thin shelves in front of it, as `urdf_bench` sets
+        "shelves": shelves(reach),
     });
     CHAIN.with(|c| *c.borrow_mut() = Some(arm));
     Ok(reply)
@@ -234,6 +236,18 @@ fn post(reach: f64) -> Value {
     let (c, h) = (DVec3::new(0.5 * reach, 0.0, 0.3 * reach), 0.08 * reach);
     let half = DVec3::new(h, h, 0.3 * reach);
     json!({ "min": (c - half).to_array(), "max": (c + half).to_array() })
+}
+
+fn shelves(reach: f64) -> Value {
+    [0.1, 0.35, 0.6]
+        .iter()
+        .map(|&z| {
+            json!({
+                "min": [0.3 * reach, -0.35 * reach, (z - 0.01) * reach],
+                "max": [0.7 * reach, 0.35 * reach, (z + 0.01) * reach],
+            })
+        })
+        .collect()
 }
 
 /// Standard base64 (with or without padding; whitespace ignored).
@@ -333,6 +347,26 @@ mod tests {
         assert_eq!(q.last().unwrap(), &b["q"]);
         let c = call(json!({ "cmd": "urdf_check", "q": b["q"], "boxes": scene }));
         assert_eq!(c["colliding"], false);
+    }
+
+    #[test]
+    fn the_sample_plans_among_the_shelves() {
+        let sample = call(json!({ "cmd": "urdf_sample" }));
+        let r = call(json!({ "cmd": "urdf_load", "urdf": sample["urdf"] }));
+        let scene = &r["shelves"];
+        assert_eq!(scene.as_array().unwrap().len(), 3);
+        for seed in 0..3 {
+            let a = call(json!({ "cmd": "urdf_random", "boxes": scene, "seed": 10 + 2 * seed }));
+            let b = call(json!({ "cmd": "urdf_random", "boxes": scene, "seed": 11 + 2 * seed }));
+            let p = call(
+                json!({ "cmd": "urdf_plan", "start": a["q"], "goal": b["q"], "boxes": scene }),
+            );
+            assert!(p["error"].is_null(), "{p}");
+            for q in p["q"].as_array().unwrap() {
+                let c = call(json!({ "cmd": "urdf_check", "q": q, "boxes": scene }));
+                assert_eq!(c["colliding"], false);
+            }
+        }
     }
 
     #[test]

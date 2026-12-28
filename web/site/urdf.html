@@ -37,7 +37,11 @@
     <section id="controls" hidden>
       <p class="hint">Set the <b class="goal">goal</b> with the sliders (the ghost turns red where it collides) or draw one at random, then plan.</p>
       <div id="sliders"></div>
-      <label><input id="post" type="checkbox" checked> A post in the way (at half the arm's reach)</label>
+      <label>Obstacles <select id="obstacles">
+        <option value="post" selected>A post at half the arm's reach</option>
+        <option value="shelves">Three thin shelves in front</option>
+        <option value="none">None</option>
+      </select></label>
       <div class="row">
         <button id="plan" class="primary">Plan &amp; move</button>
         <button id="randgoal">Random goal</button>
