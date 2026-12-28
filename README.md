@@ -1073,7 +1073,7 @@ is. `examples/shelf_exposure.rs` measures it in this crate's model:
 |---|---|---|---|---|
 | SO-101 (above) | 33/200 | 97/196 | 17.6% | 15–19% |
 | Panda, "Thin obstacles" | 6/200 | 50/284 | 1.5% | 2–5% |
-| Panda, these shelves scaled to its reach | 10/200 | 31/154 | 2.1% | 3/77, 3/77 |
+| Panda, these shelves scaled to its reach | 5/200 | 39/193 | 2.1% | 6/97, 6/96 |
 
 A random free pose of the SO-101 is five times as likely as the Panda's
 to sit by a board, and MoveIt's paths spend eight to twelve times as much
@@ -1081,10 +1081,12 @@ of their length there, where a step between two checks can cross one.
 The same shelves at the Panda's scale (`urdf_bench` on
 `moveit_resources_panda_description/urdf/panda.urdf`, base `panda_link0`,
 tip `panda_hand`) do not make the Panda dwell there, so it is the arm, not
-the proportions of the scene. (There MoveIt failed 23 of the 100 queries at
-once, 19 of them with an end outside the URDF's soft joint limits,
-which `urdf_bench` does not sample within; this crate solved all 100, every
-path collision-free, median 0.7 ms.)
+the proportions of the scene. (There this crate solved all 100, every
+path collision-free, median 0.6 ms. The Panda's URDF gives soft joint
+limits (`<safety_controller>`), and MoveIt plans within them; a URDF's
+joints are now read within them here too, so the queries are drawn where
+MoveIt plans. Before that, 23 of 100 MoveIt plans failed at once, 19 of
+them with an end outside the soft limits.)
 An earlier version of this README said a quarter: it checked straight
 lines between MoveIt's 0.1 s samples, which on the SO-101 (joints at
 10 rad/s, samples up to a radian apart) cut through boards the
