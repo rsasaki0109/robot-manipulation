@@ -91,7 +91,11 @@ resize();
 
 /** The current robot: reply of `urdf_load`, its drawn bodies and ghost. */
 let robot = null;
-let body = null, ghost = null, post = null, trail = null;
+let body = null, ghost = null, trail = null;
+/** The drawn obstacles, one mesh per box of `boxes()`. */
+let posts = [];
+/** Boxes set by a capture tool (`__setBoxes`), in place of the post. */
+let setBoxes = null;
 let goal = null;
 let current = null;
 
@@ -159,18 +163,26 @@ function pose(bodies, q, material) {
 }
 
 function boxes() {
+  if (setBoxes) return setBoxes;
   return document.getElementById('post').checked && robot ? [robot.post] : [];
 }
 
 function drawPost() {
-  if (post) scene.remove(post);
-  post = null;
-  if (!robot || !document.getElementById('post').checked) return;
-  const lo = robot.post.min, hi = robot.post.max;
-  post = new THREE.Mesh(new THREE.BoxGeometry(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]), postMat);
-  post.position.set((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2);
-  post.castShadow = post.receiveShadow = true;
-  scene.add(post);
+  for (const m of posts) scene.remove(m);
+  posts = boxes().map(({ min: lo, max: hi }) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]), postMat);
+    m.position.set((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2);
+    m.castShadow = m.receiveShadow = true;
+    scene.add(m);
+    return m;
+  });
+}
+
+/** Lights red the obstacles that `contacts` name. */
+function lightPosts(contacts) {
+  posts.forEach((m, i) => {
+    m.material = contacts.some((c) => c.obstacle === `box ${i}`) ? postHit : postMat;
+  });
 }
 
 function frameCamera(reach) {
@@ -263,7 +275,7 @@ function showGoal() {
   const mat = hit.colliding ? ghostHit : ghostFree;
   ghost.root.traverse((o) => { if (o.isMesh) o.material = mat; });
   pose(ghost, goal, mat);
-  if (post) post.material = hit.contacts.some((c) => c.obstacle === 'box 0') ? postHit : postMat;
+  lightPosts(hit.contacts);
   status.textContent = hit.colliding
     ? `goal collides: ${hit.contacts.map((c) => `${c.link} into ${c.obstacle === 'box 0' ? 'the post' : c.obstacle}`).join(', ')}`
     : '';
@@ -526,6 +538,7 @@ renderer.setAnimationLoop(() => {
     playing.t += dt * Number(speed.value);
     const i = Math.min(playing.q.length - 1, Math.floor(playing.t / playing.dt));
     pose(body, playing.q[i], linkMat);
+    if (playing.onFrame) playing.onFrame(i);
     if (i >= playing.q.length - 1) {
       const p = playing;
       playing = null;
@@ -536,8 +549,69 @@ renderer.setAnimationLoop(() => {
   renderer.render(scene, camera);
 });
 
-// for the capture tools (tools/urdf): whether nothing is planning or playing
+// for the capture tools (tools/urdf, tools/shelves): whether nothing is
+// planning or playing
 window.__idle = () => !busy && !playing;
+window.__call = call;
+window.__view = (pos, target) => {
+  camera.position.set(...pos);
+  orbit.target.set(...target);
+  orbit.update();
+};
+/** Obstacles in place of the post (null: the post again). */
+window.__setBoxes = (bs) => {
+  setBoxes = bs;
+  drawPost();
+  if (robot) showGoal();
+};
+/** Puts the arm (and the goal ghost) at q. */
+window.__setArm = (q, g = q) => {
+  current = q.slice();
+  goal = g.slice();
+  pose(body, current, linkMat);
+  syncSliders();
+  ghost.root.visible = true;
+  showGoal();
+  status.className = '';
+  if (trail) scene.remove(trail);
+  trail = null;
+};
+/**
+ * Replays any joint path, resampled so the joint that moves most turns
+ * 1 rad/s, checked at every frame: what it goes through is named and lit.
+ * Resolves to the frame count and the frames that collide.
+ */
+window.__replay = (way, label, color = 0x58a6ff) => {
+  const q = [way[0]];
+  for (let i = 1; i < way.length; i++) {
+    const a = way[i - 1], b = way[i];
+    const n = Math.max(1, Math.ceil(Math.max(...a.map((x, k) => Math.abs(b[k] - x))) / (1 / 30)));
+    for (let k = 1; k <= n; k++) q.push(a.map((x, j) => x + ((b[j] - x) * k) / n));
+  }
+  const checks = q.map((x) => call({ cmd: 'urdf_check', q: x, boxes: boxes() }));
+  if (trail) scene.remove(trail);
+  trail = new THREE.Line(new THREE.BufferGeometry().setFromPoints(
+    q.map((x) => new THREE.Vector3(...call({ cmd: 'urdf_fk', q: x }).tool))),
+  new THREE.LineBasicMaterial({ color }));
+  scene.add(trail);
+  ghost.root.visible = false;
+  const name = (c) => [...new Set(c.contacts.map((k) => k.link))].join(', ');
+  return new Promise((done) => {
+    playing = {
+      q, dt: 1 / 30, t: 0,
+      onFrame: (i) => {
+        const c = checks[i];
+        lightPosts(c.contacts);
+        status.textContent = c.colliding ? `${label}: ${name(c)} through the shelf` : label;
+        status.className = c.colliding ? 'bad' : '';
+      },
+      done: () => {
+        current = q.at(-1).slice();
+        done({ frames: q.length, colliding: checks.filter((c) => c.colliding).length });
+      },
+    };
+  });
+};
 
 document.getElementById('loading').remove();
 frameCamera(1);

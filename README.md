@@ -1027,7 +1027,14 @@ planner:
 
 A quarter of MoveIt's SO-101 paths pass through a board between two of
 the states OMPL checks; on the 50 queries whose straight path is
-blocked, about half of them do. This crate's hardest SO-101 queries go
+blocked, about half of them do.
+
+![One SO-101 shelf query in the "Your robot" page: MoveIt 2's own path, replayed and checked at every frame, takes the gripper up through the top board; this crate's path, planned in the page, draws it out from under the board first](docs/shelves.gif)
+
+One of them, replayed in the "Your robot" page and checked at every frame
+(query 4; MoveIt's own mesh check finds 63 of the path's 629 states in
+collision), then this crate's path for the same query, planned in the
+page ([MP4](docs/shelves.mp4); `tools/shelves`). This crate's hardest SO-101 queries go
 around the boards, where MoveIt's paths go through; its p95 there was
 38–47 ms until the scene check measured a link's pieces nearest first,
 each bounded by its sphere and by its box turned into the world, and
