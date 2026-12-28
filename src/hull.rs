@@ -37,7 +37,20 @@ pub struct ConvexHull {
     clusters: std::sync::OnceLock<Clusters>,
     #[serde(skip)]
     farthest: std::sync::OnceLock<f64>,
+    /// The mesh triangles inside the hull, when it is a piece of a mesh:
+    /// two pieces whose hulls come within [`SURFACE_REFINE_M`] are judged
+    /// by the distance between their triangles.
+    #[serde(skip)]
+    surface: Option<std::sync::Arc<crate::tri::TriTree>>,
 }
+
+/// Hull distance (m) below which two pieces that carry their mesh's
+/// triangles are judged by those (a piece's hull stands up to 5 mm off
+/// its surface).
+pub(crate) const SURFACE_REFINE_M: f64 = 0.001;
+
+/// The most (m) a distance between surfaces is worked out to.
+pub(crate) const SURFACE_CAP_M: f64 = 0.002;
 
 /// The vertices of a hull in small groups, each with a sphere around it,
 /// so a support scan can pass over the groups that cannot hold a better
@@ -152,7 +165,32 @@ impl ConvexHull {
             bounds: std::sync::OnceLock::new(),
             clusters: std::sync::OnceLock::new(),
             farthest: std::sync::OnceLock::new(),
+            surface: None,
         }
+    }
+
+    /// Gives the hull the mesh triangles it holds (in the link's frame),
+    /// which then decide its distance to another such hull near contact.
+    /// Every triangle must lie in the hull.
+    pub(crate) fn set_surface(&mut self, triangles: Vec<[DVec3; 3]>) {
+        self.surface = Some(std::sync::Arc::new(crate::tri::TriTree::new(triangles)));
+    }
+
+    /// A lower bound (m), between `floor` and `cap`, on the distance
+    /// between the surfaces of this hull at `pose` and `other` at
+    /// `other_pose`, when both have one ([`Self::set_surface`]), starting
+    /// from the leaves `seed` names and leaving there the nearest found.
+    pub(crate) fn surface_distance(
+        &self,
+        pose: &DAffine3,
+        other: &Self,
+        other_pose: &DAffine3,
+        floor: f64,
+        cap: f64,
+        seed: &mut Option<(u32, u32)>,
+    ) -> Option<f64> {
+        let (a, b) = (self.surface.as_ref()?, other.surface.as_ref()?);
+        Some(a.distance(b, &(pose.inverse() * *other_pose), floor, cap, seed))
     }
 
     /// Centre and radius (m) of a sphere around the vertices, in the
@@ -351,9 +389,31 @@ pub(crate) type IndexMap<K, V> =
 pub(crate) struct WarmStarts {
     directions: IndexMap<(usize, usize), DVec3>,
     vertices: IndexMap<usize, usize>,
+    /// For a pair of hulls, the pair of leaves of their surfaces that held
+    /// the nearest triangles last time.
+    leaves: IndexMap<(usize, usize), (u32, u32)>,
 }
 
 impl WarmStarts {
+    /// The surfaces' distance of hulls `x` and `y` of `hulls`
+    /// ([`ConvexHull::surface_distance`]), starting from where it last
+    /// ended for them.
+    pub(crate) fn surface_distance(
+        &mut self,
+        hulls: &[ConvexHull],
+        (x, y): (usize, usize),
+        (fx, fy): (&DAffine3, &DAffine3),
+        floor: f64,
+        cap: f64,
+    ) -> Option<f64> {
+        let mut seed = self.leaves.get(&(x, y)).copied();
+        let d = hulls[x].surface_distance(fx, &hulls[y], fy, floor, cap, &mut seed);
+        if let Some(s) = seed {
+            self.leaves.insert((x, y), s);
+        }
+        d
+    }
+
     /// Hull `k` of `hulls` placed by `pose`, starting where it last ended.
     pub(crate) fn place<'a>(
         &self,

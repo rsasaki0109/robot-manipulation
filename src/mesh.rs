@@ -433,7 +433,7 @@ const MIN_SAVING_M3: f64 = 4e-6;
 /// meshes stay one hull. The union covers the surface; a link's solid is
 /// reached through its surface, so a motion from a clear start meets a
 /// piece before anything deeper.
-pub(crate) fn convex_pieces(tris_in: &[[DVec3; 3]]) -> Vec<(Vec<DVec3>, Vec<[usize; 3]>)> {
+pub(crate) fn convex_pieces(tris_in: &[[DVec3; 3]]) -> Vec<Piece> {
     let tris = fine(tris_in);
     let all: Vec<DVec3> = tris.iter().flatten().copied().collect();
     let enough = MIN_SAVING_M3.max(MIN_SAVING * estimate(&all));
@@ -460,12 +460,32 @@ pub(crate) fn convex_pieces(tris_in: &[[DVec3; 3]]) -> Vec<(Vec<DVec3>, Vec<[usi
         // not cut: the hull of the mesh's own vertices (the midpoints of
         // the subdivision lie on its edges and would only add vertices)
         let own: Vec<DVec3> = tris_in.iter().flatten().copied().collect();
-        return vec![bounding_hull(&own)];
+        let (vertices, faces) = bounding_hull(&own);
+        return vec![Piece {
+            vertices,
+            faces,
+            triangles: tris_in.to_vec(),
+        }];
     }
     pieces
-        .iter()
-        .map(|(t, _)| bounding_hull(&t.iter().flatten().copied().collect::<Vec<_>>()))
+        .into_iter()
+        .map(|(t, _)| {
+            let (vertices, faces) = bounding_hull(&t.iter().flatten().copied().collect::<Vec<_>>());
+            Piece {
+                vertices,
+                faces,
+                triangles: t,
+            }
+        })
         .collect()
+}
+
+/// A convex piece of a mesh: its hull, and the mesh's triangles it holds
+/// (subdivided where long), which decide when two hulls come close.
+pub(crate) struct Piece {
+    pub vertices: Vec<DVec3>,
+    pub faces: Vec<[usize; 3]>,
+    pub triangles: Vec<[DVec3; 3]>,
 }
 
 /// A cut of a piece in two, and the hull volume (m³) it saves.
@@ -708,7 +728,7 @@ fn stands_off(v: &[DVec3], f: &[[usize; 3]], tris: &[[DVec3; 3]], gap: f64) -> b
 }
 
 /// Distance from `p` to triangle `t`.
-fn point_triangle_distance(p: DVec3, t: &[DVec3; 3]) -> f64 {
+pub(crate) fn point_triangle_distance(p: DVec3, t: &[DVec3; 3]) -> f64 {
     let (a, b, c) = (t[0], t[1], t[2]);
     let (ab, ac, ap) = (b - a, c - a, p - a);
     let (d1, d2) = (ab.dot(ap), ac.dot(ap));
@@ -988,12 +1008,18 @@ mod tests {
         let pieces = convex_pieces(&l);
         assert!(pieces.len() >= 2, "{}", pieces.len());
         let inside = |q: DVec3| {
-            pieces.iter().any(|(v, f)| {
-                f.iter().all(|t| {
-                    let n = (v[t[1]] - v[t[0]]).cross(v[t[2]] - v[t[0]]);
-                    n.dot(q - v[t[0]]) <= 1e-12
-                })
-            })
+            pieces.iter().any(
+                |Piece {
+                     vertices: v,
+                     faces: f,
+                     ..
+                 }| {
+                    f.iter().all(|t| {
+                        let n = (v[t[1]] - v[t[0]]).cross(v[t[2]] - v[t[0]]);
+                        n.dot(q - v[t[0]]) <= 1e-12
+                    })
+                },
+            )
         };
         // the corner's far point is outside every piece, every triangle
         // corner inside one
@@ -1015,7 +1041,16 @@ mod tests {
         let c: Vec<[DVec3; 3]> = c.iter().map(|t| t.map(|p| turn * p)).collect();
         let pieces = convex_pieces(&c);
         let solid = 2.0 * 0.3 * 0.04 * 0.04 + 0.04 * 0.04 * 0.22;
-        let held: f64 = pieces.iter().map(|(v, f)| hull_volume(v, f)).sum();
+        let held: f64 = pieces
+            .iter()
+            .map(
+                |Piece {
+                     vertices: v,
+                     faces: f,
+                     ..
+                 }| hull_volume(v, f),
+            )
+            .sum();
         // one hull holds the C and the whole 0.26 m gap between its arms;
         // the pieces about the bars
         // (halving across the axes alone left 1.32 times the solid)
@@ -1026,12 +1061,18 @@ mod tests {
             held / solid
         );
         let inside = |q: DVec3| {
-            pieces.iter().any(|(v, f)| {
-                f.iter().all(|t| {
-                    let n = (v[t[1]] - v[t[0]]).cross(v[t[2]] - v[t[0]]);
-                    n.dot(q - v[t[0]]) <= 1e-12
-                })
-            })
+            pieces.iter().any(
+                |Piece {
+                     vertices: v,
+                     faces: f,
+                     ..
+                 }| {
+                    f.iter().all(|t| {
+                        let n = (v[t[1]] - v[t[0]]).cross(v[t[2]] - v[t[0]]);
+                        n.dot(q - v[t[0]]) <= 1e-12
+                    })
+                },
+            )
         };
         assert!(c.iter().flatten().all(|p| inside(*p)));
         assert!(!inside(turn * DVec3::new(0.2, 0.02, 0.15)));

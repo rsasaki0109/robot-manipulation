@@ -187,6 +187,15 @@ impl RrtConnectProposer {
         if self.edge_free_with(p, &p.start_q, &p.goal_q, slack) {
             return Ok(None);
         }
+        // no edge leaves an end within the margin: the search could only
+        // spend its budget
+        for (q, which) in [(&p.start_q, "start"), (&p.goal_q, "goal")] {
+            if p.static_clearance(q) <= self.scaling.static_margin_m {
+                return Err(ForesightError::NoSolution(format!(
+                    "the {which} is within the static margin"
+                )));
+            }
+        }
         let mut a = vec![(p.start_q.clone(), 0usize)];
         let mut b = vec![(p.goal_q.clone(), 0usize)];
         let mut a_is_start = true;

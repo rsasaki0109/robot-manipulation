@@ -713,18 +713,28 @@ fn collision_geometry(
                     // points of a mesh without triangles
                     let pieces = if tris.is_empty() {
                         let placed: Vec<DVec3> = points.iter().map(|p| place(*p)).collect();
-                        let (v, f) = crate::mesh::bounding_hull(&placed);
-                        vec![(v, f)]
+                        let (vertices, faces) = crate::mesh::bounding_hull(&placed);
+                        vec![crate::mesh::Piece {
+                            vertices,
+                            faces,
+                            triangles: Vec::new(),
+                        }]
                     } else {
                         let placed: Vec<[DVec3; 3]> = tris.iter().map(|t| t.map(place)).collect();
                         crate::mesh::convex_pieces(&placed)
                     };
-                    for (verts, faces) in pieces {
-                        capsules.push(capsule(crate::mesh::enclosing_capsule(&verts)));
+                    for piece in pieces {
+                        capsules.push(capsule(crate::mesh::enclosing_capsule(&piece.vertices)));
+                        let to_link = |v: DVec3| pose.transform_point3(v);
                         let in_link: Vec<DVec3> =
-                            verts.iter().map(|v| pose.transform_point3(*v)).collect();
-                        let mut hull = crate::ConvexHull::new(link, name, in_link, &faces);
+                            piece.vertices.iter().map(|v| to_link(*v)).collect();
+                        let mut hull = crate::ConvexHull::new(link, name, in_link, &piece.faces);
                         hull.capsule = Some(capsules.len() - 1);
+                        if !piece.triangles.is_empty() {
+                            hull.set_surface(
+                                piece.triangles.iter().map(|t| t.map(to_link)).collect(),
+                            );
+                        }
                         hulls.push(hull);
                     }
                 }
@@ -921,6 +931,92 @@ mod tests {
             }
         }
         obj
+    }
+
+    /// An OBJ of closed boxes, each given by its corners.
+    fn boxes_obj(boxes: &[([f64; 3], [f64; 3])]) -> String {
+        let mut obj = String::new();
+        for (n, (lo, hi)) in boxes.iter().enumerate() {
+            for i in 0..8 {
+                let c = |k: usize, b: usize| if i & b == 0 { lo[k] } else { hi[k] };
+                obj += &format!("v {} {} {}\n", c(0, 1), c(1, 2), c(2, 4));
+            }
+            for q in [
+                [0, 2, 3, 1],
+                [4, 5, 7, 6],
+                [0, 1, 5, 4],
+                [2, 6, 7, 3],
+                [0, 4, 6, 2],
+                [1, 3, 7, 5],
+            ] {
+                let b = 8 * n + 1;
+                obj += &format!("f {} {} {} {}\n", b + q[0], b + q[1], b + q[2], b + q[3]);
+            }
+        }
+        obj
+    }
+
+    #[test]
+    fn a_plate_in_a_slot_inside_the_hull_is_judged_by_the_meshes() {
+        // a block with a slot 10 mm wide and 4 mm deep along its top (too
+        // little to cut: its hull covers the slot), and a 2 mm plate on
+        // another link reaching 2 mm short of the slot's floor
+        let slot = boxes_obj(&[
+            ([0.0, 0.0, 0.0], [0.06, 0.06, 0.016]),
+            ([0.0, 0.0, 0.016], [0.025, 0.06, 0.02]),
+            ([0.035, 0.0, 0.016], [0.06, 0.06, 0.02]),
+        ]);
+        let plate = boxes_obj(&[([-0.001, 0.01, 0.018], [0.001, 0.05, 0.06])]);
+        let urdf = r#"<robot name="s">
+            <link name="a"><collision><geometry><mesh filename="slot.obj"/></geometry></collision></link>
+            <link name="m"/>
+            <link name="b"><collision><geometry><mesh filename="plate.obj"/></geometry></collision></link>
+            <joint name="j1" type="revolute"><parent link="a"/><child link="m"/>
+              <origin xyz="0.03 0 0"/><axis xyz="0 0 1"/><limit lower="-1" upper="1" velocity="1"/></joint>
+            <joint name="j2" type="revolute"><parent link="m"/><child link="b"/>
+              <axis xyz="0 0 1"/><limit lower="-1" upper="1" velocity="1"/></joint>
+            </robot>"#;
+        let load = |f: &str| {
+            Some(
+                if f == "slot.obj" {
+                    slot.clone()
+                } else {
+                    plate.clone()
+                }
+                .into_bytes(),
+            )
+        };
+        let mut arm = SerialChain::from_urdf_with_meshes(urdf, "a", "b", &load).unwrap();
+        let (a, b) = (
+            arm.capsules
+                .iter()
+                .position(|c| c.link_name == "a")
+                .unwrap(),
+            arm.capsules
+                .iter()
+                .position(|c| c.link_name == "b")
+                .unwrap(),
+        );
+        assert_eq!(arm.hulls.iter().filter(|h| h.link_name == "a").count(), 1);
+        arm.self_collision_pairs = vec![(a, b)];
+        let q = [0.0, 0.0];
+        let frames = arm.link_frames(&q);
+        let world = |name: &str| -> Vec<DVec3> {
+            let h = arm.hulls.iter().find(|h| h.link_name == name).unwrap();
+            h.vertices_m
+                .iter()
+                .map(|v| frames[h.link].transform_point3(*v))
+                .collect()
+        };
+        // the plate is inside the block's hull ...
+        assert!(crate::hull::hull_distance(&world("a"), &world("b")) <= 0.0);
+        // ... and 2 mm from its floor: half of that is the clearance
+        let c = arm.self_clearance(&q);
+        assert!(c > 0.0008 && c <= 0.001 + 1e-9, "{c}");
+        // pressed into the floor (the plate turned across the slot), it
+        // collides
+        let crossed = [0.0, std::f64::consts::FRAC_PI_2];
+        assert!(arm.self_clearance(&crossed) <= 0.0);
     }
 
     #[test]
