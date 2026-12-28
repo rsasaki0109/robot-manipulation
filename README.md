@@ -1028,7 +1028,8 @@ around the boards, where MoveIt's paths go through; its p95 there was
 38–47 ms until the scene check measured a link's pieces nearest first,
 each bounded by its sphere and by its box turned into the world, and
 skipped every piece that could not come nearer than one already measured
-(the same clearances, so the same paths, with 40% fewer instructions).
+(the same clearances, so the same paths, with 44% fewer instructions
+on its five slowest queries).
 
 The SO-101 query this crate fails has its start or goal within 0.2 mm of
 contact in its model; it says so at once (the search does not run when
