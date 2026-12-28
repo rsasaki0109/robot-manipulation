@@ -164,7 +164,9 @@ function pose(bodies, q, material) {
 
 function boxes() {
   if (setBoxes) return setBoxes;
-  return document.getElementById('post').checked && robot ? [robot.post] : [];
+  if (!robot) return [];
+  const which = document.getElementById('obstacles').value;
+  return which === 'post' ? [robot.post] : which === 'shelves' ? robot.shelves : [];
 }
 
 function drawPost() {
@@ -176,6 +178,13 @@ function drawPost() {
     scene.add(m);
     return m;
   });
+}
+
+/** "the post", "shelf 2" or the name the planner gives. */
+function obstacleName(o) {
+  const which = document.getElementById('obstacles').value;
+  if (setBoxes || !o.startsWith('box ')) return o;
+  return which === 'post' ? 'the post' : `shelf ${Number(o.slice(4)) + 1}`;
 }
 
 /** Lights red the obstacles that `contacts` name. */
@@ -277,7 +286,7 @@ function showGoal() {
   pose(ghost, goal, mat);
   lightPosts(hit.contacts);
   status.textContent = hit.colliding
-    ? `goal collides: ${hit.contacts.map((c) => `${c.link} into ${c.obstacle === 'box 0' ? 'the post' : c.obstacle}`).join(', ')}`
+    ? `goal collides: ${hit.contacts.map((c) => `${c.link} into ${obstacleName(c.obstacle)}`).join(', ')}`
     : '';
 }
 
@@ -525,7 +534,17 @@ document.getElementById('tour').onclick = async () => {
   say(lastPlan, failed ? 'bad' : 'ok');
   busy = false;
 };
-document.getElementById('post').onchange = () => { drawPost(); showGoal(); };
+document.getElementById('obstacles').onchange = () => {
+  drawPost();
+  // a start or goal inside the new obstacles: drawn again where they are free
+  if (robot && call({ cmd: 'urdf_check', q: current, boxes: boxes() }).colliding) {
+    try {
+      current = call({ cmd: 'urdf_random', boxes: boxes(), seed: 1 }).q;
+      pose(body, current, linkMat);
+    } catch (e) { say(e.message, 'bad'); }
+  }
+  showGoal();
+};
 const speed = document.getElementById('speed');
 speed.oninput = () => { document.getElementById('speedv').textContent = `${speed.value}×`; };
 
