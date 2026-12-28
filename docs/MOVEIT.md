@@ -1,6 +1,6 @@
 # Against MoveIt 2 and plainmp
 
-Every comparison in full, with the method. The summary is in the [README](../README.md#moveit-2s-pains-measured).
+Every comparison in full, with the method. The summary is in the [README](../README.md#against-moveit-2-measured).
 
 <p align="center">
   <picture>
