@@ -133,6 +133,7 @@ pub fn handle(request: &str) -> String {
                 "diagnose" => diagnose(&req),
                 "ik" => ik_request(&req),
                 "plan" => plan_request(&req),
+                "plan_reach" => plan_reach(&req),
                 "plan_hand" => plan_hand(&req),
                 "bench_pair" => bench_pair(&req),
                 "bench_plan" => bench_plan(&req),
@@ -282,6 +283,35 @@ fn ik(arm: &SerialChain, target: DAffine3, seed: &[f64]) -> Res<Vec<f64>> {
     Err(format!("no IK solution (closest {:.0} mm off)", 1e3 * best))
 }
 
+/// Pose IK from several seeds (`near`, `seed`, home, random restarts),
+/// keeping the solution nearest `near` (in joint space): where IK alone
+/// would return whichever twisted posture it found first.
+fn ik_near(arm: &SerialChain, target: DAffine3, seed: &[f64], near: &[f64]) -> Res<Vec<f64>> {
+    let mut seeds = vec![near.to_vec(), seed.to_vec(), HOME.to_vec()];
+    let mut rng = SplitMix64::new(11);
+    for _ in 0..12 {
+        seeds.push(
+            arm.joints
+                .iter()
+                .map(|j| rng.uniform(j.lower, j.upper))
+                .collect(),
+        );
+    }
+    seeds
+        .iter()
+        .filter_map(|s| arm.solve_pose_ik(target, s, 300).ok())
+        .filter(|r| r.position_error_m < 1e-3 && r.orientation_error_rad < 1e-2)
+        .map(|r| r.q)
+        .min_by(|a, b| dist(a, near).total_cmp(&dist(b, near)))
+        .map_or_else(|| ik(arm, target, seed), Ok)
+}
+
+/// A posture with the hand level and forward, toward `p`: the one hard
+/// scenes keep near.
+fn level_posture(p: DVec3) -> Vec<f64> {
+    vec![p.y.atan2(p.x), 0.4, 0.0, -2.0, 0.0, 0.83, 0.785]
+}
+
 /// One leg of a motion: joint samples every [`DT`], the jaw opening at its
 /// ends, and the object's pose per sample while it moves.
 struct Segment {
@@ -398,6 +428,62 @@ fn transit(
     Ok((q, info))
 }
 
+// ---------------------------------------------------------------- hard scenes
+
+/// A scene with narrow passages, and tool positions to reach in it (the
+/// hand level, its approach [`HARD_APPROACH`], closing along
+/// [`HARD_CLOSING`]): the arm starts at `start`, the goal is `goal`.
+struct HardScene {
+    name: &'static str,
+    boxes: Vec<Aabb>,
+    poses: Vec<[f64; 3]>,
+    start: usize,
+    goal: usize,
+}
+
+const HARD_APPROACH: [f64; 3] = [1.0, 0.0, 0.0];
+const HARD_CLOSING: [f64; 3] = [0.0, 1.0, 0.0];
+
+fn bx(min: [f64; 3], max: [f64; 3]) -> Aabb {
+    Aabb {
+        min_m: DVec3::from(min),
+        max_m: DVec3::from(max),
+    }
+}
+
+/// Cubbies: a 3 x 3 cabinet open toward the arm, each cell 28 cm wide and
+/// 26 cm tall, the hand 21 cm across.
+fn hard_scenes() -> Vec<HardScene> {
+    let table = bx([0.3, -0.8, -0.05], [1.1, 0.8, 0.0]);
+    let (x0, w, h, d, t) = (0.6, 0.28, 0.26, 0.3, 0.015);
+    let (y0, y1, z1) = (-1.5 * w, 1.5 * w, 3.0 * h);
+    let mut cub = vec![table, bx([x0 + d, y0, 0.0], [x0 + d + t, y1, z1])];
+    for i in 0..4 {
+        let y = y0 + w * f64::from(i);
+        cub.push(bx([x0, y - t / 2.0, 0.0], [x0 + d, y + t / 2.0, z1]));
+    }
+    for k in 0..4 {
+        let z = h * f64::from(k);
+        let lo = if k == 0 { 0.0 } else { z - t / 2.0 };
+        cub.push(bx([x0, y0, lo], [x0 + d, y1, z + t / 2.0]));
+    }
+    let cells = vec![
+        [0.70, -w, 0.5 * h + 0.02],
+        [0.70, w, 2.5 * h],
+        [0.70, w, 0.5 * h + 0.02],
+        [0.70, -w, 2.5 * h],
+        [0.72, 0.0, 2.5 * h],
+        [0.70, 0.0, 0.5 * h + 0.02],
+    ];
+    vec![HardScene {
+        name: "cubbies",
+        boxes: cub,
+        poses: cells,
+        start: 0,
+        goal: 1,
+    }]
+}
+
 // ---------------------------------------------------------------- commands
 
 fn init() -> Value {
@@ -424,10 +510,21 @@ fn init() -> Value {
             })
         })
         .collect();
-    let scenes: Vec<Value> = panda_scenes()
+    let mut scenes: Vec<Value> = panda_scenes()
         .iter()
         .map(|(name, b)| json!({ "name": name, "boxes": b.iter().map(box_json).collect::<Vec<_>>() }))
         .collect();
+    for h in hard_scenes() {
+        scenes.push(json!({
+            "name": h.name,
+            "boxes": h.boxes.iter().map(box_json).collect::<Vec<_>>(),
+            "poses": h.poses,
+            "start": h.start,
+            "goal": h.goal,
+            "approach": HARD_APPROACH,
+            "closing": HARD_CLOSING,
+        }));
+    }
     json!({
         "dof": arm.dof(),
         "limits": arm.joints.iter().map(|j| [j.lower, j.upper]).collect::<Vec<_>>(),
@@ -492,7 +589,11 @@ fn ik_request(req: &Value) -> Res<Value> {
         }
         _ => top_down(pos, req["yaw"].as_f64().unwrap_or(0.0)),
     };
-    let q = ik(&arm, target, &seed)?;
+    let q = if req.get("level_near").and_then(Value::as_bool) == Some(true) {
+        ik_near(&arm, target, &seed, &level_posture(pos))?
+    } else {
+        ik(&arm, target, &seed)?
+    };
     Ok(json!({ "q": q }))
 }
 
@@ -519,6 +620,122 @@ fn plan_request(req: &Value) -> Res<Value> {
         .iter()
         .map(|q| arm.end_effector(q).translation.to_array())
         .collect();
+    Ok(json!({ "q": q, "tool_path": tool, "info": info }))
+}
+
+/// How far (m) a reach backs the hand out of where it is, and comes in
+/// to the goal, along the hand's approach axis.
+const REACH_RETREAT_M: f64 = 0.24;
+
+/// A reach into a narrow place, the way a cell would program it: the hand
+/// backs straight out along its approach axis, a planned transit takes it
+/// to the same distance in front of the goal, and it goes straight in.
+/// Every leg is checked continuously; where a straight leg is not clear,
+/// the whole motion is planned as one transit instead.
+fn plan_reach(req: &Value) -> Res<Value> {
+    let arm = arm();
+    let start = joints(&req["start"], &arm)?;
+    let scene = boxes(&req["boxes"])?;
+    let seed = req["seed"].as_u64().unwrap_or(1);
+    let z = vec3(&req["approach"])?.normalize();
+    let x = vec3(&req["closing"])?;
+    let x = (x - z * x.dot(z)).normalize();
+    let goal = DAffine3 {
+        matrix3: DMat3::from_cols(x, z.cross(x), z),
+        translation: vec3(&req["pos"])?,
+    };
+    let problem = static_problem(&arm, &scene, start.clone(), start.clone());
+    let clear = |from: &[f64], path: &[Vec<f64>]| {
+        let mut a = from.to_vec();
+        path.iter().all(|b| {
+            let ok = problem.segment_is_clear(&a, b, 0.0, 0.1);
+            a.clone_from(b);
+            ok
+        })
+    };
+    let secs = REACH_RETREAT_M / 0.12;
+    let legs = (|| -> Res<Option<[Vec<Vec<f64>>; 3]>> {
+        let here = arm.end_effector(&start);
+        let back = DAffine3 {
+            matrix3: here.matrix3,
+            translation: here.translation - here.matrix3.z_axis * REACH_RETREAT_M,
+        };
+        let out = tool_line(&arm, &start, back, secs)?;
+        let out_end = out.last().cloned().unwrap_or_else(|| start.clone());
+        let front = DAffine3 {
+            matrix3: goal.matrix3,
+            translation: goal.translation - z * REACH_RETREAT_M,
+        };
+        let q_front = ik_near(&arm, front, &out_end, &out_end)?;
+        let inward = tool_line(&arm, &q_front, goal, secs)?;
+        if !clear(&start, &out) || !clear(&q_front, &inward) {
+            return Ok(None);
+        }
+        // across the front: the hand slid straight there if that is clear,
+        // else a planned transit
+        let front_from = arm.end_effector(&out_end);
+        let span = (front.translation - front_from.translation).length();
+        let slide = tool_line(&arm, &out_end, front, (span / 0.2).max(0.6))
+            .ok()
+            .filter(|path| {
+                let jumps = path.windows(2).all(|w| dist(&w[0], &w[1]) < 0.2);
+                jumps && clear(&out_end, path)
+            });
+        let (mid, inward) = match slide {
+            Some(path) => {
+                let end = path.last().cloned().unwrap_or_else(|| out_end.clone());
+                let inward = tool_line(&arm, &end, goal, secs)?;
+                if !clear(&end, &inward) {
+                    return Ok(None);
+                }
+                (path, inward)
+            }
+            None => (transit(&arm, &scene, &out_end, &q_front, seed)?.0, inward),
+        };
+        Ok(Some([out, mid, inward]))
+    })();
+    let (segs, how) = match legs {
+        Ok(Some([out, mid, inward])) => {
+            let seg = |label: &str, q: Vec<Vec<f64>>| Segment {
+                label: label.into(),
+                q,
+                opening: [OPEN_M, OPEN_M],
+                object: None,
+            };
+            (
+                vec![seg("out", out), seg("across", mid), seg("in", inward)],
+                "out, across, in",
+            )
+        }
+        _ => {
+            let q_goal = ik_near(&arm, goal, &start, &level_posture(goal.translation))?;
+            let (q, _) = transit(&arm, &scene, &start, &q_goal, seed)?;
+            (
+                vec![Segment {
+                    label: String::new(),
+                    q,
+                    opening: [OPEN_M, OPEN_M],
+                    object: None,
+                }],
+                "one transit",
+            )
+        }
+    };
+    let paced = cell_paced(&arm, &start, segs);
+    let q: Vec<Vec<f64>> = paced.into_iter().flat_map(|s| s.q).collect();
+    let way: Vec<&[f64]> = std::iter::once(start.as_slice())
+        .chain(q.iter().map(Vec::as_slice))
+        .collect();
+    let length: f64 = way.windows(2).map(|w| dist(w[0], w[1])).sum();
+    let tool: Vec<[f64; 3]> = q
+        .iter()
+        .map(|q| arm.end_effector(q).translation.to_array())
+        .collect();
+    let info = json!({
+        "proposer": how,
+        "duration_s": q.len() as f64 * DT,
+        "path_rad": length,
+    });
     Ok(json!({ "q": q, "tool_path": tool, "info": info }))
 }
 
@@ -4003,6 +4220,73 @@ mod tests {
         let d = call(json!({"cmd": "diagnose", "start": start, "goal": HOME, "boxes": [block]}));
         assert!(!d["goal"].as_array().unwrap().is_empty(), "{d}");
         assert_eq!(d["summary"].as_str(), Some(e), "{d}");
+    }
+
+    #[test]
+    fn hard_scenes_reach_their_poses_and_plan_between_them() {
+        let init = call(json!({"cmd": "init"}));
+        for name in ["cubbies"] {
+            let s = init["scenes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == name)
+                .unwrap();
+            let ik = |k: &Value| {
+                call(
+                    json!({"cmd": "ik", "pos": s["poses"][k.as_u64().unwrap() as usize],
+                    "approach": s["approach"], "closing": s["closing"], "seed": HOME}),
+                )["q"]
+                    .clone()
+            };
+            let (start, goal) = (ik(&s["start"]), ik(&s["goal"]));
+            assert!(start.is_array() && goal.is_array(), "{name}");
+            for q in [&start, &goal] {
+                let c = call(json!({"cmd": "check", "q": q, "boxes": s["boxes"]}));
+                assert_eq!(c["colliding"], false, "{name}: {c}");
+            }
+            let p = call(json!({"cmd": "plan", "start": start, "goal": goal, "boxes": s["boxes"]}));
+            assert!(p["q"].as_array().unwrap().len() > 5, "{name}: {p}");
+        }
+    }
+
+    #[test]
+    fn reaches_cubby_to_cubby_out_across_and_in() {
+        let init = call(json!({"cmd": "init"}));
+        let s = init["scenes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "cubbies")
+            .unwrap();
+        let a = arm();
+        let start = call(
+            json!({"cmd": "ik", "pos": s["poses"][0], "approach": s["approach"],
+            "closing": s["closing"], "seed": HOME, "level_near": true}),
+        )["q"]
+            .clone();
+        let goal = floats(&s["poses"][1]).unwrap();
+        let r = call(
+            json!({"cmd": "plan_reach", "start": start, "pos": s["poses"][1],
+            "approach": s["approach"], "closing": s["closing"], "boxes": s["boxes"]}),
+        );
+        assert_eq!(r["info"]["proposer"], "out, across, in", "{}", r["info"]);
+        let q: Vec<Vec<f64>> = serde_json::from_value(r["q"].clone()).unwrap();
+        let end = a.end_effector(q.last().unwrap());
+        assert!((end.translation - DVec3::from_slice(&goal)).length() < 2e-3);
+        assert!(
+            end.matrix3.z_axis.dot(DVec3::X) > 0.999,
+            "the hand ends level"
+        );
+        // every sample clear of the cabinet, checked continuously between them
+        let scene = boxes(&s["boxes"]).unwrap();
+        let start: Vec<f64> = serde_json::from_value(start).unwrap();
+        let p = static_problem(&a, &scene, start.clone(), start.clone());
+        let mut prev = start;
+        for b in &q {
+            assert!(p.segment_is_clear(&prev, b, 0.0, 0.1));
+            prev.clone_from(b);
+        }
     }
 
     #[test]
