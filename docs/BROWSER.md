@@ -461,6 +461,9 @@ built by `tools/visual/panda_glb.py` from moveit_resources_panda_description;
 BSD, meshes from Franka Emika, Apache-2.0). The planner checks it as convex
 hulls of its collision meshes: add `?hulls` to the page's address to see
 those instead.
+Both pages stand their robots in the same cell (`web/site/cell.js`): a floor
+mat inside safety tape, a fence of clear panels, walls and parts racks. On
+the "Your robot" page it is sized to the arm's reach.
 The page is `web/site`, the module `web/src/lib.rs`; build it with
 `web/build.sh` (Rust's `wasm32-unknown-unknown` target and npm, for
 three.js) and serve `web/site` with any static server.

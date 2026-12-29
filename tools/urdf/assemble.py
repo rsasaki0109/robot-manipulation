@@ -25,6 +25,10 @@ def take(name, title, sub, slow=0.5):
     return out
 
 
+def pieces(stats):
+    return int(re.search(r'collision(\d+) convex pieces', stats).group(1))
+
+
 def ms(plans):
     v = sorted(float(re.search(r'in ([\d.]+) ms', p).group(1)) for p in plans)
     return f'{v[0]:g}–{v[-1]:g} ms'
@@ -39,7 +43,7 @@ pieces = [
     still(f'{D}/so101/f_0060.jpg', 2.5, 'Any arm, from its URDF',
           'Drop the folder  ·  no SRDF, no MoveIt config package  ·  in the browser', f'{D}/title.mp4')[0],
     take('so101', 'SO-101 (LeRobot): its folder, nothing else',
-         f'Meshes in 28 convex pieces · loaded {loaded(s["stats"]):.1f} s · plans {ms(s["plans"])}'),
+         f'Meshes in {pieces(s["stats"])} convex pieces · loaded {loaded(s["stats"]):.1f} s · plans {ms(s["plans"])}'),
     take('g1', 'Unitree G1: the arm named',
          f'Base and tip typed in · loaded {loaded(g["stats"]):.1f} s · plans {ms(g["plans"])}'),
     still(f'{D}/g1/f_{len(json.load(open(f"{D}/g1/frames.json"))) - 1:04d}.jpg', 3,
