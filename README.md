@@ -7,7 +7,7 @@ In Rust; runs as a MoveIt 2 plugin, as a crate, or in your browser.**
 <p align="center">
   <a href="docs/reel.mp4"><picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/reel.png">
-    <img src="docs/reel.gif" alt="A montage. MoveIt 2's own trajectory steps the Panda's hand through a 6 mm panel; this planner goes over it. MoveIt 2 takes the SO-101 up through a shelf board; this planner comes out from under it first. The Panda goes around where a hand will be; a failed plan is explained by name, the links in the post lit red; the SO-101 is planned from its URDF folder in the browser; the arm probes a bar before it grasps it; two arms lay a towel flat. Closing card: median 1.2 ms, 0 collisions, a drop-in MoveIt 2 plugin" width="800">
+    <img src="docs/reel.gif" alt="Same query, side by side: MoveIt 2's own trajectory takes the Panda's hand through a 6 mm panel (COLLISION) while this planner's goes over it (NO COLLISION); the same for the SO-101 and a shelf board. Then quick cuts: it plans around where a hand will be, tells why a plan failed, plans any arm from its URDF in the browser, feels a bar before grasping it, and lays a towel flat with two arms. Closing card: median 1.1–1.5 ms inside MoveIt 2, 0 colliding paths, a drop-in MoveIt 2 plugin" width="800">
   </picture></a>
   <br><sub>Every clip is planned live in the browser demo. The MoveIt 2 clips replay MoveIt's own trajectories, checked frame by frame (<a href="docs/reel.mp4">MP4</a>, <a href="tools/reel">how</a>).</sub>
 </p>
