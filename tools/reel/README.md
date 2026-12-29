@@ -1,7 +1,9 @@
 # The README's opening montage
 
-`docs/reel.{gif,mp4,png}` (36 s): fast cuts of what sets the planner apart
-from MoveIt 2, each with a large caption.
+`docs/reel.{gif,mp4,png}` (24 s). It opens on the same query side by side:
+MoveIt 2's own trajectory on the left cuts the obstacle, this planner's on
+the right does not (a 6 mm panel on the Panda, then a shelf board on the
+SO-101). Quick cuts follow of what else it does, then the numbers.
 
 It is cut from what the other videos captured, so capture those first:
 the page frames of `tools/moveit`, `tools/shelves` and `tools/urdf`, and
