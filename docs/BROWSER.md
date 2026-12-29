@@ -438,7 +438,29 @@ on the capture machine than the page reports, so that part says only "sped up".<
   <img src="web-cloth.png" alt="The Cloth tab: the Panda has pinched a corner of a white towel with blue bands and is lifting it to fold it onto the opposite corner, marked by a blue ring" width="900">
 </p>
 
-The arm is drawn from the same convex hulls it is collision-checked with.
+### Cubbies: a hard scene
+
+Choose **cubbies (narrow, hard)** in the Plan tab. It is a 3 x 3 cabinet
+of cells 28 cm wide and 26 cm tall. The hand is 21 cm across, so it clears
+each side by about 3.5 cm. The arm starts with its hand level in one cell,
+and the goal is another; Random goal picks another cell. The page plans it
+the way a cell would be programmed (`plan_reach`):
+- straight out along the hand's approach;
+- across the cabinet's face, straight if that is clear, else a planned
+  transit;
+- straight in.
+
+Every leg is checked continuously. If a straight leg is not clear, the
+whole move becomes one planned transit. It plans in 7–25 ms on a desktop
+(the module's tests, natively), and somewhat slower in the browser.
+
+### How it is drawn
+
+The arm is drawn from the Panda's visual meshes (`web/site/panda_visual.glb`,
+built by `tools/visual/panda_glb.py` from moveit_resources_panda_description;
+BSD, meshes from Franka Emika, Apache-2.0). The planner checks it as convex
+hulls of its collision meshes: add `?hulls` to the page's address to see
+those instead.
 The page is `web/site`, the module `web/src/lib.rs`; build it with
 `web/build.sh` (Rust's `wasm32-unknown-unknown` target and npm, for
 three.js) and serve `web/site` with any static server.

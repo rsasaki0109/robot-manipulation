@@ -1,9 +1,12 @@
 // Interactive simulation: the robot_manipulation planner (WebAssembly,
-// built from ../src) drives a Franka Panda drawn from its collision hulls.
+// built from ../src) drives a Franka Panda, drawn from its visual meshes
+// (panda_visual.glb; ?hulls draws the collision hulls the planner checks).
 import * as THREE from 'three';
 import { RoomEnvironment } from './vendor/three/RoomEnvironment.js';
 import { OrbitControls } from './vendor/three/OrbitControls.js';
 import { TransformControls } from './vendor/three/TransformControls.js';
+import { GLTFLoader } from './vendor/three/GLTFLoader.js';
+import { MeshoptDecoder } from './vendor/three/meshopt_decoder.module.js';
 
 // ------------------------------------------------------------------ wasm
 
@@ -85,7 +88,7 @@ renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 view.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0xdce2e7);
+scene.background = new THREE.Color(0xc9d0d6);
 scene.fog = new THREE.Fog(scene.background, 3.6, 10);
 const room = new RoomEnvironment();
 const pmrem = new THREE.PMREMGenerator(renderer);
@@ -142,32 +145,182 @@ const epoxy = surfaceMap(512, (g) => {
 });
 epoxy.wrapS = epoxy.wrapT = THREE.RepeatWrapping;
 epoxy.repeat.set(20, 20);
+// ---- the cell: a lab floor, a fenced work cell, walls with panels and lights
 const floor = new THREE.Mesh(new THREE.PlaneGeometry(32, 32),
-  new THREE.MeshStandardMaterial({ color: 0xc1cad2, map: epoxy, roughness: 0.52 }));
+  new THREE.MeshStandardMaterial({ color: 0x6f7880, map: epoxy, roughness: 0.42 }));
 floor.position.z = FLOOR_Z;
 floor.receiveShadow = true;
 scene.add(floor);
 
+// the cell's floor mat and the yellow-and-black tape round it
+const CELL = { x0: -0.95, x1: 2.3, y0: -1.95, y1: 1.75 };
+const cellW = CELL.x1 - CELL.x0, cellD = CELL.y1 - CELL.y0;
+const cellMid = [(CELL.x0 + CELL.x1) / 2, (CELL.y0 + CELL.y1) / 2];
+const matTex = surfaceMap(512, (g) => {
+  g.fillStyle = '#c4cad0';
+  g.fillRect(0, 0, 512, 512);
+  g.strokeStyle = 'rgba(70,80,90,0.18)';
+  g.lineWidth = 2;
+  for (let i = 0; i <= 512; i += 64) {
+    g.beginPath(); g.moveTo(i, 0); g.lineTo(i, 512); g.stroke();
+    g.beginPath(); g.moveTo(0, i); g.lineTo(512, i); g.stroke();
+  }
+});
+matTex.wrapS = matTex.wrapT = THREE.RepeatWrapping;
+matTex.repeat.set(cellW / 2, cellD / 2);
+const mat = new THREE.Mesh(new THREE.PlaneGeometry(cellW, cellD),
+  new THREE.MeshStandardMaterial({ color: 0xffffff, map: matTex, roughness: 0.6 }));
+mat.position.set(cellMid[0], cellMid[1], FLOOR_Z + 0.002);
+mat.receiveShadow = true;
+scene.add(mat);
+const hazard = surfaceMap(256, (g) => {
+  g.fillStyle = '#f2c230';
+  g.fillRect(0, 0, 256, 256);
+  g.fillStyle = '#1b1d20';
+  for (let i = -256; i < 512; i += 64) {
+    g.beginPath(); g.moveTo(i, 0); g.lineTo(i + 32, 0); g.lineTo(i + 32 + 256, 256); g.lineTo(i + 256, 256); g.fill();
+  }
+});
+hazard.wrapS = THREE.RepeatWrapping;
+for (const [w, x, y, rot] of [
+  [cellW + 0.1, cellMid[0], CELL.y0, 0], [cellW + 0.1, cellMid[0], CELL.y1, 0],
+  [cellD + 0.1, CELL.x0, cellMid[1], Math.PI / 2], [cellD + 0.1, CELL.x1, cellMid[1], Math.PI / 2]]) {
+  const t = hazard.clone();
+  t.repeat.set(w / 0.1, 1);
+  t.needsUpdate = true;
+  const tape = new THREE.Mesh(new THREE.PlaneGeometry(w, 0.05),
+    new THREE.MeshStandardMaterial({ map: t, roughness: 0.55 }));
+  tape.position.set(x, y, FLOOR_Z + 0.004);
+  tape.rotation.z = rot;
+  tape.receiveShadow = true;
+  scene.add(tape);
+}
+
+// a safety fence just outside the tape: black posts, rails and clear panels
+const postMat = new THREE.MeshStandardMaterial({ color: 0x23272d, roughness: 0.45, metalness: 0.5 });
+const panelMat = new THREE.MeshPhysicalMaterial({ color: 0xd8e6f0, transparent: true, opacity: 0.16,
+  roughness: 0.08, metalness: 0, depthWrite: false, side: THREE.DoubleSide });
+const FENCE_H = 1.9, FENCE_OUT = 0.12;
+function fenceSide(a, b) {
+  const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+  const n = Math.max(1, Math.round(len / 1.0));
+  const dir = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+  const ang = Math.atan2(dir[1], dir[0]);
+  for (let i = 0; i <= n; i++) {
+    const p = [a[0] + dir[0] * len * i / n, a[1] + dir[1] * len * i / n];
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.035, FENCE_H), postMat);
+    post.position.set(p[0], p[1], FLOOR_Z + FENCE_H / 2);
+    post.castShadow = true;
+    scene.add(post);
+  }
+  for (const z of [0.08, FENCE_H - 0.02, 1.05]) {
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(len, 0.022, 0.022), postMat);
+    rail.position.set((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, FLOOR_Z + z);
+    rail.rotation.z = ang;
+    scene.add(rail);
+  }
+  const panel = new THREE.Mesh(new THREE.PlaneGeometry(len, FENCE_H - 0.12), panelMat);
+  panel.position.set((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, FLOOR_Z + FENCE_H / 2 + 0.03);
+  panel.rotation.set(Math.PI / 2, ang, 0, 'ZXY');
+  panel.rotation.order = 'ZXY';
+  panel.rotation.z = ang;
+  scene.add(panel);
+}
+{
+  const [x0, x1, y0, y1] = [CELL.x0 - FENCE_OUT, CELL.x1 + FENCE_OUT, CELL.y0 - FENCE_OUT, CELL.y1 + FENCE_OUT];
+  fenceSide([x0, y0], [x0, y1]);
+  fenceSide([x0, y1], [x1, y1]);
+  fenceSide([x0, y0], [x1, y0]);
+  fenceSide([x1, y0], [x1, y1]);
+}
+
 // Back-facing walls leave the work area visible when orbiting outside.
+const wallTex = surfaceMap(512, (g) => {
+  g.fillStyle = '#d3d9de';
+  g.fillRect(0, 0, 512, 512);
+  g.fillStyle = 'rgba(60,70,80,0.22)';
+  for (let x = 0; x < 512; x += 128) g.fillRect(x, 0, 3, 512);
+});
+wallTex.wrapS = wallTex.wrapT = THREE.RepeatWrapping;
+wallTex.repeat.set(7, 1);
 const walls = new THREE.Mesh(new THREE.BoxGeometry(7, 8, 5),
-  new THREE.MeshStandardMaterial({ color: 0xdbe1e6, side: THREE.BackSide }));
+  new THREE.MeshStandardMaterial({ color: 0xffffff, map: wallTex, roughness: 0.85, side: THREE.BackSide }));
 walls.position.z = FLOOR_Z + 2.49;
 scene.add(walls);
 const skirting = new THREE.Mesh(new THREE.BoxGeometry(6.98, 7.98, 0.14),
-  new THREE.MeshStandardMaterial({ color: 0x788693, side: THREE.BackSide }));
+  new THREE.MeshStandardMaterial({ color: 0x3b434b, side: THREE.BackSide }));
 skirting.position.z = FLOOR_Z + 0.06;
 scene.add(skirting);
+// a band of light along the walls, and a darker dado below it
+const ledMatWall = new THREE.MeshBasicMaterial({ color: 0xf4f8ff });
+const dado = new THREE.Mesh(new THREE.BoxGeometry(6.97, 7.97, 1.0),
+  new THREE.MeshStandardMaterial({ color: 0x8a96a1, roughness: 0.7, side: THREE.BackSide }));
+dado.position.z = FLOOR_Z + 0.5;
+scene.add(dado);
+const strip = new THREE.Mesh(new THREE.BoxGeometry(6.96, 7.96, 0.05), new THREE.MeshBasicMaterial({ color: 0xf4f8ff, side: THREE.BackSide }));
+strip.position.z = FLOOR_Z + 2.35;
+scene.add(strip);
+
+// beyond the fence: a parts rack against the back wall, and a tool cart
+const rackMat = new THREE.MeshStandardMaterial({ color: 0x46505a, roughness: 0.5, metalness: 0.4 });
+const binColors = [0x4b6b8c, 0x5d6873, 0x6f7a85, 0x4b6b8c];
+function rack(x, y, rot) {
+  const g = new THREE.Group();
+  for (const sx of [-0.9, 0.9]) for (const sy of [-0.25, 0.25]) {
+    const up = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 2.0), rackMat);
+    up.position.set(sx, sy, 1.0);
+    g.add(up);
+  }
+  let k = 0;
+  for (const z of [0.3, 0.85, 1.4, 1.95]) {
+    const shelf = new THREE.Mesh(new THREE.BoxGeometry(1.85, 0.55, 0.03),
+      new THREE.MeshStandardMaterial({ color: 0x9aa4ad, roughness: 0.6, metalness: 0.3 }));
+    shelf.position.set(0, 0, z);
+    g.add(shelf);
+    if (z > 1.9) continue;
+    for (let i = 0; i < 5; i++) {
+      const bin = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.42, 0.22),
+        new THREE.MeshStandardMaterial({ color: binColors[(k++ * 7 + i) % 4], roughness: 0.55 }));
+      bin.position.set(-0.72 + i * 0.36, 0.02, z + 0.125);
+      g.add(bin);
+    }
+  }
+  g.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+  g.position.set(x, y, FLOOR_Z);
+  g.rotation.z = rot;
+  scene.add(g);
+}
+rack(-3.1, 1.6, Math.PI / 2);
+rack(0.6, 3.6, 0);
+rack(-1.6, -3.6, Math.PI);
+
 const grid = new THREE.GridHelper(8, 32, 0x30363d, 0x22272e);
 grid.rotation.x = Math.PI / 2;
 grid.position.z = FLOOR_Z + 0.001;
 grid.visible = false;
 scene.add(grid);
-// pedestal under the arm (drawn only: it is below the base)
-const pedestal = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, -FLOOR_Z, 32),
-  new THREE.MeshStandardMaterial({ color: 0x65717e, roughness: 0.34, metalness: 0.7 }));
-pedestal.rotation.x = Math.PI / 2;
+// the arm's stand (drawn only: it is below the base): a square column on a
+// bolted base plate, with a mounting plate under the arm
+const standMat = new THREE.MeshStandardMaterial({ color: 0x3a4149, roughness: 0.38, metalness: 0.65 });
+const plateMat = new THREE.MeshStandardMaterial({ color: 0x8e979f, roughness: 0.3, metalness: 0.85 });
+const pedestal = new THREE.Group();
+{
+  const h = -FLOOR_Z;
+  const column = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.22, h - 0.05), standMat);
+  const foot = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.5, 0.025), plateMat);
+  foot.position.z = -h / 2 + 0.0125;
+  const top = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.28, 0.02), plateMat);
+  top.position.z = h / 2 - 0.01;
+  pedestal.add(column, foot, top);
+  for (const sx of [-0.2, 0.2]) for (const sy of [-0.2, 0.2]) {
+    const bolt = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.012, 12), standMat);
+    bolt.rotation.x = Math.PI / 2;
+    bolt.position.set(sx, sy, -h / 2 + 0.03);
+    pedestal.add(bolt);
+  }
+  pedestal.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+}
 pedestal.position.z = FLOOR_Z / 2;
-pedestal.castShadow = pedestal.receiveShadow = true;
 scene.add(pedestal);
 
 const v3 = (a) => new THREE.Vector3(a[0], a[1], a[2]);
@@ -202,8 +355,46 @@ const hullGeometry = INIT.hulls.map((h) => {
   return g;
 });
 
+// The Panda's visual meshes (tools/visual/panda_glb.py): nodes `LINK:CLASS:part`,
+// in the chain link's frame, the fingers closed. Null if they do not load.
+const SHOW_HULLS = new URLSearchParams(location.search).has('hulls');
+const VISUAL = SHOW_HULLS ? null : await new GLTFLoader().setMeshoptDecoder(MeshoptDecoder)
+  .loadAsync('panda_visual.glb')
+  .then((gltf) => {
+    gltf.scene.updateMatrixWorld(true);
+    const parts = [];
+    gltf.scene.traverse((o) => {
+      if (!o.isMesh) return;
+      // three.js drops the colons from node names: `0:white:link0` reads `0whitelink0`
+      const NAME = /^(\d+):?(white|dark|red):?([a-z]+)/;
+      let named = o;
+      while (named && !NAME.test(named.name)) named = named.parent;
+      if (!named) return;
+      const [, link, cls, part] = NAME.exec(named.name);
+      // gltfpack quantizes: unpack to floats, then bake in the node's transform
+      const g = new THREE.BufferGeometry();
+      for (const name of ['position', 'normal']) {
+        const at = o.geometry.attributes[name];
+        if (!at) continue;
+        const out = new Float32Array(at.count * 3);
+        for (let i = 0; i < at.count; i++) {
+          out[3 * i] = at.getX(i); out[3 * i + 1] = at.getY(i); out[3 * i + 2] = at.getZ(i);
+        }
+        g.setAttribute(name, new THREE.BufferAttribute(out, 3));
+      }
+      g.setIndex(o.geometry.index);
+      g.applyMatrix4(o.matrixWorld);
+      if (!g.attributes.normal) g.computeVertexNormals();
+      g.computeBoundingSphere();
+      const side = part.startsWith('finger') ? Math.sign(g.boundingSphere.center.dot(v3(INIT.jaw_axis))) : 0;
+      parts.push({ link: +link, cls, geometry: g, side });
+    });
+    return parts;
+  })
+  .catch((e) => { console.warn('visual meshes not loaded, drawing hulls', e); return null; });
+
 class Arm {
-  constructor(materials, { shadows = true, which = 1 } = {}) {
+  constructor(materials, { shadows = true, which = 1, visual = null } = {}) {
     this.which = which;
     this.links = [];
     this.fingers = [];
@@ -215,13 +406,23 @@ class Arm {
       this.links.push(g);
       this.group.add(g);
     }
-    INIT.hulls.forEach((h, k) => {
-      const m = new THREE.Mesh(hullGeometry[k], materials(h));
-      m.castShadow = shadows;
-      m.receiveShadow = shadows;
-      this.links[h.link].add(m);
-      if (h.finger !== 0) this.fingers.push({ mesh: m, side: h.finger });
-    });
+    if (visual && VISUAL) {
+      for (const p of VISUAL) {
+        const m = new THREE.Mesh(p.geometry, visual[p.cls] ?? visual.white);
+        m.castShadow = shadows;
+        m.receiveShadow = shadows;
+        this.links[p.link].add(m);
+        if (p.side !== 0) this.fingers.push({ mesh: m, side: p.side });
+      }
+    } else {
+      INIT.hulls.forEach((h, k) => {
+        const m = new THREE.Mesh(hullGeometry[k], materials(h));
+        m.castShadow = shadows;
+        m.receiveShadow = shadows;
+        this.links[h.link].add(m);
+        if (h.finger !== 0) this.fingers.push({ mesh: m, side: h.finger });
+      });
+    }
     scene.add(this.group);
     this.q = HOME.slice();
     this.opening = OPEN;
@@ -237,7 +438,7 @@ class Arm {
     });
     this.q = q.slice();
     this.opening = opening;
-    // the collision hulls hold the fingers closed: slide them apart
+    // the meshes hold the fingers closed: slide them apart
     const axis = v3(INIT.jaw_axis);
     for (const f of this.fingers) f.mesh.position.copy(axis).multiplyScalar(f.side * opening / 2);
     this.tool = frameMatrix(fk.tool);
@@ -250,11 +451,13 @@ const linkMat = new THREE.MeshPhysicalMaterial({
   color: 0xf3f4f5, roughness: 0.36, metalness: 0.09, clearcoat: 0.28, clearcoatRoughness: 0.24,
 });
 const darkMat = new THREE.MeshStandardMaterial({ color: 0x202329, roughness: 0.46, metalness: 0.18 });
-const arm = new Arm((h) => (h.name.includes('hand') || h.link === 7 ? darkMat : linkMat));
+const ledMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0x58a6ff, emissiveIntensity: 1.4, roughness: 0.3 });
+const pandaLook = { white: linkMat, dark: darkMat, red: ledMat };
+const arm = new Arm((h) => (h.name.includes('hand') || h.link === 7 ? darkMat : linkMat), { visual: pandaLook });
 arm.set(HOME);
 
 // the second arm, across the table (Cloth tab only)
-const arm2 = new Arm((h) => (h.name.includes('hand') || h.link === 7 ? darkMat : linkMat), { which: 2 });
+const arm2 = new Arm((h) => (h.name.includes('hand') || h.link === 7 ? darkMat : linkMat), { which: 2, visual: pandaLook });
 arm2.set(HOME);
 arm2.visible = false;
 
@@ -465,7 +668,29 @@ const modes = {};
   group.add(goal);
 
   const sceneSel = $('scene');
-  for (const s of INIT.scenes) sceneSel.add(new Option(s.name.replace('_', ' + '), s.name));
+  for (const s of INIT.scenes) {
+    sceneSel.add(new Option(s.poses ? `${s.name} (narrow, hard)` : s.name.replace('_', ' + '), s.name));
+  }
+  // A hard scene has tool positions to reach, the hand level: the arm
+  // starts at one, the goal is another; Random goal picks another.
+  let preset = null;
+  let poseIdx = 0;
+  const HARD_VIEWS = {
+    cubbies: { pos: [-0.55, -1.25, 1.05], target: [0.62, 0.0, 0.36] },
+  };
+  const cabinetMat = new THREE.MeshStandardMaterial({ color: 0xe9e4da, roughness: 0.55 });
+  const presetIk = (k, seed) => call({ cmd: 'ik', pos: preset.poses[k], approach: preset.approach,
+    closing: preset.closing, seed, level_near: true });
+  const goalIk = (seed) => (preset
+    ? call({ cmd: 'ik', pos: goal.position.toArray(), approach: preset.approach, closing: preset.closing, seed,
+      level_near: true })
+    : call({ cmd: 'ik', pos: goal.position.toArray(), yaw: yaw(), seed }));
+  function orientGoal() {
+    if (!preset) { goal.rotation.set(0, 0, yaw()); return; }
+    // the marker's closing axis is its x, its approach its -z
+    const x = v3(preset.closing), z = v3(preset.approach).negate();
+    goal.setRotationFromMatrix(new THREE.Matrix4().makeBasis(x, z.clone().cross(x), z));
+  }
   sceneSel.value = 'table_post';
 
   // a hand resting in the workspace (drawn as the sphere the planner sees)
@@ -487,6 +712,20 @@ const modes = {};
     for (const m of meshes) group.add(m);
     legs.visible = s.boxes.some(isTable);
     goal.visible = true;
+    preset = s.poses ? s : null;
+    if (preset) {
+      // looking past the arm into the openings
+      const v = HARD_VIEWS[s.name];
+      if (v) { camera.position.set(...v.pos); orbit.target.set(...v.target); orbit.update(); }
+      for (const m of meshes) if (!isTable(boxOf(m))) m.material = cabinetMat;
+      try {
+        const q = presetIk(s.start, HOME).q;
+        arm.set(q, OPEN);
+      } catch (e) { /* leave the arm where it is */ }
+      poseIdx = s.goal;
+      goal.position.fromArray(s.poses[poseIdx]);
+      ghostQ = null;
+    }
     updateGhost();
   }
   const legs = tableLegs();
@@ -521,9 +760,9 @@ const modes = {};
     pending = true;
     requestAnimationFrame(() => {
       pending = false;
-      goal.rotation.set(0, 0, yaw());
+      orientGoal();
       try {
-        const r = call({ cmd: 'ik', pos: goal.position.toArray(), yaw: yaw(), seed: ghostQ ?? arm.q });
+        const r = goalIk(ghostQ ?? arm.q);
         ghostQ = r.q;
         const c = call({ cmd: 'check', q: ghostQ, boxes: boxes() });
         ghost.set(ghostQ, OPEN);
@@ -631,7 +870,11 @@ const modes = {};
         $('handblind').disabled = !lastBlind;
         return;
       }
-      const r = call({ cmd: 'plan', start: arm.q, goal: goalQ, boxes: boxes(), seed: seed++ });
+      // a hard scene: out of where the hand is, across, and in, the hand level
+      const r = preset
+        ? call({ cmd: 'plan_reach', start: arm.q, pos: goal.position.toArray(), approach: preset.approach,
+          closing: preset.closing, boxes: boxes(), seed: seed++ })
+        : call({ cmd: 'plan', start: arm.q, goal: goalQ, boxes: boxes(), seed: seed++ });
       const ms = performance.now() - t0;
       if (pathLine) group.remove(pathLine);
       if (benchLines) { group.remove(benchLines); benchLines = null; }
@@ -639,9 +882,10 @@ const modes = {};
         new THREE.LineBasicMaterial({ color: 0x58a6ff }));
       group.add(pathLine);
       stats([
-        ['planner', r.info.proposer === 'direct_joint' ? 'straight joint path' : 'RRT-Connect + shortcuts'],
+        ['planner', preset ? (r.info.proposer === 'one transit' ? 'one planned transit' : 'straight out, across, straight in')
+          : r.info.proposer === 'direct_joint' ? 'straight joint path' : 'RRT-Connect + shortcuts'],
         ['planning time', `${ms.toFixed(1)} ms (in your browser)`],
-        ['joint path', `${r.info.path_rad.toFixed(2)} rad · ${r.info.waypoints} waypoints`],
+        ['joint path', `${r.info.path_rad.toFixed(2)} rad${r.info.waypoints ? ` · ${r.info.waypoints} waypoints` : ''}`],
         ['duration', `${r.info.duration_s.toFixed(2)} s at a real cell's pace`],
         ['collision check', 'continuous: every edge certified, not sampled'],
       ]);
@@ -860,6 +1104,14 @@ const modes = {};
       + '<span><i style="background:var(--orange)"></i>RRT-Connect + shortcuts</span><span>| median</span></div>';
   }
   $('randgoal').onclick = () => {
+    if (preset) {
+      const n = preset.poses.length;
+      poseIdx = (poseIdx + 1 + Math.floor(Math.random() * (n - 1))) % n;
+      goal.position.fromArray(preset.poses[poseIdx]);
+      ghostQ = null;
+      updateGhost();
+      return;
+    }
     for (let k = 0; k < 40; k++) {
       goal.position.set(0.3 + 0.45 * Math.random(), -0.5 + Math.random(), 0.05 + 0.6 * Math.random());
       $('yaw').value = Math.round(-90 + 180 * Math.random());
