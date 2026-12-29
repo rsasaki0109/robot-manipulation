@@ -56,7 +56,10 @@ fn main() {
             continue;
         }
         let own = |i: usize| p.arms[i].segment_is_clear(&start[i], &goal[i], 0.0, 0.5);
-        if !own(0) || !own(1) || p.arms_stay_apart([&start[0], &start[1]], [&goal[0], &goal[1]], 0.5) {
+        if !own(0)
+            || !own(1)
+            || p.arms_stay_apart([&start[0], &start[1]], [&goal[0], &goal[1]], 0.5)
+        {
             continue;
         }
         let t = Instant::now();

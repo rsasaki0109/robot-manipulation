@@ -420,12 +420,14 @@ fn dual_handover(req: &Value) -> Res<Value> {
     let scene = scene(req)?;
     let from = both(req, "q")?;
     let [a, b] = arms();
-    // the bar: 40 x 3.5 x 3.5 cm, along y
+    // the bar: 40 x 3.5 x 3.5 cm, along x (from arm to arm)
     let (len, w) = (0.40, 0.035);
-    let start_c = DVec3::new(0.42, -0.26, w / 2.0);
-    let meet_c = DVec3::new(0.56, 0.0, 0.30);
-    let end_c = DVec3::new(0.66, 0.27, w / 2.0);
-    let off = DVec3::new(0.0, 0.14, 0.0); // each hand this far along the bar from its middle
+    let start_c = DVec3::new(0.5, -0.28, w / 2.0);
+    let meet_c = DVec3::new(0.525, 0.0, 0.30);
+    let end_c = DVec3::new(0.6, 0.28, w / 2.0);
+    // each hand this far along the bar from its middle, closing across it
+    let off = DVec3::new(0.14, 0.0, 0.0);
+    let yaw = std::f64::consts::FRAC_PI_2;
     let up = DVec3::new(0.0, 0.0, ABOVE_M);
     let bar = |c: DVec3| DAffine3::from_translation(c);
     let mut t = Task {
@@ -438,7 +440,7 @@ fn dual_handover(req: &Value) -> Res<Value> {
 
     // arm 1 over its grasp; arm 2 stays
     let g1 = start_c - off;
-    let q1_above = down_ik(&a, g1 + up, 0.0, &from[0])?;
+    let q1_above = down_ik(&a, g1 + up, yaw, &from[0])?;
     t.plan(
         [q1_above, from[1].clone()],
         "arm 1 over the bar",
@@ -480,8 +482,8 @@ fn dual_handover(req: &Value) -> Res<Value> {
     t.push(lift);
 
     // both to the meeting point: arm 1 with the bar, arm 2 above its side of it
-    let q1_meet = down_ik(&a, meet_c - off, 0.0, &t.at[0])?;
-    let q2_over = down_ik(&b, meet_c + off + up, 0.0, &t.at[1])?;
+    let q1_meet = down_ik(&a, meet_c - off, yaw, &t.at[0])?;
+    let q2_over = down_ik(&b, meet_c + off + up, yaw, &t.at[1])?;
     t.plan(
         [q1_meet, q2_over],
         "both to the middle",
@@ -535,7 +537,7 @@ fn dual_handover(req: &Value) -> Res<Value> {
     t.push(back);
 
     // arm 2 carries it to its side, arm 1 home
-    let q2_place_above = down_ik(&b, end_c + off + up, 0.0, &t.at[1])?;
+    let q2_place_above = down_ik(&b, end_c + off + up, yaw, &t.at[1])?;
     t.plan(
         [HOME.to_vec(), q2_place_above],
         "arm 2 carries it over, arm 1 home",
@@ -583,7 +585,7 @@ fn dual_handover(req: &Value) -> Res<Value> {
         [OPEN_M, OPEN_M],
         None,
     )?;
-    Ok(t.reply(json!({ "size": [w, len, w], "start": pose7(bar(start_c)) })))
+    Ok(t.reply(json!({ "size": [len, w, w], "start": pose7(bar(start_c)) })))
 }
 
 /// Both arms grasp a long box at its ends, lift it, carry it across while

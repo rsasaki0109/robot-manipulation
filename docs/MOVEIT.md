@@ -342,7 +342,7 @@ SO-101 and 1.7 ms for the Panda sample.
 <p align="center">
   <a href="urdf.mp4"><picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="urdf.png">
-    <img src="urdf.gif" alt="The Your robot page: the SO-101's folder is chosen, its meshes are split into 40 convex pieces and it is loaded in 3.9 s, then planned to four random goals around a post in milliseconds; then the Unitree G1's folder: the arm finder takes the torso, the left arm's base and tip links are typed in, and the arm is planned to three goals in about a millisecond each" width="800">
+    <img src="urdf.gif" alt="The Your robot page: the SO-101's folder is chosen, its meshes are split into 40 convex pieces and it is loaded in 2.8 s, then planned to four random goals around a post in milliseconds; then the Unitree G1's folder: the arm finder takes the torso, the left arm's base and tip links are typed in, and the arm is planned to three goals in about a millisecond each" width="800">
   </picture></a>
 </p>
 

@@ -13,7 +13,7 @@ configuration package; the files are not uploaded.
 <p align="center">
   <a href="features.mp4"><picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="features.png">
-    <img src="features.gif" alt="A montage of the page, captured from it: Plan, the Panda goes around a post on a planned path; Pick and place, a cube is grasped, carried and set down; Active manipulation, the arm touches beside a bar twice, finds it, hefts it, then grasps it over its heavy end and lifts it; Cloth, a towel is crumpled; then two Pandas look ahead by simulating the whole move, lift the towel by its highest point, catch its lowest corner and the corner beside it, catching with the pads, hold it up as a curtain, draw the edge out and let go of it above the table so it falls flat, at a real cell's pace; the closing card shows 43% to 95% predicted, 95% got, and 71 to 96% if the table's friction is half or one and a half times what was assumed or the towel is 1 cm off" width="900">
+    <img src="features.gif" alt="A montage of the page, captured from it: Plan, the Panda goes around a post on a planned path; Pick and place, a cube is grasped, carried and set down; Active manipulation, the arm touches beside a bar twice, finds it, hefts it, then grasps it over its heavy end and lifts it; Cloth, a towel is crumpled; then two Pandas look ahead by simulating the whole move, lift the towel by its highest point, catch its lowest corner and the corner beside it, catching with the pads, hold it up as a curtain, draw the edge out and let go of it above the table so it falls flat, then slide a finger under an edge left folded and turn it back, at a real cell's pace; the closing card shows 97% predicted and 97% got, and, before the fold was turned, 89 to 96% if the table's friction is half or one and a half times what was assumed or the towel is 1 cm off" width="900">
   </picture></a>
 </p>
 
@@ -457,9 +457,10 @@ at most 0.25 m/s.
   So the hands keep its length between them.
 
 The held object is not collision-checked. In the module's tests, natively,
-random goals for both hands plan in a median 3 ms; 15 of 40 needed
+random goals for both hands plan in a median 2–3 ms; 15 of 40 needed
 RRT-Connect, because moving straight the arms would touch. Each task plans
-in 15–17 ms. In the browser it took 27–34 ms.
+in 10–17 ms. In the browser, in the take the README's montage shows, the handover planned in
+28 ms, the carry in 16 ms and the random goals in 18 ms.
 
 ### Cubbies: a hard scene
 

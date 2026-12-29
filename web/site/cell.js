@@ -25,8 +25,9 @@ export function surfaceMap(size, paint) {
 // for each rack, against the walls; `props`: [x, y, rotation] of the
 // cabinet, bench, pallet, door and extinguisher, each facing its local +x
 // (rotation 0 against the -x wall); `bases`: [x, y] of the robots, whose
-// cables run to the cabinet. Returns the group, added to `parent`.
-export function robotCell(parent, { floorZ, cell, room, racks, props = {}, bases = [] }) {
+// cables, `cable` m in radius, run to the cabinet. Returns the group, added
+// to `parent`.
+export function robotCell(parent, { floorZ, cell, room, racks, props = {}, bases = [], cable = 0.012 }) {
   const cellGroup = new THREE.Group();
   const CELL = cell, W = room.w, Dp = room.d;
   const epoxy = surfaceMap(512, (g) => {
@@ -490,10 +491,11 @@ export function robotCell(parent, { floorZ, cell, room, racks, props = {}, bases
     const [cx, cy, cr] = props.cabinet;
     const end = new THREE.Vector3(cx + 0.3 * Math.cos(cr), cy + 0.3 * Math.sin(cr), 0);
     bases.forEach(([bx, by], i) => {
-      const z = floorZ + 0.014;
-      const pts = [new THREE.Vector3(bx - 0.1, by - 0.08 - 0.04 * i, z), new THREE.Vector3(bx - 0.45, by - 0.2 - 0.04 * i, z),
+      const z = floorZ + cable + 0.002;
+      // from under the robot's base, so no cut end shows
+      const pts = [new THREE.Vector3(bx, by - 0.04 * i, z), new THREE.Vector3(bx - 0.1, by - 0.08 - 0.04 * i, z), new THREE.Vector3(bx - 0.45, by - 0.2 - 0.04 * i, z),
         new THREE.Vector3((bx + end.x) / 2, end.y + 0.25 + 0.05 * i, z), new THREE.Vector3(end.x, end.y + 0.05 * i, z)];
-      const tube = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 48, 0.012, 8), cableMat);
+      const tube = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 48, cable, 8), cableMat);
       tube.receiveShadow = true;
       cellGroup.add(tube);
     });

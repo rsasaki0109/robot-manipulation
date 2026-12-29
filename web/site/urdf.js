@@ -69,13 +69,15 @@ scene.add(sun, sun.target);
 // the walls and racks beyond the fence. Rebuilt for each robot.
 let cell = null;
 function buildCell(reach) {
-  const key = Math.max(1.0, 2.4 * reach).toFixed(2);
+  const h = Number(Math.max(1.0, 2.4 * reach).toFixed(2));
+  // a Panda's cable is 12 mm in radius; a small arm's is thinner
+  const cable = Number(Math.min(0.012, Math.max(0.004, 0.012 * reach)).toFixed(3));
+  const key = `${h} ${cable}`;
   if (cell && cell.userData.key === key) return;
   if (cell) {
     scene.remove(cell);
     cell.traverse((o) => { if (o.isMesh) { o.geometry.dispose(); o.material.map?.dispose(); o.material.dispose(); } });
   }
-  const h = Number(key);
   const w = 2 * h + 3.4, d = 2 * h + 4.0;
   cell = robotCell(scene, { floorZ: 0, cell: { x0: -h, x1: h, y0: -h, y1: h }, room: { w, d },
     racks: [[-w / 2 + 0.4, 0.3, Math.PI / 2], [-0.2, d / 2 - 0.4, 0], [-0.4, -d / 2 + 0.4, Math.PI]],
@@ -84,7 +86,7 @@ function buildCell(reach) {
       pallet: [w / 2 - 0.5, d / 2 - 1.6, Math.PI], door: [w / 2 - 0.03, -d / 2 + 1.0, Math.PI],
       extinguisher: [-w / 2 + 0.01, -d / 2 + 0.5, 0],
     },
-    bases: [[0, 0]] });
+    bases: [[0, 0]], cable });
   cell.userData.key = key;
 }
 
