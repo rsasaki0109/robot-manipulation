@@ -222,10 +222,10 @@ clip('wipeleft', frames('moveit/why', 'p06', push(*PANEL_VIEW, 1.8),
                         1, 107, 2.0))
 clip('slideup', frames('urdf/so101', 'p07', push(*PANEL_VIEW, 1.6, 0.08),
                        big('Any arm. Just its URDF.', 'Drop the folder in the browser: no SRDF, no config package'),
-                       20, 197, 3.6))
+                       62, 195, 2.8))
 clip('smoothleft', frames('urdf/g1', 'p08', push(*PANEL_VIEW, 1.6, 0.08),
                           big('Even a humanoid’s arm', 'The Unitree G1’s, from its URDF'),
-                          30, 256, 4.5))
+                          165, 261, 2.0))
 clip('slideleft', frames('features/active', 'p09', push(400, 165, 760, 2.0),
                          big('Feels before it grasps', 'Touches, hefts, then grasps the heavy end'),
                          200, 520, 5.5))

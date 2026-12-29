@@ -3,6 +3,7 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from './vendor/three/RoomEnvironment.js';
 import { OrbitControls } from './vendor/three/OrbitControls.js';
+import { robotCell } from './cell.js';
 
 // ------------------------------------------------------------------ wasm
 
@@ -42,7 +43,8 @@ renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 view.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0xdce2e7);
+scene.background = new THREE.Color(0xc9d0d6);
+scene.fog = new THREE.Fog(scene.background, 4, 12);
 const room = new RoomEnvironment();
 const pmrem = new THREE.PMREMGenerator(renderer);
 scene.environment = pmrem.fromScene(room, 0.04).texture;
@@ -62,13 +64,23 @@ sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 scene.add(sun, sun.target);
 
-const floor = new THREE.Mesh(new THREE.PlaneGeometry(1, 1),
-  new THREE.MeshStandardMaterial({ color: 0xc1cad2, roughness: 0.6 }));
-floor.receiveShadow = true;
-scene.add(floor);
-const grid = new THREE.GridHelper(1, 20, 0x8b949e, 0xaab3bc);
-grid.rotation.x = Math.PI / 2;
-scene.add(grid);
+// The robot stands in the same cell as the Panda's page, sized to its reach:
+// the mat and fence well beyond what it can reach (the camera stays inside),
+// the walls and racks beyond the fence. Rebuilt for each robot.
+let cell = null;
+function buildCell(reach) {
+  const key = Math.max(1.0, 2.4 * reach).toFixed(2);
+  if (cell && cell.userData.key === key) return;
+  if (cell) {
+    scene.remove(cell);
+    cell.traverse((o) => { if (o.isMesh) { o.geometry.dispose(); o.material.map?.dispose(); o.material.dispose(); } });
+  }
+  const h = Number(key);
+  const w = 2 * h + 3.4, d = 2 * h + 4.0;
+  cell = robotCell(scene, { floorZ: 0, cell: { x0: -h, x1: h, y0: -h, y1: h }, room: { w, d },
+    racks: [[-w / 2 + 0.4, 0.3, Math.PI / 2], [0.2, d / 2 - 0.4, 0], [-0.4, -d / 2 + 0.4, Math.PI]] });
+  cell.userData.key = key;
+}
 
 const linkMat = new THREE.MeshPhysicalMaterial({ color: 0xeef1f4, roughness: 0.35, clearcoat: 0.4 });
 const jointMat = new THREE.MeshStandardMaterial({ color: 0x30363d, roughness: 0.5 });
@@ -202,8 +214,7 @@ function frameCamera(reach) {
   camera.far = r * 60;
   camera.updateProjectionMatrix();
   orbit.update();
-  floor.scale.set(6 * r, 6 * r, 1);
-  grid.scale.set(4 * r, 1, 4 * r);
+  buildCell(r);
   sun.position.set(2 * r, 0.7 * r, 3 * r);
   sun.target.position.set(0.3 * r, 0, 0);
   const s = sun.shadow.camera;
