@@ -30,6 +30,16 @@ plans against the person's forecast instead:
   a straight joint motion against the scene and the arm itself along its
   whole length, not at samples (conservative advancement with per-link
   motion bounds); planner edges and retimed paths go through it.
+- `DualArmProblem` and `DualArmPlanner`: two arms sharing a workspace,
+  planned in one configuration space (14 joints for two Pandas). A motion of
+  the pair is clear when each arm's own motion is (`segment_is_clear`) and
+  the arms keep `arm_margin_m` between their collision capsules along all
+  of it (`arms_stay_apart`: conservative advancement with both arms' motion
+  bounds). The planner tries the straight motion, then RRT-Connect in the
+  joined space with shortcuts; `DualArmPath::timed` puts both arms on one
+  clock. `examples/dual_arm.rs`: 50 random queries where the arms would touch
+  moving straight, each arm's own motion clear, planned in median 13 ms
+  (max 57 ms) on one desktop core.
 - `time_scale_path`: path-velocity decomposition. Any geometric joint path is
   retimed by a search over (path position, time), so the arm slows, waits and
   resumes around the predicted motion. Every motion proposer reuses it.
@@ -263,6 +273,10 @@ time, the per-link bounds brought it back to about where it was.
 - URDF: one serial base-to-tip path; mimic, floating and planar joints are
   rejected on it; links beyond the tip (such as the Panda's fingers) ride
   on the last link at their joints' zero.
+- Two arms (`DualArmPlanner`): the arms are checked against each other by
+  their capsules, not their hulls; an object one hand holds is not checked;
+  there is no closed-chain constraint (the browser demo's two-handed carry
+  makes both hands follow the box by IK, and checks the samples).
 - The collision-probability model assumes isotropic Gaussian error and
   independent agents.
 

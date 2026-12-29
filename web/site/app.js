@@ -7,7 +7,7 @@ import { OrbitControls } from './vendor/three/OrbitControls.js';
 import { TransformControls } from './vendor/three/TransformControls.js';
 import { GLTFLoader } from './vendor/three/GLTFLoader.js';
 import { MeshoptDecoder } from './vendor/three/meshopt_decoder.module.js';
-import { robotCell, surfaceMap } from './cell.js';
+import { aoRenderer, robotCell, surfaceMap } from './cell.js';
 
 // ------------------------------------------------------------------ wasm
 
@@ -90,7 +90,7 @@ view.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xc9d0d6);
-scene.fog = new THREE.Fog(scene.background, 3.6, 10);
+scene.fog = new THREE.Fog(scene.background, 9, 24);
 const room = new RoomEnvironment();
 const pmrem = new THREE.PMREMGenerator(renderer);
 scene.environment = pmrem.fromScene(room, 0.04).texture;
@@ -125,7 +125,12 @@ scene.add(sun);
 const FLOOR_Z = -0.75;
 const CELL = { x0: -0.95, x1: 2.3, y0: -1.95, y1: 1.75 };
 robotCell(scene, { floorZ: FLOOR_Z, cell: CELL, room: { w: 7, d: 8 },
-  racks: [[-3.1, 1.6, Math.PI / 2], [0.6, 3.6, 0], [-1.6, -3.6, Math.PI]] });
+  racks: [[-3.1, 1.6, Math.PI / 2], [0.6, 3.6, 0], [-1.6, -3.6, Math.PI]],
+  props: {
+    cabinet: [-3.27, -1.2, 0], bench: [2.55, 3.6, -Math.PI / 2], pallet: [3.0, 1.8, Math.PI],
+    door: [-3.47, -3.0, 0], extinguisher: [-3.49, -2.2, 0],
+  },
+  bases: [[0, 0]] });
 
 const grid = new THREE.GridHelper(8, 32, 0x30363d, 0x22272e);
 grid.rotation.x = Math.PI / 2;
@@ -1784,6 +1789,124 @@ const modes = {};
   };
 }
 
+// ---- Two arms
+{
+  const D = call({ cmd: 'dual_init' });
+  const group = new THREE.Group();
+  scene.add(group);
+  group.visible = false;
+  const table = boxMesh(D.table, tableMat, false);
+  const pedestal2 = pedestal.clone();
+  pedestal2.position.set(INIT.arm2_base[0], INIT.arm2_base[1], FLOOR_Z / 2);
+  group.add(table, tableLegs(D.table), pedestal2);
+  const POST = { min: [0.53, -0.03, 0.0], max: [0.59, 0.03, 0.42] };
+  const post = boxMesh(POST, obstacleMat, false);
+  post.visible = false;
+  group.add(post);
+  const boxes = () => (post.visible ? [POST] : []);
+
+  const ghostMat2 = ghostMat;
+  const ghost2 = new Arm(() => ghostMat2, { shadows: false, which: 2 });
+  ghost2.visible = false;
+  let goal = null;
+
+  // the bar and the box (one mesh, resized per task)
+  const objMat = new THREE.MeshStandardMaterial({ color: 0x3d7bd9, roughness: 0.45, metalness: 0.05 });
+  const obj = new THREE.Group();
+  const objMesh = new THREE.Mesh(unitBox, objMat);
+  objMesh.castShadow = objMesh.receiveShadow = true;
+  obj.add(objMesh);
+  obj.visible = false;
+  group.add(obj);
+  function placeObj(o) {
+    objMesh.scale.fromArray(o.size);
+    obj.position.set(o.start[0], o.start[1], o.start[2]);
+    obj.quaternion.set(o.start[3], o.start[4], o.start[5], o.start[6]);
+    obj.visible = true;
+  }
+
+  let seed = 1 + Math.floor(Math.random() * 1000);
+  const both = () => [arm.q, arm2.q];
+
+  function showGoal(g) {
+    goal = g;
+    ghost.set(g[0], OPEN);
+    ghost2.set(g[1], OPEN);
+    ghost.visible = ghost2.visible = true;
+  }
+  function random() {
+    try {
+      const r = call({ cmd: 'dual_random', q: both(), boxes: boxes(), seed: seed++ });
+      showGoal(r.goal);
+      statusEl.textContent = '';
+    } catch (err) {
+      log(err.message, 'bad');
+    }
+  }
+  function report(what, r, ms) {
+    const i = r.info;
+    stats([
+      ['task', what],
+      ['planning time', `${ms.toFixed(1)} ms in the browser`],
+      ...(i.proposer ? [['planner', i.proposer === 'direct' ? 'the straight move of both arms (clear)' : 'RRT-Connect over both arms (14 joints), shortcut']] : []),
+      ...(i.plans ? [['free moves', i.plans.map((p) => (p === 'direct' ? 'straight' : 'planned')).join(' · ')]] : []),
+      ...(i.straight_touches !== undefined ? [['straight move', i.straight_touches ? 'the arms would touch' : 'clear']] : []),
+      ['arms apart', `${cm(i.min_gap_m)} at the closest (collision capsules)`],
+      ['move', `${i.duration_s.toFixed(1)} s at a real cell's pace`],
+    ]);
+    log(`${what}: planned in ${ms.toFixed(1)} ms${i.proposer ? ` (${i.proposer})` : ''}`, 'ok');
+  }
+  async function run(what, req, after) {
+    if (busy) return;
+    setBusy(true);
+    const t0 = performance.now();
+    try {
+      const r = call(req);
+      const ms = performance.now() - t0;
+      if (r.object) placeObj(r.object);
+      ghost.visible = ghost2.visible = false;
+      report(what, r, ms);
+      await play(r.segments, r.object ? obj : null);
+      after?.(r);
+    } catch (err) {
+      log(err.message, 'bad');
+      statusEl.textContent = err.message;
+    }
+    setBusy(false);
+  }
+  $('drand').onclick = () => { if (!busy) random(); };
+  $('dplan').onclick = () => {
+    if (!goal) random();
+    if (goal) run('both arms to their goals', { cmd: 'dual_plan', q: both(), goal, boxes: boxes(), seed: seed++ }, () => { goal = null; });
+  };
+  $('dhand').onclick = () => run('hand over a bar', { cmd: 'dual_handover', q: both(), boxes: boxes() });
+  $('dcarry').onclick = () => run('carry a box together', { cmd: 'dual_carry', q: both(), boxes: boxes() });
+  $('dhome').onclick = () => run('both home', { cmd: 'dual_plan', q: both(), goal: [HOME, HOME], boxes: boxes(), seed: seed++ });
+  $('dpost').onchange = (e) => {
+    post.visible = e.target.checked;
+    goal = null;
+    ghost.visible = ghost2.visible = false;
+  };
+
+  modes.dual = {
+    enter() {
+      group.visible = true;
+      arm2.visible = true;
+      arm2.set(HOME, OPEN);
+      select(null);
+      stats([['', 'Random goals, then plan both; or hand over a bar, or carry a box together.']]);
+    },
+    leave() {
+      group.visible = false;
+      arm2.visible = false;
+      ghost.visible = ghost2.visible = false;
+      obj.visible = false;
+      goal = null;
+    },
+  };
+  window.__dual = { showGoal, boxes, post };
+}
+
 // ------------------------------------------------------------------ tabs, loop
 
 const VIEWS = {
@@ -1791,6 +1914,7 @@ const VIEWS = {
   pick: { pos: [1.5, -1.2, 0.95], target: [0.5, 0, 0.12] },
   active: { pos: [1.3, 0.62, 0.72], target: [0.48, 0, 0.04] },
   cloth: { pos: [1.55, -1.25, 1.15], target: [0.52, 0, 0.18] },
+  dual: { pos: [0.55, -1.75, 1.15], target: [0.53, 0, 0.2] },
 };
 function setView(m) {
   camera.position.set(...VIEWS[m].pos);
@@ -1812,10 +1936,12 @@ document.querySelectorAll('#tabs button').forEach((b) => {
   };
 });
 
+const look = aoRenderer(renderer, scene, camera);
 function resize() {
   const w = view.clientWidth;
   const h = view.clientHeight;
   renderer.setSize(w, h, false);
+  look.setSize(w, h);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
 }
@@ -1828,7 +1954,7 @@ renderer.setAnimationLoop(() => {
   stepPlayback(dt);
   modes[mode].tick?.(dt);
   orbit.update();
-  renderer.render(scene, camera);
+  look.render();
 });
 
 modes.plan.enter();

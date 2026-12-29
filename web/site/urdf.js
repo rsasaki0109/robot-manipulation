@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from './vendor/three/RoomEnvironment.js';
 import { OrbitControls } from './vendor/three/OrbitControls.js';
-import { robotCell } from './cell.js';
+import { aoRenderer, robotCell } from './cell.js';
 
 // ------------------------------------------------------------------ wasm
 
@@ -44,7 +44,7 @@ view.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xc9d0d6);
-scene.fog = new THREE.Fog(scene.background, 4, 12);
+scene.fog = new THREE.Fog(scene.background, 9, 24);
 const room = new RoomEnvironment();
 const pmrem = new THREE.PMREMGenerator(renderer);
 scene.environment = pmrem.fromScene(room, 0.04).texture;
@@ -78,7 +78,13 @@ function buildCell(reach) {
   const h = Number(key);
   const w = 2 * h + 3.4, d = 2 * h + 4.0;
   cell = robotCell(scene, { floorZ: 0, cell: { x0: -h, x1: h, y0: -h, y1: h }, room: { w, d },
-    racks: [[-w / 2 + 0.4, 0.3, Math.PI / 2], [0.2, d / 2 - 0.4, 0], [-0.4, -d / 2 + 0.4, Math.PI]] });
+    racks: [[-w / 2 + 0.4, 0.3, Math.PI / 2], [-0.2, d / 2 - 0.4, 0], [-0.4, -d / 2 + 0.4, Math.PI]],
+    props: {
+      cabinet: [-w / 2 + 0.25, -1.25, 0], bench: [w / 2 - 0.85, d / 2 - 0.4, -Math.PI / 2],
+      pallet: [w / 2 - 0.5, d / 2 - 1.6, Math.PI], door: [w / 2 - 0.03, -d / 2 + 1.0, Math.PI],
+      extinguisher: [-w / 2 + 0.01, -d / 2 + 0.5, 0],
+    },
+    bases: [[0, 0]] });
   cell.userData.key = key;
 }
 
@@ -90,9 +96,11 @@ const postMat = new THREE.MeshStandardMaterial({ color: 0x8b5a3c, roughness: 0.8
 const postHit = new THREE.MeshStandardMaterial({ color: 0xf85149, emissive: 0x5c1010 });
 const trailMat = new THREE.LineBasicMaterial({ color: 0x58a6ff });
 
+const look = aoRenderer(renderer, scene, camera);
 function resize() {
   const w = view.clientWidth, h = view.clientHeight;
   renderer.setSize(w, h);
+  look.setSize(w, h);
   camera.aspect = w / Math.max(h, 1);
   camera.updateProjectionMatrix();
 }
@@ -576,7 +584,7 @@ renderer.setAnimationLoop(() => {
     }
   }
   orbit.update();
-  renderer.render(scene, camera);
+  look.render();
 });
 
 // for the capture tools (tools/urdf, tools/shelves): whether nothing is

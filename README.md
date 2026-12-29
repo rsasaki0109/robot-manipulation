@@ -152,7 +152,8 @@ cargo run --example arm_shared_workspace                # around a forecast hand
 [The demo](https://rsasaki0109.github.io/robot-manipulation/) is this
 crate compiled to WebAssembly, with no server behind it. It has tabs for
 planning (with a hard scene: cubby to cubby in a 3 x 3 cabinet, the hand
-level), pick and place, active grasping, and cloth with two arms.
+level), pick and place, active grasping, cloth with two arms, and two arms
+planned together (hand a bar over, carry a box between them).
 [Your own robot](https://rsasaki0109.github.io/robot-manipulation/urdf.html):
 drop its folder (the URDF and its STL or OBJ meshes) on the page. Nothing
 is uploaded. [Tab by tab](docs/BROWSER.md).
@@ -165,6 +166,9 @@ is uploaded. [Tab by tab](docs/BROWSER.md).
 - **Exact geometry where it matters.** Capsules give the quick first test.
   Near contact, the convex pieces of the collision meshes decide (GJK),
   then the mesh triangles below a millimetre.
+- **Two arms in one plan.** `DualArmPlanner` plans both arms at once (14
+  joints for two Pandas), every motion checked continuously against the
+  scene, each arm itself and the other arm.
 - **Forecast-aware timing.** Any path is retimed against predicted hands,
   people or arms, so the robot slows, waits or goes around them.
 - **Proposers and certifiers.** Straight lines, RRT-Connect and learned

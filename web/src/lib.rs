@@ -33,6 +33,7 @@ use robot_manipulation::{
 };
 use serde_json::{json, Value};
 
+mod two_arms;
 mod urdf_page;
 
 /// Sample period (s) of the motions sent to the page.
@@ -124,6 +125,9 @@ pub fn handle(request: &str) -> String {
         .and_then(|req| {
             let cmd = req["cmd"].as_str().unwrap_or("").to_owned();
             if let Some(reply) = urdf_page::handle(&cmd, &req) {
+                return reply;
+            }
+            if let Some(reply) = two_arms::handle(&cmd, &req) {
                 return reply;
             }
             match cmd.as_str() {

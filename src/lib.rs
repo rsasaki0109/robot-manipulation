@@ -42,6 +42,7 @@ mod active;
 mod chain;
 mod cloth;
 mod diagnose;
+mod dual;
 mod grasp;
 mod hull;
 #[cfg(feature = "mcp")]
@@ -72,6 +73,7 @@ pub use cloth::{
     CARRY_TIP_SPEED, JAWS_OPEN_M, PAD_HEIGHT_M, PAD_WIDTH_M, ROLLOUT_FPS,
 };
 pub use diagnose::{BlockedStretch, Contact, Diagnosis, LimitViolation};
+pub use dual::{DualArmPath, DualArmPlanner, DualArmProblem, DualQ};
 pub use grasp::{
     grasp_features, AntipodalGraspSampler, AntipodalQualityCritic, GraspCandidate,
     GraspConfigurations, GraspProblem, LearnedGraspScorer, PointCloud, ReachabilityCertifier,
