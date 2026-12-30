@@ -39,7 +39,9 @@ plans against the person's forecast instead:
   joined space with shortcuts; `DualArmPath::timed` puts both arms on one
   clock. `examples/dual_arm.rs`: 50 random queries where the arms would touch
   moving straight, each arm's own motion clear, planned in median 13 ms
-  (max 57 ms) on one desktop core.
+  (max 57 ms) on one desktop core. Against MoveIt 2 on 100 such queries,
+  none of its paths has the arms touching, against 8–13% of MoveIt's
+  ([MOVEIT.md](MOVEIT.md#two-arms-where-the-arms-meet)).
 - `time_scale_path`: path-velocity decomposition. Any geometric joint path is
   retimed by a search over (path position, time), so the arm slows, waits and
   resumes around the predicted motion. Every motion proposer reuses it.

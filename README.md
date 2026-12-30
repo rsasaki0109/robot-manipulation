@@ -53,7 +53,7 @@ collision checker on the meshes**, and the two checkers agreed on all
 
 | | MoveIt 2 (OMPL) | robot_manipulation |
 |---|---|---|
-| Paths that collide | 2–5% on the Panda; 15–19% on the SO-101's shelves | **none**, on any query |
+| Paths that collide | 2–5% on the Panda; 15–19% on the SO-101's shelves; 8–13% with two arms | **none**, on any query |
 | To stop that | a finer check: 15–250× slower, still ~1 in 100 | nothing to tune |
 | Median planning time | 7–37 ms | **0.8–4.3 ms** |
 | Panda queries solved | 94–98% | **100%** |
@@ -65,6 +65,13 @@ Panda: every query was solved, and none of the paths collided. The median
 was **1.1–1.5 ms against OMPL's 8.6–11.9 ms**, and 1.3–1.7 ms against
 23–25 ms for pose goals. That includes MoveIt's own request adapters and
 its validation of the result.
+
+**Two arms**, two Pandas over one table planned as 14 joints, on 100
+queries where the arms would meet moving straight: 8–13% of MoveIt 2's
+trajectories put one arm through the other, in MoveIt's own model, and
+5× its edge-check resolution still leaves 1–3%. Here none do, in 12–18 ms
+by the median against MoveIt's 24–31 ms. Its paths are about 5% shorter
+([details](docs/MOVEIT.md#two-arms-where-the-arms-meet)).
 
 Where it loses: [plainmp](docs/MOVEIT.md#against-plainmp) plans 6–14×
 quicker by the median. Its sphere model disagrees with MoveIt's on 13% of
