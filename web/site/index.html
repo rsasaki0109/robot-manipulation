@@ -20,6 +20,7 @@
       <button data-mode="pick">Pick &amp; place</button>
       <button data-mode="active">Active grasp</button>
       <button data-mode="cloth">Cloth</button>
+      <button data-mode="dual">Two arms</button>
     </nav>
 
     <section data-for="plan">
@@ -73,6 +74,23 @@
         <button id="areset">New bar</button>
       </div>
       <label><input id="truth" type="checkbox" checked> Show the true bar</label>
+    </section>
+
+    <section data-for="dual" hidden>
+      <p class="hint">Two Pandas facing each other across one table, planned together: every free move is one move of both arms (14 joints), checked along all of it against the table, each arm itself and the other arm (a 2 cm gap between their collision capsules), not only at samples. At a real cell's pace.</p>
+      <label><input id="dpost" type="checkbox"> A post between the arms</label>
+      <div class="row">
+        <button id="drand">Random goals</button>
+        <button id="dplan" class="primary">Plan &amp; move both</button>
+      </div>
+      <div class="row">
+        <button id="dhand" class="primary">Hand over a bar</button>
+        <button id="dcarry" class="primary">Carry a box together</button>
+      </div>
+      <div class="row">
+        <button id="dhome">Home</button>
+      </div>
+      <p class="hint muted">Hand over: arm 1 picks the bar and brings it to the middle, arm 2 grasps it beside arm 1's hand, arm 1 lets go and backs off. Carry: both hands grasp the box's ends and follow it as it is lifted, carried across and turned, so they keep its length between them. The held object is not collision-checked.</p>
     </section>
 
     <section data-for="cloth" hidden>

@@ -13,7 +13,7 @@ configuration package; the files are not uploaded.
 <p align="center">
   <a href="features.mp4"><picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="features.png">
-    <img src="features.gif" alt="A montage of the page, captured from it: Plan, the Panda goes around a post on a planned path; Pick and place, a cube is grasped, carried and set down; Active manipulation, the arm touches beside a bar twice, finds it, hefts it, then grasps it over its heavy end and lifts it; Cloth, a towel is crumpled; then two Pandas look ahead by simulating the whole move, lift the towel by its highest point, catch its lowest corner and the corner beside it, catching with the pads, hold it up as a curtain, draw the edge out and let go of it above the table so it falls flat, at a real cell's pace; the closing card shows 43% to 95% predicted, 95% got, and 71 to 96% if the table's friction is half or one and a half times what was assumed or the towel is 1 cm off" width="900">
+    <img src="features.gif" alt="A montage of the page, captured from it: Plan, the Panda goes around a post on a planned path; Pick and place, a cube is grasped, carried and set down; Active manipulation, the arm touches beside a bar twice, finds it, hefts it, then grasps it over its heavy end and lifts it; Cloth, a towel is crumpled; then two Pandas look ahead by simulating the whole move, lift the towel by its highest point, catch its lowest corner and the corner beside it, catching with the pads, hold it up as a curtain, draw the edge out and let go of it above the table so it falls flat, then slide a finger under an edge left folded and turn it back, at a real cell's pace; the closing card shows 97% predicted and 97% got, and, before the fold was turned, 89 to 96% if the table's friction is half or one and a half times what was assumed or the towel is 1 cm off" width="900">
   </picture></a>
 </p>
 
@@ -438,6 +438,30 @@ on the capture machine than the page reports, so that part says only "sped up".<
   <img src="web-cloth.png" alt="The Cloth tab: the Panda has pinched a corner of a white towel with blue bands and is lifting it to fold it onto the opposite corner, marked by a blue ring" width="900">
 </p>
 
+### Two arms, planned together
+
+The **Two arms** tab stands two Pandas facing each other across one table.
+Every free move is one move of both arms, planned by `DualArmPlanner` (14
+joints): checked along all of it against the table, each arm itself, and
+the other arm, which it keeps 2 cm away (collision capsules). It is paced
+like a real cell: joints at 50% of the Panda's top speed and fingertips
+at most 0.25 m/s.
+- **Random goals**, then **Plan & move both**: a goal for each hand over
+  the table. The page says whether the arms would have touched moving
+  straight.
+- **Hand over a bar**: arm 1 picks the bar and brings it to the middle, arm 2
+  grasps it beside arm 1's hand, arm 1 lets go and backs off, and arm 2
+  sets it down on its side.
+- **Carry a box together**: both hands grasp the ends of a 44 cm box and
+  follow it as it is lifted, carried across while turning 40°, and set down.
+  So the hands keep its length between them.
+
+The held object is not collision-checked. In the module's tests, natively,
+random goals for both hands plan in a median 2–3 ms; 15 of 40 needed
+RRT-Connect, because moving straight the arms would touch. Each task plans
+in 10–17 ms. In the browser, in the take the README's montage shows, the handover planned in
+28 ms, the carry in 16 ms and the random goals in 18 ms.
+
 ### Cubbies: a hard scene
 
 Choose **cubbies (narrow, hard)** in the Plan tab. It is a 3 x 3 cabinet
@@ -461,9 +485,19 @@ built by `tools/visual/panda_glb.py` from moveit_resources_panda_description;
 BSD, meshes from Franka Emika, Apache-2.0). The planner checks it as convex
 hulls of its collision meshes: add `?hulls` to the page's address to see
 those instead.
-Both pages stand their robots in the same cell (`web/site/cell.js`): a floor
-mat inside safety tape, a fence of clear panels, walls and parts racks. On
-the "Your robot" page it is sized to the arm's reach.
+Both pages stand their robots in the same cell (`web/site/cell.js`):
+- a floor mat inside safety tape and a keep-out line, and a fence of clear
+  panels with warning signs and a stack light;
+- walls with high windows and ceiling panels;
+- parts racks, an electrical cabinet (screen and emergency stop), a
+  workbench with a monitor, a pallet of boxes, a door and a fire
+  extinguisher;
+- the robot's cable along the floor to the cabinet.
+
+Both pages render with ground-truth ambient occlusion (three.js
+`GTAOPass`), which gives contact shadows under the robot and in corners;
+`?ao=0` turns it off. On the "Your robot" page the cell is sized to the
+arm's reach.
 The page is `web/site`, the module `web/src/lib.rs`; build it with
 `web/build.sh` (Rust's `wasm32-unknown-unknown` target and npm, for
 three.js) and serve `web/site` with any static server.

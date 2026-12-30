@@ -4,12 +4,13 @@ It opens cold on the same query side by side: MoveIt 2's own trajectory
 (left) cuts through the obstacle, this planner's (right) does not. Then a
 fast run of cuts, each pushed in on its action, joined by wipes and flashes:
 cubbies, a forecast hand, a failed plan explained, any URDF arm, probing
-before a grasp, pick and place, cloth with two arms; four of them at once;
+before a grasp, pick and place, cloth with two arms, two arms planned
+together (a handover, a two-handed carry); four of them at once;
 and the numbers.
 
 It is cut from page frames the capture scripts write, so run those first
 (README.md): tools/reel (cubbies), tools/moveit, tools/shelves,
-tools/urdf, tools/hand and tools/features. Every number shown is one of
+tools/urdf, tools/hand, tools/features and tools/dual. Every number shown is one of
 the README's, or measured in the take it is shown over (info.json)."""
 import json, os, subprocess
 
@@ -181,71 +182,85 @@ def join(pieces, out, trans=0.22):
                     '-pix_fmt', 'yuv420p', out], check=True)
 
 
-info = json.load(open(f'{D}/info.json'))
-# the first reach, the one shown: its planning time and how it went
-first_reach = info['cubbies'][0]
-reach_ms = float(first_reach.split('planned in ')[1].split(' ms')[0])
-assert 'out, across, in' in first_reach, first_reach
-PANEL_VIEW = (340, 60, 940)
+def main():
+    info = json.load(open(f'{D}/info.json'))
+    # the first reach, the one shown: its planning time and how it went
+    first_reach = info['cubbies'][0]
+    reach_ms = float(first_reach.split('planned in ')[1].split(' ms')[0])
+    assert 'out, across, in' in first_reach, first_reach
+    PANEL_VIEW = (340, 60, 940)
 
-clips = []
-
-
-def clip(kind, path):
-    clips.append((path, kind))
+    clips = []
 
 
-clip('fade', split('p01', HALF_PANDA,
-                   frame_list('moveit/moveit', 'p01l', 40, 175, 2.0, hit='through it', hold=0.6),
-                   frame_list('moveit/ours', 'p01r', 1, 133, 1.25, end_status=''),
-                   'Same query. A 6 mm panel.', "MoveIt 2's own trajectory, checked frame by frame: 2–5% of its paths collide"))
-clip('fadewhite', split('p02', HALF_SHELF,
-                        frame_list('shelves/moveit', 'p02l', 50, 150, 1.6, hit='through the shelf', hold=0.5),
-                        frame_list('shelves/ours', 'p02r', 1, 134, 1.4),
-                        'Same query. An SO-101 from its URDF.', '15–19% of MoveIt 2’s shelf paths collide. None of ours, on any query'))
-clip('fade', words('p03', [('Every motion checked.', 'white'), ('Live, in your browser.', '0x56d364')], 1.5))
+    def clip(kind, path):
+        clips.append((path, kind))
 
-fr = json.load(open(f'{T}/reel/cubbies/frames.json'))
-# the first reach: its run of `moving` frames
-a0 = next(i for i, f in enumerate(fr) if f['status'] == 'moving')
-a1 = next((i for i in range(a0, len(fr)) if fr[i]['status'] != 'moving'), len(fr))
-s = (a1 - a0) / FPS / 3.2
-ms = f'{reach_ms:.0f} ms'
-clip('circleopen', frames('reel/cubbies', 'p04', push(*PANEL_VIEW, s),
-                          big('Into 28 cm cubbies', f'Straight out, across, straight in: planned in {ms}, in the browser'),
-                          a0, a1, 3.2))
-clip('slideleft', frames('hand/around', 'p05', push(*PANEL_VIEW, 2.2),
-                         big('Around where you will be', 'Planned on a forecast hand: there 1.8 s sooner than waiting'),
-                         1, 100, 1.4))
-clip('wipeleft', frames('moveit/why', 'p06', push(*PANEL_VIEW, 1.8),
-                        big('Says why it failed', 'Not PLANNING_FAILED: links 6 and 7 into the post, lit red'),
-                        1, 107, 2.0))
-clip('slideup', frames('urdf/so101', 'p07', push(*PANEL_VIEW, 1.6, 0.08),
-                       big('Any arm. Just its URDF.', 'Drop the folder in the browser: no SRDF, no config package'),
-                       62, 195, 2.8))
-clip('smoothleft', frames('urdf/g1', 'p08', push(*PANEL_VIEW, 1.6, 0.08),
-                          big('Even a humanoid’s arm', 'The Unitree G1’s, from its URDF'),
-                          165, 261, 2.0))
-clip('slideleft', frames('features/active', 'p09', push(400, 165, 760, 2.0),
-                         big('Feels before it grasps', 'Touches, hefts, then grasps the heavy end'),
-                         200, 520, 5.5))
-clip('wipeleft', frames('features/pick', 'p10', push(420, 60, 800, 2.0),
-                        big('Pick and place', 'Grasp chosen and planned live, at a real cell’s pace'),
-                        1, 355, 6.0))
-clip('circleopen', frames('features/two', 'p11', push(380, 125, 880, 3.2, 0.1),
-                          big('Two arms. A towel.', 'Cloth simulated live; each move simulated before it is made'),
-                          25, 495, 20.0, every=4))
-clip('fadewhite', grid('p12', [f'{D}/p04_bare.mp4', f'{D}/p11_bare.mp4', f'{D}/p09_bare.mp4', f'{D}/p05_bare.mp4'],
-                       'All of it live, in your browser', 2.4))
-clip('fade', end_card(f'{T}/features/two/f_0600.jpg', view(380, 125, 880), 3.6, 'p13'))
 
-join(clips, f'{D}/reel.mp4')
-pal = f'{D}/palette.png'
-subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', f'{D}/reel.mp4', '-vf',
-                'fps=8,scale=640:-1:flags=lanczos,palettegen=stats_mode=diff:max_colors=128', pal], check=True)
-subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', f'{D}/reel.mp4', '-i', pal, '-lavfi',
-                'fps=8,scale=640:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle',
-                f'{D}/reel.gif'], check=True)
-subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-ss', '3.0', '-i', f'{D}/reel.mp4', '-frames:v', '1',
-                f'{D}/reel.png'], check=True)
-print('reel.mp4', f'{secs(f"{D}/reel.mp4"):.1f}', 's;', 'reel.gif', os.path.getsize(f'{D}/reel.gif') // 1024, 'KiB')
+    clip('fade', split('p01', HALF_PANDA,
+                       frame_list('moveit/moveit', 'p01l', 40, 175, 2.0, hit='through it', hold=0.6),
+                       frame_list('moveit/ours', 'p01r', 1, 133, 1.25, end_status=''),
+                       'Same query. A 6 mm panel.', "MoveIt 2's own trajectory, checked frame by frame: 2–5% of its paths collide"))
+    clip('fadewhite', split('p02', HALF_SHELF,
+                            frame_list('shelves/moveit', 'p02l', 50, 150, 1.6, hit='through the shelf', hold=0.5),
+                            frame_list('shelves/ours', 'p02r', 1, 134, 1.4),
+                            'Same query. An SO-101 from its URDF.', '15–19% of MoveIt 2’s shelf paths collide. None of ours, on any query'))
+    clip('fade', words('p03', [('Every motion checked.', 'white'), ('Live, in your browser.', '0x56d364')], 1.5))
+
+    fr = json.load(open(f'{T}/reel/cubbies/frames.json'))
+    # the first reach: its run of `moving` frames
+    a0 = next(i for i, f in enumerate(fr) if f['status'] == 'moving')
+    a1 = next((i for i in range(a0, len(fr)) if fr[i]['status'] != 'moving'), len(fr))
+    s = (a1 - a0) / FPS / 3.2
+    ms = f'{reach_ms:.0f} ms'
+    clip('circleopen', frames('reel/cubbies', 'p04', push(*PANEL_VIEW, s),
+                              big('Into 28 cm cubbies', f'Straight out, across, straight in: planned in {ms}, in the browser'),
+                              a0, a1, 3.2))
+    clip('slideleft', frames('hand/around', 'p05', push(*PANEL_VIEW, 2.2),
+                             big('Around where you will be', 'Planned on a forecast hand: there 1.8 s sooner than waiting'),
+                             1, 100, 1.4))
+    clip('wipeleft', frames('moveit/why', 'p06', push(*PANEL_VIEW, 1.8),
+                            big('Says why it failed', 'Not PLANNING_FAILED: links 6 and 7 into the post, lit red'),
+                            1, 107, 2.0))
+    clip('slideup', frames('urdf/so101', 'p07', push(*PANEL_VIEW, 1.6, 0.08),
+                           big('Any arm. Just its URDF.', 'Drop the folder in the browser: no SRDF, no config package'),
+                           62, 195, 2.8))
+    clip('smoothleft', frames('urdf/g1', 'p08', push(*PANEL_VIEW, 1.6, 0.08),
+                              big('Even a humanoid’s arm', 'The Unitree G1’s, from its URDF'),
+                              165, 261, 2.0))
+    clip('slideleft', frames('features/active', 'p09', push(400, 165, 760, 2.0),
+                             big('Feels before it grasps', 'Touches, hefts, then grasps the heavy end'),
+                             200, 520, 5.5))
+    clip('wipeleft', frames('features/pick', 'p10', push(420, 60, 800, 2.0),
+                            big('Pick and place', 'Grasp chosen and planned live, at a real cell’s pace'),
+                            1, 355, 6.0))
+    clip('circleopen', frames('features/two', 'p11', push(380, 125, 880, 3.2, 0.1),
+                              big('Two arms. A towel.', 'Cloth simulated live; each move simulated before it is made'),
+                              25, 495, 20.0, every=4))
+    # tools/dual takes every other page frame (2/30 s each): half the speed is the same pace
+    dual = json.load(open(f'{T}/dual/info.json'))
+    dual_ms = {k: float(v.split('planned in ')[1].split(' ms')[0]) for k, v in dual.items()}
+    clip('slideleft', frames('dual/handover', 'p11h', push(340, 60, 940, 2.8, 0.06),
+                             big('Two arms, one plan', f'14 joints planned together, never closer than 2 cm: a handover in {dual_ms["handover"]:.0f} ms'),
+                             1, 257, 3.5))
+    clip('wipeleft', frames('dual/carry', 'p11c', push(340, 150, 940, 2.5, 0.06),
+                            big('Carry it together', f'Both hands follow the box: planned in {dual_ms["carry"]:.0f} ms, in the browser'),
+                            1, 262, 3.5))
+    clip('fadewhite', grid('p12', [f'{D}/p04_bare.mp4', f'{D}/p11_bare.mp4', f'{D}/p11h_bare.mp4', f'{D}/p05_bare.mp4'],
+                           'All of it live, in your browser', 2.4))
+    clip('fade', end_card(f'{T}/features/two/f_0818.jpg', view(380, 125, 880), 3.6, 'p13'))
+
+    join(clips, f'{D}/reel.mp4')
+    pal = f'{D}/palette.png'
+    subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', f'{D}/reel.mp4', '-vf',
+                    'fps=7,scale=560:-1:flags=lanczos,palettegen=stats_mode=diff:max_colors=96', pal], check=True)
+    subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', f'{D}/reel.mp4', '-i', pal, '-lavfi',
+                    'fps=7,scale=560:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle',
+                    f'{D}/reel.gif'], check=True)
+    subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-ss', '3.0', '-i', f'{D}/reel.mp4', '-frames:v', '1',
+                    f'{D}/reel.png'], check=True)
+    print('reel.mp4', f'{secs(f"{D}/reel.mp4"):.1f}', 's;', 'reel.gif', os.path.getsize(f'{D}/reel.gif') // 1024, 'KiB')
+
+
+if __name__ == '__main__':
+    main()

@@ -7,7 +7,7 @@ In Rust; runs as a MoveIt 2 plugin, as a crate, or in your browser.**
 <p align="center">
   <a href="docs/reel.mp4"><picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/reel.png">
-    <img src="docs/reel.gif" alt="Same query, side by side: MoveIt 2's own trajectory takes the Panda's hand through a 6 mm panel (COLLISION) while this planner's goes over it (NO COLLISION); the same for the SO-101 and a shelf board. Then fast cuts: the Panda reaches cubby to cubby in a 3 x 3 cabinet, goes around where a hand will be, says why a plan failed, plans the SO-101 and a Unitree G1 arm from their URDFs, feels a bar before grasping it, picks and places a cube, and lays a towel flat with a second arm; four of these at once; closing card: median 1.1–1.5 ms inside MoveIt 2, 0 colliding paths, a drop-in MoveIt 2 plugin" width="800">
+    <img src="docs/reel.gif" alt="Same query, side by side: MoveIt 2's own trajectory takes the Panda's hand through a 6 mm panel (COLLISION) while this planner's goes over it (NO COLLISION); the same for the SO-101 and a shelf board. Then fast cuts: the Panda reaches cubby to cubby in a 3 x 3 cabinet, goes around where a hand will be, says why a plan failed, plans the SO-101 and a Unitree G1 arm from their URDFs, feels a bar before grasping it, picks and places a cube, lays a towel flat with a second arm, hands a bar from one Panda to another and carries a box with both; four of these at once; closing card: median 1.1–1.5 ms inside MoveIt 2, 0 colliding paths, a drop-in MoveIt 2 plugin" width="800">
   </picture></a>
   <br><sub>Every clip is planned live in the browser demo. The MoveIt 2 clips replay MoveIt's own trajectories, checked frame by frame (<a href="docs/reel.mp4">MP4</a>, <a href="tools/reel">how</a>).</sub>
 </p>
@@ -152,7 +152,8 @@ cargo run --example arm_shared_workspace                # around a forecast hand
 [The demo](https://rsasaki0109.github.io/robot-manipulation/) is this
 crate compiled to WebAssembly, with no server behind it. It has tabs for
 planning (with a hard scene: cubby to cubby in a 3 x 3 cabinet, the hand
-level), pick and place, active grasping, and cloth with two arms.
+level), pick and place, active grasping, cloth with two arms, and two arms
+planned together (hand a bar over, carry a box between them).
 [Your own robot](https://rsasaki0109.github.io/robot-manipulation/urdf.html):
 drop its folder (the URDF and its STL or OBJ meshes) on the page. Nothing
 is uploaded. [Tab by tab](docs/BROWSER.md).
@@ -165,6 +166,9 @@ is uploaded. [Tab by tab](docs/BROWSER.md).
 - **Exact geometry where it matters.** Capsules give the quick first test.
   Near contact, the convex pieces of the collision meshes decide (GJK),
   then the mesh triangles below a millimetre.
+- **Two arms in one plan.** `DualArmPlanner` plans both arms at once (14
+  joints for two Pandas), every motion checked continuously against the
+  scene, each arm itself and the other arm.
 - **Forecast-aware timing.** Any path is retimed against predicted hands,
   people or arms, so the robot slows, waits or goes around them.
 - **Proposers and certifiers.** Straight lines, RRT-Connect and learned
