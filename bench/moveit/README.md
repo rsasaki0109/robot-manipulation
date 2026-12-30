@@ -15,6 +15,25 @@ checked as MoveIt's `ValidateSolution` checks them (a collision fails
 the plan), and `validate` checks the 5 ms samples. `SPARSE=1` keeps
 MoveIt's own output instead.
 
+## Two arms
+
+Two Pandas over one table, planned as 14 joints (`examples/dual_bench.rs`,
+`dual_bench.py`; results in docs/MOVEIT.md, "Two arms"):
+
+```bash
+cargo run --release --example dual_bench -- queries target/bench/dual_queries.json 100
+python3.12 bench/moveit/dual_bench.py filter target/bench/dual_queries.json
+cargo run --release --example dual_bench -- plan target/bench/dual_queries.json target/bench/dual_ours.json
+python3.12 bench/moveit/dual_bench.py plan target/bench/dual_queries.json target/bench/dual_moveit.json
+python3.12 bench/moveit/dual_bench.py validate target/bench/dual_queries.json target/bench/dual_ours.json
+python3.12 bench/moveit/dual_bench.py validate target/bench/dual_queries.json target/bench/dual_moveit.json
+python3 bench/moveit/dual_summary.py target/bench/dual_ours.json target/bench/dual_moveit.json
+```
+
+`BENCH_SEED=1000` before `dual_bench plan` for further runs of this crate;
+`LVSF=0.001` before `dual_bench.py plan` for MoveIt's finer edge check;
+`RAW=1` for OMPL's path before the time parameterization.
+
 ## Setup
 
 Ubuntu 24.04 with ROS 2 Jazzy:

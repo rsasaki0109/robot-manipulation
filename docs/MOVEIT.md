@@ -277,6 +277,48 @@ too, checked the same way, at MoveIt's default resolution:
 | robot_manipulation | 100/100 ×3 | 0.8–0.9 ms | 5.7–6.7 ms | 0 ×3 |
 | MoveIt 2, default 0.005 | 94, 95, 95 | 9.7–11.4 ms | 27 ms | 3, 2, 5 |
 
+### Two arms: where the arms meet
+
+Two Pandas stand 0.9 m apart, facing the same way, over one table
+(`examples/dual_bench.rs`). This crate plans both at once with
+`DualArmPlanner` (14 joints). MoveIt 2 plans them as one group of 14
+joints: OMPL RRTConnect on a robot made of two `moveit_resources_panda`
+arms with their hands. Each arm keeps the Panda's own disabled pairs, and
+nothing between the two arms is disabled (`bench/moveit/dual_bench.py`
+builds the URDF and SRDF). The timing and the time parameterization are
+as above.
+
+The 100 queries are random. In each one, every arm's own straight
+motion is clear of the table, but the two arms would come within 2 cm
+of each other if both moved straight at once (this crate's capsules).
+Every start and goal is free in MoveIt's mesh model too. There, moving
+straight collides in 74 of the 100. Every returned path is checked by
+MoveIt on the meshes at 0.01 rad. A path that collides with the arms
+still colliding once the table is removed has the arms touching each
+other. Three runs of each planner (this crate with three seeds):
+
+| two arms (100) | solved | median | p90 | median path | colliding paths | of them, arms touching |
+|---|---|---|---|---|---|---|
+| robot_manipulation | 100/100 ×3 | 12–18 ms | 25–48 ms | 8.7–9.0 rad | 0 ×3 | 0 ×3 |
+| MoveIt 2, default 0.005 | 97, 92, 87 | 24–31 ms | 38–45 ms | 8.3–8.4 rad | 13, 12, 8 | 13, 12, 8 |
+| MoveIt 2, 0.001 | 100/100 ×3 | 152–162 ms | 203–248 ms | 8.4–8.6 rad | 1, 2, 3 | 1, 2, 3 |
+
+At its default, 8–13% of MoveIt's trajectories put one arm through the
+other, in MoveIt's own collision model. Its time parameterization's
+check (`ValidateSolution`, every 0.1 s) catches some more, the 3–13
+queries it fails. OMPL's path itself, before the time parameterization
+(`RAW=1`, one run), has the arms touching in 25 of 100: the edge check
+at 0.005 of a 14-joint space's extent steps over the moment two links
+pass. Five times the resolution takes about 6× the time and still
+leaves 1–3. This crate checks the gap between the arms continuously, as
+it checks the scene, so none of its paths has the arms touching. Its
+paths are about 5% longer in joint space.
+
+The queries were chosen in this crate's model, so they all need the
+arms planned together here. In MoveIt's, 26 of them could go straight.
+The arms are checked against each other by capsules, not by their hulls,
+which costs this crate some room where the arms pass close.
+
 ### Why a plan failed, not just that it did
 
 Where MoveIt answers `PLANNING_FAILED` (or "Unable to solve the planning
