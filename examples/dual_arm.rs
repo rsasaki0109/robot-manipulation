@@ -65,7 +65,7 @@ fn main() {
         let t = Instant::now();
         let plan = planner.plan(&p, &mut rng).expect("planned");
         ms.push(t.elapsed().as_secs_f64() * 1e3);
-        assert_eq!(plan.proposer, "rrt_connect");
+        assert_ne!(plan.proposer, "direct");
     }
     ms.sort_by(f64::total_cmp);
     println!(

@@ -457,8 +457,8 @@ at most 0.25 m/s.
   So the hands keep its length between them.
 
 The held object is not collision-checked. In the module's tests, natively,
-random goals for both hands plan in a median 2–3 ms; 15 of 40 needed
-RRT-Connect, because moving straight the arms would touch. Each task plans
+random goals for both hands plan in a median 3–4 ms; 15 of 40 needed a
+detour, because moving straight the arms would touch. Each task plans
 in 10–17 ms. In the browser, in the take the README's montage shows, the handover planned in
 28 ms, the carry in 16 ms and the random goals in 18 ms.
 

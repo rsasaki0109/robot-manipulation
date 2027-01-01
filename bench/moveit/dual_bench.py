@@ -270,8 +270,10 @@ def totg(path, res_path):
             msg.joint_trajectory.points.append(p)
         t = RobotTrajectory(model)
         t.set_robot_trajectory_msg(state(model, r["waypoints"][0]), msg)
-        t.apply_totg_time_parameterization(1.0, 1.0, path_tolerance=0.1, resample_dt=0.1, min_angle_change=0.001)
-        r["totg_duration_s"] = t.duration
+        t.joint_model_group_name = GROUP  # TOTG fails without it
+        ok = t.apply_totg_time_parameterization(1.0, 1.0, path_tolerance=0.1, resample_dt=0.1,
+                                                min_angle_change=0.001)
+        r["totg_duration_s"] = t.duration if ok else None
     json.dump(res, open(res_path, "w"))
     os._exit(0)
 

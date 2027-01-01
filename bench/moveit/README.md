@@ -33,6 +33,8 @@ python3 bench/moveit/dual_summary.py target/bench/dual_ours.json target/bench/du
 `BENCH_SEED=1000` before `dual_bench plan` for further runs of this crate;
 `LVSF=0.001` before `dual_bench.py plan` for MoveIt's finer edge check;
 `RAW=1` for OMPL's path before the time parameterization.
+`dual_bench.py totg QUERIES.json RESULTS.json` times each path with MoveIt's
+TOTG (`totg_duration_s`), to compare the two planners' paths by one clock.
 
 ## Setup
 
