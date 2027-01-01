@@ -69,8 +69,10 @@ its validation of the result.
 **Two arms**, two Pandas over one table planned as 14 joints, on 100
 queries where the arms would meet moving straight: 8–13% of MoveIt 2's
 trajectories put one arm through the other, in MoveIt's own model, and
-5× its edge-check resolution still leaves 1–3%. Here none do, in 12–18 ms
-by the median against MoveIt's 24–31 ms. Its paths are about 5% shorter
+5× its edge-check resolution still leaves 1–3%. Here none do. It also
+plans 2–3× quicker by the median (10.2–10.4 ms against 24–31 ms), and
+its paths are shorter (7.7–8.0 rad against 8.3–8.4) and run about 15%
+quicker (2.7 s against 3.2 s, both timed by MoveIt's TOTG)
 ([details](docs/MOVEIT.md#two-arms-where-the-arms-meet)).
 
 Where it loses: [plainmp](docs/MOVEIT.md#against-plainmp) plans 6–14×

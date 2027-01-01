@@ -75,7 +75,7 @@ const INIT = () => {
       for (let s = 1; s < 400; s++) {
         const g = window.__call({ cmd: 'dual_random', q: home, boxes: [], seed: s });
         const r = window.__call({ cmd: 'dual_plan', q: home, goal: g.goal, boxes: [], seed: s });
-        if (r.info.straight_touches && r.info.proposer === 'rrt_connect' && r.info.duration_s < 6) return g.goal;
+        if (r.info.straight_touches && r.info.proposer !== 'direct' && r.info.duration_s < 6) return g.goal;
       }
       return null;
     });

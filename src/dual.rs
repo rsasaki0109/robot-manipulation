@@ -114,15 +114,26 @@ impl DualArmProblem {
     }
 
     /// The arm-to-arm half of [`Self::segment_is_clear`].
+    ///
+    /// Conservative advancement pair by pair: along the motion no point of
+    /// a body of arm `i` moves faster than its carrier's rate (the reach
+    /// table), so the gap between two bodies, `margin + s`, stays above the
+    /// margin for the next `s / (rate_a + rate_b)` of the motion. The step
+    /// is the smallest of these over all pairs: bodies near the bases move
+    /// slowly and do not hold the step down as the hands would.
     #[must_use]
     pub fn arms_stay_apart(&self, a: [&[f64]; 2], b: [&[f64]; 2], max_step_rad: f64) -> bool {
-        let rate = |i: usize| {
-            motion_rates(&self.arms[i].chain.reach_table(), a[i], b[i])
-                .0
-                .into_iter()
-                .fold(0.0, f64::max)
-        };
-        let speed = rate(0) + rate(1);
+        // samples first: an overlap there fails the motion at once, without
+        // advancing up to it
+        let n = (dist(a[0], b[0]).hypot(dist(a[1], b[1])) / 0.2).ceil() as usize;
+        for k in 1..n {
+            let u = k as f64 / n as f64;
+            if self.arm_gap([&lerp(a[0], b[0], u), &lerp(a[1], b[1], u)]) <= self.arm_margin_m {
+                return false;
+            }
+        }
+        let rates = |i: usize| motion_rates(&self.arms[i].chain.reach_table(), a[i], b[i]).0;
+        let (r0, r1) = (rates(0), rates(1));
         let length = dist(a[0], b[0]).hypot(dist(a[1], b[1]));
         let max_du = if length > 0.0 {
             (max_step_rad / length).max(1e-9)
@@ -133,15 +144,24 @@ impl DualArmProblem {
         loop {
             let q0 = lerp(a[0], b[0], u);
             let q1 = lerp(a[1], b[1], u);
-            let slack = self.arm_gap([&q0, &q1]) - self.arm_margin_m;
-            if slack <= 1e-5 {
-                return false;
+            let mut du = max_du;
+            for (gap, c0, c1) in self.arms[0]
+                .chain
+                .pair_gaps_to(&q0, &self.arms[1].chain, &q1)
+            {
+                let slack = gap - self.arm_margin_m;
+                if slack <= 1e-5 {
+                    return false;
+                }
+                let speed = r0[c0] + r1[c1];
+                if speed > 0.0 {
+                    du = du.min(slack / speed);
+                }
             }
             if u >= 1.0 {
                 return true;
             }
-            let du = if speed > 0.0 { slack / speed } else { 1.0 };
-            u = (u + du.min(max_du)).min(1.0);
+            u = (u + du).min(1.0);
         }
     }
 }
@@ -152,8 +172,8 @@ impl DualArmProblem {
 pub struct DualArmPath {
     /// Configurations of both arms, start to goal.
     pub path: Vec<DualQ>,
-    /// How it was found: `"direct"` (the straight motion) or
-    /// `"rrt_connect"`.
+    /// How it was found: `"direct"` (the straight motion), `"via_point"`
+    /// or `"rrt_connect"`.
     pub proposer: String,
 }
 
@@ -201,15 +221,20 @@ impl DualArmPath {
     }
 }
 
-/// Plans both arms together: the straight motion when it is clear, else
-/// RRT-Connect in the joined space, then random shortcuts.
+/// Plans both arms together: the straight motion when it is clear; else a
+/// detour through one via point near the straight motion's middle; else
+/// RRT-Connect in the joined space. Then random shortcuts.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DualArmPlanner {
     /// Largest step (rad, Euclidean in the joined space) of the search.
     pub step_rad: f64,
     /// Iteration budget.
     pub max_iterations: usize,
-    /// Shortcut attempts.
+    /// Via points tried before the search (see [`Self::plan`]).
+    #[serde(default = "default_via_tries")]
+    pub via_tries: usize,
+    /// Shortcut attempts: straight joins between two random points
+    /// anywhere along the path, kept when clear and shorter.
     pub shortcut_iterations: usize,
     /// Largest step (rad) of the edge checks (they are continuous whatever
     /// the value).
@@ -218,12 +243,17 @@ pub struct DualArmPlanner {
     pub static_margin_m: f64,
 }
 
+fn default_via_tries() -> usize {
+    120
+}
+
 impl Default for DualArmPlanner {
     fn default() -> Self {
         Self {
             step_rad: 2.0,
             max_iterations: 20_000,
-            shortcut_iterations: 80,
+            via_tries: 120,
+            shortcut_iterations: 10,
             check_resolution_rad: 0.5,
             static_margin_m: 0.0,
         }
@@ -286,6 +316,13 @@ impl DualArmPlanner {
             .iter()
             .flat_map(|a| a.chain.joints.iter().map(|j| (j.lower, j.upper)))
             .collect();
+        if let Some(path) = self.via_point(p, n0, &s, &g, &limits, rng) {
+            let path = self.shortcut(p, n0, path, rng);
+            return Ok(DualArmPath {
+                path: path.iter().map(|v| split(v, n0)).collect(),
+                proposer: "via_point".into(),
+            });
+        }
         let mut a = vec![(s.clone(), 0usize)];
         let mut b = vec![(g.clone(), 0usize)];
         let mut a_is_start = true;
@@ -340,8 +377,50 @@ impl DualArmPlanner {
         ))
     }
 
-    /// Random shortcuts between vertices, kept when clear, then a pass
-    /// dropping every vertex whose neighbours see each other.
+    /// Detours through one via point: points drawn around the middle of
+    /// the straight motion, the spread growing with each try; of the first
+    /// few whose two edges are clear, the shortest. Most motions the arms
+    /// cannot make straight need only a small detour, and this finds one
+    /// close to the straight motion's length.
+    fn via_point(
+        &self,
+        p: &DualArmProblem,
+        n0: usize,
+        s: &[f64],
+        g: &[f64],
+        limits: &[(f64, f64)],
+        rng: &mut SplitMix64,
+    ) -> Option<Vec<Vec<f64>>> {
+        let mid = lerp(s, g, 0.5);
+        let span = dist(s, g).max(0.2);
+        let mut best: Option<(f64, Vec<f64>)> = None;
+        let mut found = 0;
+        for k in 0..self.via_tries {
+            let sigma = span * 0.05 * (1.0 + 4.0 * k as f64 / self.via_tries as f64);
+            let v: Vec<f64> = mid
+                .iter()
+                .zip(limits)
+                .map(|(&m, &(lo, hi))| (m + sigma * rng.normal()).clamp(lo, hi))
+                .collect();
+            let len = dist(s, &v) + dist(&v, g);
+            if best.as_ref().is_some_and(|(l, _)| len >= *l) {
+                continue;
+            }
+            if self.edge(p, n0, s, &v) && self.edge(p, n0, &v, g) {
+                best = Some((len, v));
+                found += 1;
+                if found == 3 {
+                    break;
+                }
+            }
+        }
+        best.map(|(_, v)| vec![s.to_vec(), v, g.to_vec()])
+    }
+
+    /// Shortens a path: random shortcuts between points anywhere along it,
+    /// kept when clear and shorter; then a pass dropping every vertex whose
+    /// neighbours see each other. Every new edge is checked as the search's
+    /// are.
     fn shortcut(
         &self,
         p: &DualArmProblem,
@@ -349,31 +428,42 @@ impl DualArmPlanner {
         mut path: Vec<Vec<f64>>,
         rng: &mut SplitMix64,
     ) -> Vec<Vec<f64>> {
-        // split long edges so that shortcuts can start and end inside them
-        let mut fine = vec![path[0].clone()];
-        for w in path.windows(2) {
-            let n = (dist(&w[0], &w[1]) / 0.5).ceil().max(1.0) as usize;
-            for k in 1..=n {
-                fine.push(lerp(&w[0], &w[1], k as f64 / n as f64));
-            }
-        }
-        path = fine;
         for _ in 0..self.shortcut_iterations {
             if path.len() < 3 {
                 break;
             }
-            let mut i = (rng.next_f64() * path.len() as f64) as usize;
-            let mut j = (rng.next_f64() * path.len() as f64) as usize;
-            if i > j {
-                std::mem::swap(&mut i, &mut j);
+            let cum: Vec<f64> = std::iter::once(0.0)
+                .chain(path.windows(2).scan(0.0, |acc, w| {
+                    *acc += dist(&w[0], &w[1]);
+                    Some(*acc)
+                }))
+                .collect();
+            let total = cum[cum.len() - 1];
+            let (mut s1, mut s2) = (rng.next_f64() * total, rng.next_f64() * total);
+            if s1 > s2 {
+                std::mem::swap(&mut s1, &mut s2);
             }
-            j = j.min(path.len() - 1);
-            if j < i + 2 {
+            // the segment holding each point, and the point
+            let at = |s: f64| -> (usize, Vec<f64>) {
+                let k = cum.partition_point(|&c| c <= s).clamp(1, path.len() - 1) - 1;
+                let len = cum[k + 1] - cum[k];
+                let u = if len > 0.0 { (s - cum[k]) / len } else { 0.0 };
+                (k, lerp(&path[k], &path[k + 1], u))
+            };
+            let ((k1, a), (k2, b)) = (at(s1), at(s2));
+            // only worth it when a vertex lies between the two points
+            if k1 == k2 {
                 continue;
             }
-            if self.edge(p, n0, &path[i], &path[j]) {
-                path.drain(i + 1..j);
+            let old = dist(&a, &path[k1 + 1]) + (cum[k2] - cum[k1 + 1]) + dist(&path[k2], &b);
+            if dist(&a, &b) >= old - 1e-6 || !self.edge(p, n0, &a, &b) {
+                continue;
             }
+            let mut next = path[..=k1].to_vec();
+            next.push(a);
+            next.push(b);
+            next.extend_from_slice(&path[k2 + 1..]);
+            path = next;
         }
         let mut i = 1;
         while i + 1 < path.len() {
@@ -482,15 +572,29 @@ mod tests {
             {
                 continue;
             }
-            let plan = DualArmPlanner::default().plan(&p, &mut rng).unwrap();
-            assert_eq!(plan.proposer, "rrt_connect");
-            for q in samples(&plan) {
-                assert!(p.arm_gap([&q[0], &q[1]]) > 0.02);
-                assert!(p.arms[0].static_clearance(&q[0]) > 0.0);
-                assert!(p.arms[1].static_clearance(&q[1]) > 0.0);
+            // by default, and with the search alone (no via points)
+            let search = DualArmPlanner {
+                via_tries: 0,
+                ..DualArmPlanner::default()
+            };
+            for (planner, proposers) in [
+                (DualArmPlanner::default(), &["via_point", "rrt_connect"][..]),
+                (search, &["rrt_connect"][..]),
+            ] {
+                let plan = planner.plan(&p, &mut rng).unwrap();
+                assert!(
+                    proposers.contains(&plan.proposer.as_str()),
+                    "{}",
+                    plan.proposer
+                );
+                for q in samples(&plan) {
+                    assert!(p.arm_gap([&q[0], &q[1]]) > 0.02);
+                    assert!(p.arms[0].static_clearance(&q[0]) > 0.0);
+                    assert!(p.arms[1].static_clearance(&q[1]) > 0.0);
+                }
+                assert_eq!(plan.path.first().unwrap(), &start);
+                assert_eq!(plan.path.last().unwrap(), &goal);
             }
-            assert_eq!(plan.path.first().unwrap(), &start);
-            assert_eq!(plan.path.last().unwrap(), &goal);
             planned += 1;
         }
     }

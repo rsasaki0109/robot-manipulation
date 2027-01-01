@@ -35,12 +35,14 @@ plans against the person's forecast instead:
   the pair is clear when each arm's own motion is (`segment_is_clear`) and
   the arms keep `arm_margin_m` between their collision capsules along all
   of it (`arms_stay_apart`: conservative advancement with both arms' motion
-  bounds). The planner tries the straight motion, then RRT-Connect in the
-  joined space with shortcuts; `DualArmPath::timed` puts both arms on one
-  clock. `examples/dual_arm.rs`: 50 random queries where the arms would touch
-  moving straight, each arm's own motion clear, planned in median 13 ms
-  (max 57 ms) on one desktop core. Against MoveIt 2 on 100 such queries,
-  none of its paths has the arms touching, against 8–13% of MoveIt's
+  bounds, pair by pair of bodies). The planner tries the straight motion,
+  then a detour through one via point near its middle, then RRT-Connect
+  in the joined space, and shortcuts the result; `DualArmPath::timed` puts
+  both arms on one clock. `examples/dual_arm.rs`: 50 random queries where
+  the arms would touch moving straight, each arm's own motion clear,
+  planned in median 10 ms (max 43 ms) on one desktop core. Against
+  MoveIt 2 on 100 such queries, none of its paths has the arms touching,
+  against 8–13% of MoveIt's, and its paths are shorter and quicker to run
   ([MOVEIT.md](MOVEIT.md#two-arms-where-the-arms-meet)).
 - `time_scale_path`: path-velocity decomposition. Any geometric joint path is
   retimed by a search over (path position, time), so the arm slows, waits and

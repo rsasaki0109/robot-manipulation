@@ -581,6 +581,22 @@ impl SerialChain {
             .fold(f64::INFINITY, f64::min)
     }
 
+    /// Every pair of collision bodies of this arm at `q` and `other` at
+    /// `q_other`: their gap (m), and the columns of each arm's
+    /// [`Self::reach_table`] that bound the two bodies' motion.
+    pub(crate) fn pair_gaps_to(
+        &self,
+        q: &[f64],
+        other: &SerialChain,
+        q_other: &[f64],
+    ) -> Vec<(f64, usize, usize)> {
+        let theirs = other.bodies(q_other);
+        self.bodies(q)
+            .iter()
+            .flat_map(|a| theirs.iter().map(move |b| (a.gap(b), a.carrier, b.carrier)))
+            .collect()
+    }
+
     /// Self-collision clearance (m) at `q`: over
     /// [`Self::self_collision_pairs`], half the gap between the two bodies.
     /// Halved so that, like the scene clearance, it shrinks by at most `d`

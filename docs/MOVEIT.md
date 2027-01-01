@@ -299,7 +299,7 @@ other. Three runs of each planner (this crate with three seeds):
 
 | two arms (100) | solved | median | p90 | median path | colliding paths | of them, arms touching |
 |---|---|---|---|---|---|---|
-| robot_manipulation | 100/100 ×3 | 12–18 ms | 25–48 ms | 8.7–9.0 rad | 0 ×3 | 0 ×3 |
+| robot_manipulation | 100/100 ×3 | 10.2–10.4 ms | 22–26 ms | 7.7–8.0 rad | 0 ×3 | 0 ×3 |
 | MoveIt 2, default 0.005 | 97, 92, 87 | 24–31 ms | 38–45 ms | 8.3–8.4 rad | 13, 12, 8 | 13, 12, 8 |
 | MoveIt 2, 0.001 | 100/100 ×3 | 152–162 ms | 203–248 ms | 8.4–8.6 rad | 1, 2, 3 | 1, 2, 3 |
 
@@ -311,8 +311,24 @@ queries it fails. OMPL's path itself, before the time parameterization
 at 0.005 of a 14-joint space's extent steps over the moment two links
 pass. Five times the resolution takes about 6× the time and still
 leaves 1–3. This crate checks the gap between the arms continuously, as
-it checks the scene, so none of its paths has the arms touching. Its
-paths are about 5% longer in joint space.
+it checks the scene, so none of its paths has the arms touching.
+
+Its paths are also shorter, and quicker to run. The straight motion's
+length (which no path can beat) has a median of 7.56 rad on these
+queries. This crate's paths have a median of 7.7–8.0 rad, MoveIt's
+8.3–8.4 rad. The planner first tries a detour through one via point
+drawn around the middle of the straight motion, then shortcuts it.
+RRT-Connect, whose paths wander more, is left for when no via point
+works; none of these 100 queries needed it. Timed the same way (MoveIt's
+TOTG, its defaults, `dual_bench.py totg`), this crate's paths run in a
+median of 2.71–2.74 s, MoveIt's in 3.19–3.24 s. Query by query, against
+each MoveIt run, this crate's path is shorter on 53–65 and quicker to run
+on 62–74 of the queries both solved (87–97). Where it loses: its slowest
+plans (58–88 ms) are slower than MoveIt's slowest (47–58 ms).
+TOTG rounds corners off both planners' paths, within 0.1 rad of them,
+so these times are of the trajectories MoveIt would run. The checks
+above are of the paths the planners returned (for MoveIt, its own
+trajectory).
 
 The queries were chosen in this crate's model, so they all need the
 arms planned together here. In MoveIt's, 26 of them could go straight.
